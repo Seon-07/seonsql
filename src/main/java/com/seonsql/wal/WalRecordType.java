@@ -1,0 +1,30 @@
+package com.seonsql.wal;
+
+public enum WalRecordType {
+    BEGIN(1),
+    PAGE_BEFORE(2),
+    PAGE_AFTER(3),
+    CATALOG_SNAPSHOT(4),
+    COMMIT(5),
+    ROLLBACK(6),
+    CHECKPOINT(7);
+
+    private final byte code;
+
+    WalRecordType(int code) {
+        this.code = (byte) code;
+    }
+
+    public byte getCode() {
+        return code;
+    }
+
+    public static WalRecordType fromCode(byte code) {
+        for (WalRecordType t : values()) {
+            if (t.code == code) {
+                return t;
+            }
+        }
+        return null;
+    }
+}

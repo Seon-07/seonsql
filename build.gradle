@@ -1,0 +1,41 @@
+plugins {
+    id 'java-library'
+}
+
+group = 'com.seonsql'
+version = '1.0.0'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+tasks.register('generateLicenseKeyPair', JavaExec) {
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.seonsql.security.LicenseIssuer'
+    args 'keygen',
+            project.file('.seonsql-private.key').absolutePath,
+            project.file('src/main/resources/seonsql-public.key').absolutePath
+}
+
+tasks.register('issueLicense', JavaExec) {
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.seonsql.security.LicenseIssuer'
+    doFirst {
+        def sub = project.findProperty('sub') ?: 'seon-local'
+        def exp = project.findProperty('exp') ?: '1Y'
+        def out = project.findProperty('out')
+        def cmdArgs = ['issue', project.file('.seonsql-private.key').absolutePath, sub.toString(), exp.toString()]
+        if (out != null) {
+            cmdArgs.add(out.toString())
+        }
+        args cmdArgs
+    }
+}
