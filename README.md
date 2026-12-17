@@ -67,6 +67,7 @@ try (Connection conn = DriverManager.getConnection(url, "seon", System.getenv("S
 | **인메모리** | `jdbc:seonsql:mem:mydb` | 메모리 전용 (테스트·임시 데이터용) |
 | **파일 영속** | `jdbc:seonsql:file:./data/mydb` | 로컬 파일(`.db`, `.cat`, `.wal`)에 영구 저장 |
 | **Hibernate 자동 감지** | `jdbc:seonsql:file:./data/mydb;mode=h2` | 별도 Dialect 지정 없이 Hibernate 6 자동 연동 |
+| **스키마 초기 스크립트** | `jdbc:seonsql:file:./data/mydb;init=classpath:db/V1_init.sql` | 빈 DB 를 처음 열 때 스크립트로 스키마를 만들고, 이후 스크립트 변경을 checksum 으로 막음 ([스키마 초기 스크립트](#스키마-초기-스크립트)) |
 
 ## 라이선스 키 설정
 
@@ -80,6 +81,39 @@ SeonSQL은 발급받은 라이선스 키(`SEON1...`)를 설정해야 연결할 �
 
 - URL에 넣은 `;key=` 값은 `Connection.getMetaData().getURL()`, 로그, 예외 메시지에서 지워집니다.
 - 라이선스 공개키는 드라이버 jar 자신에 들어 있는 것만 읽습니다. 다른 jar에 같은 이름의 키를 넣어도 무시됩니다.
+
+## 스키마 초기 스크립트
+
+Flyway 같은 마이그레이션 도구 없이 스키마를 SQL 파일 하나(`V1_init.sql` 등)로 고정할 때 씁니다. URL 에 `;init=<스크립트 위치>` 를 붙입니다.
+
+```yaml
+spring:
+  datasource:
+    driver-class-name: com.seonsql.jdbc.SeonDriver
+    url: jdbc:seonsql:file:./data/appdb;mode=h2;init=classpath:db/V1_init.sql
+    password: ${SEONSQL_KEY}
+  jpa:
+    hibernate:
+      ddl-auto: validate   # 또는 none. create / update 는 스크립트와 함께 쓰지 않습니다
+```
+
+- **위치**: `classpath:경로`(스레드 컨텍스트 클래스로더에서 먼저, 없으면 드라이버 클래스로더에서 찾음), `file:경로`, 또는 접두어 없는 파일 경로. 파일은 UTF-8 로 읽습니다.
+- **판정**: DB 인스턴스를 열 때(또는 init 없이 이미 열린 DB 에 init 연결이 처음 올 때) 검사합니다. 같은 JVM 에서 같은 위치로 검사를 마친 DB 는 이후 연결에서 파일을 다시 읽지 않고, 다른 위치의 init 으로 연결하면 다시 검사합니다(내용이 다르면 `55000`). 같은 DB 의 init 연결끼리는 차례로 검사하고(앞 검사를 lock timeout 넘게 기다리면 `55P03`), 이미 통과한 위치의 연결과 init 이 없는 연결은 검사가 끝나기를 기다리지 않습니다.
+- **첫 설치 중 주의**: 스크립트가 처음 설치되는 동안에는 같은 DB 에 init 없는 연결로 쓰기 트랜잭션을 열어 두지 마세요. 설치가 그 트랜잭션의 쓰기 락을 기다리다 `55P03` 으로 실패합니다.
+
+| DB 상태 | 동작 |
+| :--- | :--- |
+| 테이블과 시퀀스가 하나도 없음 | 스크립트 전체를 **한 트랜잭션**으로 실행하고 `SEONSQL_INIT_HISTORY` 에 checksum 을 기록한 뒤 커밋 |
+| 기록 있음, checksum 같음 | 아무것도 하지 않음 |
+| 기록 있음, checksum 다름 | 연결 거부 `55000` (메시지에 기록된 checksum 과 현재 checksum 의 앞 12자) |
+| 테이블은 있는데 기록 없음 (init 없이 만든 DB) | 연결 거부 `55000` |
+
+- **실패**: 문장 하나라도 실패하면 스키마와 기록 모두 롤백되고, 원래 오류의 SQLState 와 몇 번째 문장인지(`statement N`)가 담긴 예외로 연결이 실패합니다. 스크립트를 고치면 다음 연결에서 다시 설치합니다. 스크립트 파일이 없거나 읽을 수 없으면 `08001`(`SQLNonTransientConnectionException`) 입니다.
+- **checksum**: 줄바꿈을 LF 로 맞춘 뒤(맨 앞 UTF-8 BOM 제외)의 SHA-256 입니다. 줄바꿈만 CRLF 로 바뀐 파일은 같은 스크립트로 보고, 공백이나 주석을 고친 파일은 다른 스크립트로 봅니다.
+- **문장 나누기**: `;` 로 나눕니다. 문자열 리터럴과 `--` 주석 안의 `;` 는 나누지 않습니다. 주석은 `--` 만 지원합니다. 문자열 리터럴과 `--` 주석 밖에 `/*` 가 있으면 아무것도 실행하지 않고 줄 번호와 함께 `42000` 으로 거부합니다. `BEGIN` / `COMMIT` / `ROLLBACK` 은 스크립트에 쓸 수 없습니다(`0A000`).
+- **기록 테이블**: `SEONSQL_INIT_HISTORY(checksum, script, installed_at)` 는 일반 테이블이라 `DatabaseMetaData.getTables` 에 보입니다. Hibernate `validate` 는 엔티티 테이블만 보므로 영향이 없습니다. 지우거나 고치지 마세요.
+- **버전 체인 없음**: V2, V3 같은 후속 스크립트는 없습니다. 스키마를 바꾸려면 새 DB 로 시작하거나, init 없이 연결해 기존 DB 를 직접 고친 뒤 `SEONSQL_INIT_HISTORY.checksum` 을 새 스크립트의 SHA-256 값(LF 줄바꿈 파일이면 `sha256sum V1_init.sql` 결과)으로 바꿉니다.
+- `mem:` DB 에도 똑같이 적용됩니다. JVM 을 새로 띄울 때마다 빈 DB 라서 스크립트가 매번 실행됩니다(테스트 픽스처 용도).
 
 ## 지원 데이터 타입
 

@@ -39,7 +39,11 @@ public final class SeonDriver implements Driver {
         try {
             String licenseKey = LicenseVerifier.resolveKey(info, parsed.options);
             LicenseVerifier.verifyDefault(licenseKey);
-            SeonDatabase db = DatabaseRegistry.getOrOpen(parsed.canonicalKey, parsed.basePath);
+            String initLocation = parsed.options.get("init");
+            SeonDatabase db = initLocation == null
+                    ? DatabaseRegistry.getOrOpen(parsed.canonicalKey, parsed.basePath)
+                    : DatabaseRegistry.getOrOpen(parsed.canonicalKey, parsed.basePath, initLocation,
+                            opened -> InitScript.apply(opened, initLocation, url));
             boolean h2Mode = "h2".equalsIgnoreCase(parsed.options.get("mode"))
                     || "h2".equalsIgnoreCase(parsed.options.get("dialect"));
             return new SeonConnection(db, url, h2Mode);

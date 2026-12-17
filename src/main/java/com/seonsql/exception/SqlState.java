@@ -35,6 +35,7 @@ public enum SqlState {
     INVALID_AUTHORIZATION("28000", "Invalid or missing license key"),
     INVALID_TRANSACTION_STATE("25000", "Invalid transaction state"),
     LOCK_TIMEOUT("55P03", "Lock wait timeout"),
+    OBJECT_NOT_IN_PREREQUISITE_STATE("55000", "Object not in prerequisite state"),
     STATEMENT_TOO_COMPLEX("54001", "Statement too complex"),
     DATABASE_POISONED("58030", "Database must be reopened after a storage failure"),
     UNSUPPORTED_FEATURE("0A000", "Feature not supported");

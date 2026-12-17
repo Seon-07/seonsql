@@ -28,6 +28,10 @@ public final class LockManager {
         this.lockTimeoutMs = lockTimeoutMs;
     }
 
+    public long getLockTimeoutMs() {
+        return lockTimeoutMs;
+    }
+
     public LockHandle acquireWriterPermit() {
         acquire(writerPermit, 1, deadline(), "database writer permit");
         return new LockHandle(writerPermit, 1);
