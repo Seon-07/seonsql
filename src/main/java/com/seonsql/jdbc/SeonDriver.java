@@ -3,6 +3,7 @@ package com.seonsql.jdbc;
 import com.seonsql.engine.DatabaseRegistry;
 import com.seonsql.engine.SeonDatabase;
 import com.seonsql.exception.SeonSqlException;
+import com.seonsql.exception.SqlState;
 import com.seonsql.security.LicenseVerifier;
 
 import java.nio.file.Path;
@@ -16,9 +17,11 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 public final class SeonDriver implements Driver {
     public static final String URL_PREFIX = "jdbc:seonsql:";
+    private static final Pattern KEY_OPTION = Pattern.compile("(?i);\\s*key\\s*=[^;]*");
 
     static {
         try {
@@ -36,13 +39,22 @@ public final class SeonDriver implements Driver {
         try {
             String licenseKey = LicenseVerifier.resolveKey(info, parsed.options);
             LicenseVerifier.verifyDefault(licenseKey);
-        } catch (SeonSqlException e) {
-            throw e.toSQLException();
+            String initLocation = parsed.options.get("init");
+            SeonDatabase db = initLocation == null
+                    ? DatabaseRegistry.getOrOpen(parsed.canonicalKey, parsed.basePath)
+                    : DatabaseRegistry.getOrOpen(parsed.canonicalKey, parsed.basePath, initLocation,
+                            opened -> InitScript.apply(opened, initLocation, url));
+            boolean h2Mode = "h2".equalsIgnoreCase(parsed.options.get("mode"))
+                    || "h2".equalsIgnoreCase(parsed.options.get("dialect"));
+            return new SeonConnection(db, url, h2Mode);
+        } catch (RuntimeException e) {
+            throw SeonSqlException.toSQLException(e);
         }
-        SeonDatabase db = DatabaseRegistry.getOrOpen(parsed.canonicalKey, parsed.basePath);
-        boolean h2Mode = "h2".equalsIgnoreCase(parsed.options.get("mode"))
-                || "h2".equalsIgnoreCase(parsed.options.get("dialect"));
-        return new SeonConnection(db, url, h2Mode);
+    }
+
+    /** URL without its {@code ;key=} option, for anything stored, returned or printed. */
+    public static String redactUrl(String url) {
+        return url == null ? null : KEY_OPTION.matcher(url).replaceAll("");
     }
 
     @Override
@@ -62,7 +74,7 @@ public final class SeonDriver implements Driver {
 
     @Override
     public int getMinorVersion() {
-        return 0;
+        return 1;
     }
 
     @Override
@@ -77,7 +89,7 @@ public final class SeonDriver implements Driver {
 
     public static ParsedUrl parseUrl(String url) throws SQLException {
         if (url == null || !url.startsWith(URL_PREFIX)) {
-            throw new SQLException("Invalid SeonSQL JDBC URL: " + url);
+            throw SeonSqlException.toSQLException("Invalid SeonSQL JDBC URL: " + redactUrl(url), SqlState.UNABLE_TO_CONNECT);
         }
         String remainder = url.substring(URL_PREFIX.length());
         String targetPart = remainder;
@@ -109,7 +121,8 @@ public final class SeonDriver implements Driver {
         String pathStr = targetPart.startsWith("file:") ? targetPart.substring("file:".length()) : targetPart;
         pathStr = pathStr.trim();
         if (pathStr.isEmpty()) {
-            throw new SQLException("Database path cannot be empty in URL: " + url);
+            throw SeonSqlException.toSQLException("Database path cannot be empty in URL: " + redactUrl(url),
+                    SqlState.UNABLE_TO_CONNECT);
         }
         Path basePath = Path.of(pathStr).toAbsolutePath().normalize();
         return new ParsedUrl("file:" + basePath.toString(), basePath, options);

@@ -1,5 +1,6 @@
 package com.seonsql.sql.ast;
 
+import com.seonsql.catalog.CheckConstraint;
 import com.seonsql.catalog.ColumnDefinition;
 import com.seonsql.catalog.ForeignKeyDefinition;
 
@@ -26,8 +27,12 @@ public sealed interface Statement permits
             List<ColumnDefinition> columns,
             List<String> primaryKeyColumns,
             List<ForeignKeyDefinition> foreignKeys,
-            List<List<String>> uniqueConstraints
+            List<CreateTableStmt.UniqueKey> uniqueConstraints,
+            List<CheckConstraint> checks
     ) implements Statement {
+        /** @param name null when the constraint was not named */
+        public record UniqueKey(String name, List<String> columns) {
+        }
     }
 
     record DropTableStmt(String tableName, boolean ifExists, boolean cascade) implements Statement {
@@ -39,14 +44,18 @@ public sealed interface Statement permits
             AlterAction action,
             ColumnDefinition addedColumn,
             ForeignKeyDefinition addedForeignKey,
-            List<String> uniqueColumns,
+            List<String> constraintColumns,
             String constraintName,
-            String droppedName
+            String droppedName,
+            CheckConstraint addedCheck,
+            boolean ifColumnExists
     ) implements Statement {
         public enum AlterAction {
             ADD_COLUMN,
             ADD_FOREIGN_KEY,
             ADD_UNIQUE,
+            ADD_PRIMARY_KEY,
+            ADD_CHECK,
             DROP_COLUMN,
             DROP_CONSTRAINT,
             NOOP

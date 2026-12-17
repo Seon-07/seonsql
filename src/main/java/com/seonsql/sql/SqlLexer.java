@@ -30,7 +30,7 @@ public final class SqlLexer {
                 tokens.add(readStringLiteral(start));
             } else if (c == '"' || c == '`') {
                 tokens.add(readQuotedIdentifier(start, c));
-            } else if (Character.isDigit(c)) {
+            } else if (Character.isDigit(c) || (c == '.' && startsFraction(tokens))) {
                 tokens.add(readNumber(start));
             } else if (Character.isLetter(c) || c == '_') {
                 tokens.add(readIdentifier(start));
@@ -50,6 +50,19 @@ public final class SqlLexer {
         }
         tokens.add(new Token(TokenType.EOF, "", pos, false));
         return tokens;
+    }
+
+    /** '.5' is a number unless the dot is glued to an operand ("t.5", "(x).5" stay qualified references). */
+    private boolean startsFraction(List<Token> tokens) {
+        if (pos + 1 >= length || !Character.isDigit(sql.charAt(pos + 1))) {
+            return false;
+        }
+        if (tokens.isEmpty() || pos == 0) {
+            return true;
+        }
+        // keywords are IDENTIFIER tokens too, so look at the adjacent character instead of the token type
+        char prev = sql.charAt(pos - 1);
+        return !(Character.isLetterOrDigit(prev) || prev == '_' || prev == '$' || prev == ')' || prev == '"' || prev == '`');
     }
 
     private void skipWhitespaceAndComments() {

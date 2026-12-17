@@ -3,6 +3,7 @@ package com.seonsql.engine;
 import com.seonsql.exception.SeonSqlException;
 import com.seonsql.exception.SqlState;
 import com.seonsql.sql.ast.Expr;
+import com.seonsql.sql.ast.Statement;
 import com.seonsql.tx.Transaction;
 import com.seonsql.type.DataType;
 import com.seonsql.type.Value;
@@ -13,20 +14,138 @@ import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 public final class ExprEvaluator {
     private final QueryExecutor executor;
     private final Transaction tx;
     private final List<Value> params;
+    /** Boundary to the enclosing query's row when this evaluator runs a subquery; null at the top level. */
+    private final RowContext scope;
+    private final StatementCache subqueryCache;
+    /** Correlated subquery results of this evaluator keyed by the outer values the runs read. */
+    private final IdentityHashMap<Statement.SelectStmt, CorrelatedMemo> correlatedMemos = new IdentityHashMap<>();
+    private static final int MAX_MEMO_ENTRIES = 4096;
+    /** Result rows all correlated memos of one statement may hold; larger results are recomputed instead. */
+    static final long MAX_MEMO_ROWS = 100_000;
+    private static final int LIKE_ANY_ONE = -1;
+    private static final int LIKE_ANY_MANY = -2;
 
+    private final Map<LikeKey, int[]> likeCache = new HashMap<>();
+    /** Group being aggregated; null outside evalAggregateExpr and while evaluating an aggregate's argument. */
+    private AggregateFrame frame;
+
+    private record AggregateFrame(List<RowContext> groupRows, IdentityHashMap<Expr.FunctionCall, Value> memo) {
+    }
+
+    private record LikeKey(String pattern, Character escape, boolean caseInsensitive) {
+    }
+
+    /** Subquery state shared by every evaluator of one top-level statement. */
+    static final class StatementCache {
+        private final IdentityHashMap<Statement.SelectStmt, QueryResult> uncorrelated = new IdentityHashMap<>();
+        private long memoRows;
+    }
+
+    /** Top-level evaluator; one instance per statement, so its subquery cache is statement-scoped. */
     public ExprEvaluator(QueryExecutor executor, Transaction tx, List<Value> params) {
+        this(executor, tx, params, null, new StatementCache());
+    }
+
+    ExprEvaluator(
+            QueryExecutor executor,
+            Transaction tx,
+            List<Value> params,
+            RowContext scope,
+            StatementCache subqueryCache
+    ) {
         this.executor = executor;
         this.tx = tx;
         this.params = params;
+        this.scope = scope;
+        this.subqueryCache = subqueryCache;
+    }
+
+    RowContext scope() {
+        return scope;
+    }
+
+    /** @return true when ref is not a column of row's own layout but resolves in an enclosing query */
+    boolean isOuterReference(Expr.ColumnRef ref, RowContext.SchemaLayout localLayout) {
+        return scope != null
+                && localLayout.tryResolve(ref.qualifier(), ref.columnName()) < 0
+                && scope.canResolve(ref.qualifier(), ref.columnName());
+    }
+
+    /**
+     * Runs a subquery against the enclosing row (row, or this evaluator's own scope when row is null).
+     * The result is reused for the rest of the statement unless the run read an outer column or the
+     * subquery calls NEXT VALUE FOR anywhere (sequences advance on every call).
+     */
+    private QueryResult runSubquery(Statement.SelectStmt sub, RowContext row, boolean isExistsOnly) {
+        QueryResult cached = subqueryCache.uncorrelated.get(sub);
+        if (cached != null) {
+            return cached;
+        }
+        RowContext outer = row != null ? row : scope;
+        CorrelatedMemo memo = correlatedMemos.get(sub);
+        List<String> key = memo == null || outer == null ? null : memo.keyFor(outer);
+        QueryResult hit = key == null ? null : memo.results.get(key);
+        if (hit != null) {
+            return hit;
+        }
+        RowContext boundary = RowContext.boundary(outer);
+        QueryResult result = executor.executeSelect(sub, tx, params, boundary, subqueryCache, isExistsOnly);
+        if (containsNextValue(sub)) {
+            return result;
+        }
+        if (!boundary.wasOuterAccessed()) {
+            subqueryCache.uncorrelated.put(sub, result);
+            return result;
+        }
+        if (memo == null) {
+            memo = new CorrelatedMemo(new LinkedHashSet<>(), new HashMap<>());
+            correlatedMemos.put(sub, memo);
+        }
+        if (memo.refs.addAll(boundary.getOuterRefs())) {
+            // entries keyed on fewer columns cannot tell rows apart on the new ones
+            for (QueryResult dropped : memo.results.values()) {
+                subqueryCache.memoRows -= dropped.getRows().size();
+            }
+            memo.results.clear();
+            key = null;
+        }
+        if (key == null) {
+            key = memo.keyFor(outer);
+        }
+        int rows = result.getRows().size();
+        if (memo.results.size() < MAX_MEMO_ENTRIES && subqueryCache.memoRows + rows <= MAX_MEMO_ROWS) {
+            memo.results.put(key, result);
+            subqueryCache.memoRows += rows;
+        }
+        return result;
+    }
+
+    /**
+     * Same outer values for every column a run read means the run takes the same path and returns the same rows.
+     * @implNote key parts are type plus text, so DECIMAL 1.0 and 1.00 stay apart
+     */
+    private record CorrelatedMemo(Set<List<String>> refs, Map<List<String>, QueryResult> results) {
+        List<String> keyFor(RowContext outer) {
+            List<String> key = new ArrayList<>(refs.size());
+            for (List<String> ref : refs) {
+                Value v = outer.get(ref.get(0), ref.get(1));
+                key.add(v.isNull() ? null : v.getType() + ":" + v);
+            }
+            return key;
+        }
     }
 
     public Value eval(Expr expr, RowContext row) {
@@ -41,13 +160,15 @@ public final class ExprEvaluator {
             return params.get(idx);
         }
         if (expr instanceof Expr.ColumnRef ref) {
-            if (row == null) {
+            // no row: FROM-less select, VALUES, LIMIT/OFFSET, probe constant, or an empty group; only outer columns exist
+            RowContext ctx = row != null ? row : scope;
+            if (ctx == null) {
                 throw new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "Column referenced without FROM clause: " + ref.columnName());
             }
-            return row.get(ref.qualifier(), ref.columnName());
+            return ctx.get(ref.qualifier(), ref.columnName());
         }
         if (expr instanceof Expr.NextValueExpr nv) {
-            long val = executor.nextSequenceValue(nv.sequenceName(), tx);
+            long val = executor.nextSequenceValue(nv.sequenceName());
             return Value.ofBigInt(val);
         }
         if (expr instanceof Expr.Unary u) {
@@ -71,6 +192,13 @@ public final class ExprEvaluator {
             boolean result = v.isNull();
             return Value.ofBoolean(isNull.negated() ? !result : result);
         }
+        if (expr instanceof Expr.IsTruth truth) {
+            Value v = eval(truth.expr(), row);
+            if (v.isNull()) {
+                return Value.ofBoolean(truth.negated());
+            }
+            return Value.ofBoolean((v.asBoolean() == truth.truthValue()) ^ truth.negated());
+        }
         if (expr instanceof Expr.InList inList) {
             Value left = eval(inList.expr(), row);
             if (left.isNull()) {
@@ -92,10 +220,14 @@ public final class ExprEvaluator {
         }
         if (expr instanceof Expr.InSubquery inSub) {
             Value left = eval(inSub.expr(), row);
+            QueryResult subResult = runSubquery(inSub.subquery(), row, false);
+            // x IN (empty set) is FALSE even for a NULL x
+            if (subResult.getRows().isEmpty()) {
+                return Value.ofBoolean(inSub.negated());
+            }
             if (left.isNull()) {
                 return Value.NULL;
             }
-            QueryResult subResult = executor.executeSelect(inSub.subquery(), tx, params);
             boolean hasNull = false;
             for (Value[] subRow : subResult.getRows()) {
                 Value rv = subRow[0];
@@ -111,12 +243,12 @@ public final class ExprEvaluator {
             return Value.ofBoolean(inSub.negated());
         }
         if (expr instanceof Expr.ExistsSubquery ex) {
-            QueryResult subResult = executor.executeSelect(ex.subquery(), tx, params);
+            QueryResult subResult = runSubquery(ex.subquery(), row, true);
             boolean exists = !subResult.getRows().isEmpty();
             return Value.ofBoolean(ex.negated() ? !exists : exists);
         }
         if (expr instanceof Expr.ScalarSubquery sc) {
-            QueryResult subResult = executor.executeSelect(sc.subquery(), tx, params);
+            QueryResult subResult = runSubquery(sc.subquery(), row, false);
             if (subResult.getRows().isEmpty()) {
                 return Value.NULL;
             }
@@ -124,13 +256,13 @@ public final class ExprEvaluator {
         }
         if (expr instanceof Expr.Between bet) {
             Value v = eval(bet.expr(), row);
-            Value lo = eval(bet.low(), row);
-            Value hi = eval(bet.high(), row);
-            if (v.isNull() || lo.isNull() || hi.isNull()) {
-                return Value.NULL;
+            Value ge = applyBinaryOp(">=", v, eval(bet.low(), row));
+            Value le = applyBinaryOp("<=", v, eval(bet.high(), row));
+            Value inRange = combineLogical("AND", ge, le);
+            if (!bet.negated() || inRange.isNull()) {
+                return inRange;
             }
-            boolean inRange = v.compareTo(lo) >= 0 && v.compareTo(hi) <= 0;
-            return Value.ofBoolean(bet.negated() ? !inRange : inRange);
+            return Value.ofBoolean(!inRange.asBoolean());
         }
         if (expr instanceof Expr.Like like) {
             Value v = eval(like.expr(), row);
@@ -149,8 +281,25 @@ public final class ExprEvaluator {
             return Value.ofBoolean(like.negated() ? !matched : matched);
         }
         if (expr instanceof Expr.CastExpr cast) {
-            Value v = eval(cast.expr(), row);
-            return Value.coerce(v, cast.targetType());
+            Value v = Value.coerce(eval(cast.expr(), row), cast.targetType());
+            if (v.isNull()) {
+                return v;
+            }
+            if (cast.targetType() == DataType.VARCHAR && cast.length() > 0) {
+                String s = v.asString();
+                // CAST truncates silently, unlike store assignment
+                boolean tooLong = s.length() > cast.length() && s.codePointCount(0, s.length()) > cast.length();
+                return tooLong ? Value.ofVarchar(s.substring(0, s.offsetByCodePoints(0, cast.length()))) : v;
+            }
+            if (cast.targetType() == DataType.DECIMAL && cast.precision() > 0) {
+                BigDecimal scaled = v.asBigDecimal().setScale(cast.scale(), RoundingMode.HALF_UP);
+                if (scaled.precision() - scaled.scale() > cast.precision() - cast.scale()) {
+                    throw new SeonSqlException(SqlState.NUMERIC_OUT_OF_RANGE,
+                            "Value out of range for DECIMAL(" + cast.precision() + "," + cast.scale() + ")");
+                }
+                return Value.ofDecimal(scaled);
+            }
+            return v;
         }
         if (expr instanceof Expr.CaseExpr c) {
             if (c.operand() != null) {
@@ -171,6 +320,9 @@ public final class ExprEvaluator {
             return c.elseExpr() != null ? eval(c.elseExpr(), row) : Value.NULL;
         }
         if (expr instanceof Expr.FunctionCall fn) {
+            if (isAggregateFunction(fn.name())) {
+                return evalAggregateCall(fn);
+            }
             return evalScalarFunction(fn, row);
         }
         throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unsupported expression: " + expr);
@@ -184,43 +336,140 @@ public final class ExprEvaluator {
         return !v.isNull() && v.asBoolean();
     }
 
+    /** Evaluates expr once for the group; aggregate calls inside it are computed lazily over groupRows. */
     public Value evalAggregateExpr(Expr expr, List<RowContext> groupRows) {
-        if (expr instanceof Expr.FunctionCall fn && isAggregateFunction(fn.name())) {
-            return evalAggregateFunction(fn, groupRows);
+        AggregateFrame saved = frame;
+        frame = new AggregateFrame(groupRows, new IdentityHashMap<>());
+        try {
+            return eval(expr, groupRows.isEmpty() ? null : groupRows.get(0));
+        } finally {
+            frame = saved;
         }
-        if (expr instanceof Expr.Binary b) {
-            if ("AND".equalsIgnoreCase(b.op()) || "OR".equalsIgnoreCase(b.op())) {
-                Value left = evalAggregateExpr(b.left(), groupRows);
-                Value right = evalAggregateExpr(b.right(), groupRows);
-                return combineLogical(b.op(), left, right);
+    }
+
+    private Value evalAggregateCall(Expr.FunctionCall fn) {
+        AggregateFrame current = frame;
+        if (current == null) {
+            throw new SeonSqlException(SqlState.GROUPING_ERROR, "Aggregate function " + fn.name() + " is not allowed here");
+        }
+        Value memoized = current.memo().get(fn);
+        if (memoized != null) {
+            return memoized;
+        }
+        frame = null;
+        Value result;
+        try {
+            result = evalAggregateFunction(fn, current.groupRows());
+        } finally {
+            frame = current;
+        }
+        current.memo().put(fn, result);
+        return result;
+    }
+
+    /** Visits expr and its sub-expressions in pre-order; subquery bodies are not entered. */
+    public static void forEachNode(Expr expr, java.util.function.Consumer<Expr> visitor) {
+        if (expr == null) {
+            return;
+        }
+        visitor.accept(expr);
+        switch (expr) {
+            case Expr.Binary b -> {
+                forEachNode(b.left(), visitor);
+                forEachNode(b.right(), visitor);
             }
-            Value left = evalAggregateExpr(b.left(), groupRows);
-            Value right = evalAggregateExpr(b.right(), groupRows);
-            return applyBinaryOp(b.op(), left, right);
-        }
-        if (expr instanceof Expr.Unary u) {
-            Value v = evalAggregateExpr(u.expr(), groupRows);
-            if ("NOT".equalsIgnoreCase(u.op())) {
-                return v.isNull() ? Value.NULL : Value.ofBoolean(!v.asBoolean());
+            case Expr.Unary u -> forEachNode(u.expr(), visitor);
+            case Expr.IsNull n -> forEachNode(n.expr(), visitor);
+            case Expr.IsTruth t -> forEachNode(t.expr(), visitor);
+            case Expr.InList in -> {
+                forEachNode(in.expr(), visitor);
+                in.values().forEach(v -> forEachNode(v, visitor));
             }
-            if ("-".equals(u.op())) {
-                return Value.negate(v);
+            case Expr.InSubquery in -> forEachNode(in.expr(), visitor);
+            case Expr.Between b -> {
+                forEachNode(b.expr(), visitor);
+                forEachNode(b.low(), visitor);
+                forEachNode(b.high(), visitor);
             }
-            return v;
-        }
-        if (expr instanceof Expr.CastExpr cast) {
-            return Value.coerce(evalAggregateExpr(cast.expr(), groupRows), cast.targetType());
-        }
-        if (expr instanceof Expr.FunctionCall fn) {
-            RowContext sample = groupRows.isEmpty() ? null : groupRows.get(0);
-            if (containsAggregate(expr)) {
-                List<Value> evalArgs = fn.args().stream().map(a -> evalAggregateExpr(a, groupRows)).toList();
-                return applyScalarFunctionValues(fn.name(), evalArgs);
+            case Expr.Like l -> {
+                forEachNode(l.expr(), visitor);
+                forEachNode(l.pattern(), visitor);
+                forEachNode(l.escape(), visitor);
             }
-            return eval(expr, sample);
+            case Expr.FunctionCall f -> f.args().forEach(a -> forEachNode(a, visitor));
+            case Expr.CastExpr c -> forEachNode(c.expr(), visitor);
+            case Expr.CaseExpr c -> {
+                forEachNode(c.operand(), visitor);
+                for (Expr.WhenClause wc : c.whenClauses()) {
+                    forEachNode(wc.condition(), visitor);
+                    forEachNode(wc.result(), visitor);
+                }
+                forEachNode(c.elseExpr(), visitor);
+            }
+            default -> {
+            }
         }
-        RowContext sample = groupRows.isEmpty() ? null : groupRows.get(0);
-        return eval(expr, sample);
+    }
+
+    /** @return true when s or any subquery nested in it calls NEXT VALUE FOR */
+    static boolean containsNextValue(Statement.SelectStmt s) {
+        List<Expr> roots = new java.util.ArrayList<>();
+        s.items().forEach(item -> roots.add(item.expr()));
+        s.joins().forEach(join -> roots.add(join.onCondition()));
+        roots.add(s.where());
+        if (s.groupBy() != null) {
+            roots.addAll(s.groupBy());
+        }
+        roots.add(s.having());
+        if (s.orderBy() != null) {
+            s.orderBy().forEach(o -> roots.add(o.expr()));
+        }
+        roots.add(s.limit());
+        roots.add(s.offset());
+        boolean[] found = {false};
+        for (Expr root : roots) {
+            forEachNode(root, e -> {
+                Statement.SelectStmt nested = switch (e) {
+                    case Expr.InSubquery in -> in.subquery();
+                    case Expr.ExistsSubquery ex -> ex.subquery();
+                    case Expr.ScalarSubquery sc -> sc.subquery();
+                    default -> null;
+                };
+                if (e instanceof Expr.NextValueExpr || (nested != null && containsNextValue(nested))) {
+                    found[0] = true;
+                }
+            });
+        }
+        return found[0];
+    }
+
+    public static List<Expr.ColumnRef> collectColumnRefs(Expr expr) {
+        List<Expr.ColumnRef> refs = new java.util.ArrayList<>();
+        forEachNode(expr, e -> {
+            if (e instanceof Expr.ColumnRef ref) {
+                refs.add(ref);
+            }
+        });
+        return refs;
+    }
+
+    /** @throws SeonSqlException 0A000 when a CHECK uses a subquery, aggregate, parameter, DEFAULT or NEXT VALUE FOR */
+    public static void validateCheckExpression(Expr expr) {
+        forEachNode(expr, e -> {
+            boolean forbidden = switch (e) {
+                case Expr.InSubquery in -> true;
+                case Expr.ExistsSubquery ex -> true;
+                case Expr.ScalarSubquery sc -> true;
+                case Expr.Parameter p -> true;
+                case Expr.NextValueExpr n -> true;
+                case Expr.DefaultExpr d -> true;
+                case Expr.FunctionCall f -> isAggregateFunction(f.name());
+                default -> false;
+            };
+            if (forbidden) {
+                throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Not allowed in a CHECK constraint: " + e);
+            }
+        });
     }
 
     public static boolean isAggregateFunction(String name) {
@@ -253,6 +502,24 @@ public final class ExprEvaluator {
         }
         if (expr instanceof Expr.CastExpr c) {
             return containsAggregate(c.expr());
+        }
+        if (expr instanceof Expr.IsNull n) {
+            return containsAggregate(n.expr());
+        }
+        if (expr instanceof Expr.IsTruth t) {
+            return containsAggregate(t.expr());
+        }
+        if (expr instanceof Expr.Between b) {
+            return containsAggregate(b.expr()) || containsAggregate(b.low()) || containsAggregate(b.high());
+        }
+        if (expr instanceof Expr.InList in) {
+            return containsAggregate(in.expr()) || in.values().stream().anyMatch(ExprEvaluator::containsAggregate);
+        }
+        if (expr instanceof Expr.Like l) {
+            return containsAggregate(l.expr()) || containsAggregate(l.pattern()) || containsAggregate(l.escape());
+        }
+        if (expr instanceof Expr.InSubquery in) {
+            return containsAggregate(in.expr());
         }
         if (expr instanceof Expr.CaseExpr c) {
             if (containsAggregate(c.operand()) || containsAggregate(c.elseExpr())) {
@@ -294,13 +561,17 @@ public final class ExprEvaluator {
             return Value.ofBigInt(count);
         }
         Expr arg = fn.args().get(0);
+        List<Value> nonNull = new java.util.ArrayList<>(groupRows.size());
+        for (RowContext r : groupRows) {
+            Value v = eval(arg, r);
+            if (!v.isNull()) {
+                nonNull.add(v);
+            }
+        }
+        java.util.Collection<Value> inputs = fn.distinct() ? new java.util.LinkedHashSet<>(nonNull) : nonNull;
         if ("SUM".equals(name)) {
             Value acc = null;
-            for (RowContext r : groupRows) {
-                Value v = eval(arg, r);
-                if (v.isNull()) {
-                    continue;
-                }
+            for (Value v : inputs) {
                 if (acc == null) {
                     acc = v.getType() == DataType.INT ? Value.ofBigInt(v.asLong()) : v;
                 } else {
@@ -310,27 +581,18 @@ public final class ExprEvaluator {
             return acc == null ? Value.NULL : acc;
         }
         if ("AVG".equals(name)) {
-            BigDecimal sum = BigDecimal.ZERO;
-            long count = 0;
-            for (RowContext r : groupRows) {
-                Value v = eval(arg, r);
-                if (!v.isNull()) {
-                    sum = sum.add(v.asBigDecimal());
-                    count++;
-                }
-            }
-            if (count == 0) {
+            if (inputs.isEmpty()) {
                 return Value.NULL;
             }
-            return Value.ofDouble(sum.divide(BigDecimal.valueOf(count), 10, RoundingMode.HALF_UP).doubleValue());
+            BigDecimal sum = BigDecimal.ZERO;
+            for (Value v : inputs) {
+                sum = sum.add(v.asBigDecimal());
+            }
+            return Value.ofDouble(sum.divide(BigDecimal.valueOf(inputs.size()), 10, RoundingMode.HALF_UP).doubleValue());
         }
         if ("MIN".equals(name)) {
             Value best = null;
-            for (RowContext r : groupRows) {
-                Value v = eval(arg, r);
-                if (v.isNull()) {
-                    continue;
-                }
+            for (Value v : inputs) {
                 if (best == null || v.compareTo(best) < 0) {
                     best = v;
                 }
@@ -339,11 +601,7 @@ public final class ExprEvaluator {
         }
         if ("MAX".equals(name)) {
             Value best = null;
-            for (RowContext r : groupRows) {
-                Value v = eval(arg, r);
-                if (v.isNull()) {
-                    continue;
-                }
+            for (Value v : inputs) {
                 if (best == null || v.compareTo(best) > 0) {
                     best = v;
                 }
@@ -454,19 +712,25 @@ public final class ExprEvaluator {
                 yield Value.ofVarchar(sb.toString());
             }
             case "SUBSTRING", "SUBSTR" -> {
-                if (args.get(0).isNull()) {
+                if (args.stream().anyMatch(Value::isNull)) {
                     yield Value.NULL;
                 }
                 String s = args.get(0).asString();
-                int start = Math.max(0, args.get(1).asInt() - 1);
-                if (start >= s.length()) {
+                // standard window [start, start + len) clipped to [1, n]
+                long start = args.get(1).asLong();
+                long end = s.length() + 1L;
+                if (args.size() >= 3) {
+                    long len = args.get(2).asLong();
+                    if (len < 0) {
+                        throw new SeonSqlException(SqlState.SUBSTRING_ERROR, "Negative substring length: " + len);
+                    }
+                    end = Math.min(end, start > 0 && len > Long.MAX_VALUE - start ? Long.MAX_VALUE : start + len);
+                }
+                long from = Math.max(start, 1L);
+                if (end <= from) {
                     yield Value.ofVarchar("");
                 }
-                if (args.size() >= 3) {
-                    int len = args.get(2).asInt();
-                    yield Value.ofVarchar(s.substring(start, Math.min(s.length(), start + len)));
-                }
-                yield Value.ofVarchar(s.substring(start));
+                yield Value.ofVarchar(s.substring((int) (from - 1), (int) (end - 1)));
             }
             case "ABS" -> {
                 Value v = args.get(0);
@@ -474,8 +738,7 @@ public final class ExprEvaluator {
                     yield Value.NULL;
                 }
                 yield switch (v.getType()) {
-                    case INT -> Value.ofInt(Math.abs(v.asInt()));
-                    case BIGINT -> Value.ofBigInt(Math.abs(v.asLong()));
+                    case INT, BIGINT -> Value.negate(v).compareTo(v) > 0 ? Value.negate(v) : v;
                     case DOUBLE -> Value.ofDouble(Math.abs(v.asDouble()));
                     case DECIMAL -> Value.ofDecimal(v.asBigDecimal().abs());
                     default -> throw new SeonSqlException(SqlState.DATA_TYPE_MISMATCH, "ABS requires numeric argument");
@@ -497,27 +760,74 @@ public final class ExprEvaluator {
                 }
                 yield a;
             }
-            case "VERSION" -> Value.ofVarchar("SeonSQL 1.0.0");
+            case "VERSION" -> Value.ofVarchar("SeonSQL 1.1.0");
             default -> throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unknown function: " + name);
         };
     }
 
+    /**
+     * Wildcard match with one backtrack point (the latest %), O(len(text) x len(pattern)) in the worst case.
+     * @implNote no regex: java.util.regex backtracks exponentially on patterns like %a%a%a...%b
+     */
     private boolean matchLike(String text, String pattern, Character escape, boolean caseInsensitive) {
-        StringBuilder regex = new StringBuilder("^");
-        for (int i = 0; i < pattern.length(); i++) {
-            char c = pattern.charAt(i);
-            if (escape != null && c == escape && i + 1 < pattern.length()) {
-                regex.append(Pattern.quote(String.valueOf(pattern.charAt(++i))));
-            } else if (c == '%') {
-                regex.append(".*");
-            } else if (c == '_') {
-                regex.append('.');
+        LikeKey key = new LikeKey(pattern, escape, caseInsensitive);
+        int[] pat = likeCache.get(key);
+        if (pat == null) {
+            if (likeCache.size() >= 64) {
+                likeCache.clear();
+            }
+            pat = compileLike(pattern, escape);
+            likeCache.put(key, pat);
+        }
+        int[] s = text.codePoints().toArray();
+        int t = 0;
+        int p = 0;
+        int starP = -1;
+        int starT = 0;
+        while (t < s.length) {
+            if (p < pat.length && pat[p] == LIKE_ANY_MANY) {
+                starP = p++;
+                starT = t;
+                continue;
+            }
+            boolean same = p < pat.length && (pat[p] == LIKE_ANY_ONE || pat[p] == s[t] || caseInsensitive
+                    && (Character.toLowerCase(pat[p]) == Character.toLowerCase(s[t])
+                    || Character.toUpperCase(pat[p]) == Character.toUpperCase(s[t])));
+            if (same) {
+                p++;
+                t++;
+            } else if (starP >= 0) {
+                p = starP + 1;
+                t = ++starT;
             } else {
-                regex.append(Pattern.quote(String.valueOf(c)));
+                return false;
             }
         }
-        regex.append('$');
-        int flags = Pattern.DOTALL | (caseInsensitive ? Pattern.CASE_INSENSITIVE : 0);
-        return Pattern.compile(regex.toString(), flags).matcher(text).matches();
+        while (p < pat.length && pat[p] == LIKE_ANY_MANY) {
+            p++;
+        }
+        return p == pat.length;
+    }
+
+    /** @return code points, with LIKE_ANY_ONE for _ and LIKE_ANY_MANY for a run of % */
+    private static int[] compileLike(String pattern, Character escape) {
+        int[] cps = pattern.codePoints().toArray();
+        int[] out = new int[cps.length];
+        int n = 0;
+        for (int i = 0; i < cps.length; i++) {
+            int c = cps[i];
+            if (escape != null && c == escape && i + 1 < cps.length) {
+                out[n++] = cps[++i];
+            } else if (c == '%') {
+                if (n == 0 || out[n - 1] != LIKE_ANY_MANY) {
+                    out[n++] = LIKE_ANY_MANY;
+                }
+            } else if (c == '_') {
+                out[n++] = LIKE_ANY_ONE;
+            } else {
+                out[n++] = c;
+            }
+        }
+        return java.util.Arrays.copyOf(out, n);
     }
 }

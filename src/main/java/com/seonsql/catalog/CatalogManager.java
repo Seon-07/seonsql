@@ -5,13 +5,17 @@ import com.seonsql.exception.SqlState;
 import com.seonsql.type.DataType;
 
 import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -21,7 +25,8 @@ import java.util.Map;
 
 public final class CatalogManager {
     private static final int MAGIC = 0x53454F4E;
-    private static final int VERSION = 1;
+    /** v2 appends CHECK constraints to each table record; v1 stays readable (one-way upgrade). */
+    private static final int VERSION = 2;
 
     private final Path catalogPath;
     private final Map<String, TableMetadata> tables;
@@ -115,20 +120,72 @@ public final class CatalogManager {
         if (catalogPath == null) {
             return;
         }
+        writeAtomically(catalogPath, serializeToBytes());
+    }
+
+    /** Durably replaces the target file: fsynced temp file, atomic rename, then directory fsync. */
+    public static void writeAtomically(Path target, byte[] bytes) {
         try {
-            Path parent = catalogPath.getParent();
+            Path parent = target.toAbsolutePath().getParent();
             if (parent != null && !Files.exists(parent)) {
                 Files.createDirectories(parent);
             }
-            Path tmp = catalogPath.resolveSibling(catalogPath.getFileName() + ".tmp");
-            try (DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp)))) {
-                writeCatalog(dos);
-                dos.flush();
+            Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+            try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                    StandardOpenOption.TRUNCATE_EXISTING)) {
+                ByteBuffer buf = ByteBuffer.wrap(bytes);
+                while (buf.hasRemaining()) {
+                    ch.write(buf);
+                }
+                ch.force(true);
             }
-            Files.move(tmp, catalogPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            if (parent != null) {
+                FileChannel dir;
+                try {
+                    dir = FileChannel.open(parent, StandardOpenOption.READ);
+                } catch (IOException e) {
+                    // Windows cannot open a directory as a channel; elsewhere the rename may not be durable
+                    boolean isWindows = System.getProperty("os.name", "").regionMatches(true, 0, "Windows", 0, 7);
+                    if (!isWindows && !(e instanceof AccessDeniedException)) {
+                        throw e;
+                    }
+                    dir = null;
+                }
+                if (dir != null) {
+                    try (FileChannel openDir = dir) {
+                        openDir.force(true);
+                    }
+                }
+            }
         } catch (IOException e) {
-            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to save catalog", e);
+            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to write file atomically: " + target, e);
         }
+    }
+
+    public synchronized Snapshot snapshot() {
+        return new Snapshot(serializeToBytes(), Collections.unmodifiableMap(new LinkedHashMap<>(sequences)));
+    }
+
+    /** Puts back the tables and the set of sequences of the snapshot; sequence values are kept, not rolled back. */
+    public synchronized void restore(Snapshot snapshot) {
+        Map<String, TableMetadata> restoredTables = new LinkedHashMap<>();
+        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(snapshot.image()))) {
+            readCatalog(dis, restoredTables, new LinkedHashMap<>());
+        } catch (IOException e) {
+            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to restore catalog", e);
+        }
+        tables.clear();
+        tables.putAll(restoredTables);
+        sequences.clear();
+        sequences.putAll(snapshot.sequences());
+    }
+
+    /**
+     * Catalog state for an in-memory rollback.
+     * @implNote sequences are the live objects, not copies: values handed out after the snapshot stay consumed
+     */
+    public record Snapshot(byte[] image, Map<String, SequenceMetadata> sequences) {
     }
 
     private void writeCatalog(DataOutputStream dos) throws IOException {
@@ -172,6 +229,8 @@ public final class CatalogManager {
                 dos.writeUTF(fk.getColumnName());
                 dos.writeUTF(fk.getReferencedTable());
                 dos.writeUTF(fk.getReferencedColumn());
+                dos.writeByte(fk.getOnDelete().getCode());
+                dos.writeByte(fk.getOnUpdate().getCode());
             }
             List<IndexDefinition> idxs = table.getIndexes();
             dos.writeInt(idxs.size());
@@ -182,6 +241,12 @@ public final class CatalogManager {
                 for (String col : idx.getColumns()) {
                     dos.writeUTF(col);
                 }
+            }
+            List<CheckConstraint> checks = table.getChecks();
+            dos.writeInt(checks.size());
+            for (CheckConstraint check : checks) {
+                dos.writeUTF(check.name());
+                dos.writeUTF(check.sqlText());
             }
         }
         dos.writeInt(sequences.size());
@@ -197,73 +262,99 @@ public final class CatalogManager {
             return;
         }
         try (DataInputStream dis = new DataInputStream(new BufferedInputStream(Files.newInputStream(catalogPath)))) {
-            int magic = dis.readInt();
-            int version = dis.readInt();
-            if (magic != MAGIC || version != VERSION) {
-                throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Corrupt catalog file");
-            }
-            int tableCount = dis.readInt();
-            for (int t = 0; t < tableCount; t++) {
-                String tableName = dis.readUTF();
-                long autoInc = dis.readLong();
-                int colCount = dis.readInt();
-                List<ColumnDefinition> cols = new ArrayList<>(colCount);
-                for (int c = 0; c < colCount; c++) {
-                    String name = dis.readUTF();
-                    DataType type = DataType.fromCode(dis.readByte());
-                    boolean nullable = dis.readBoolean();
-                    boolean pk = dis.readBoolean();
-                    boolean isAutoInc = dis.readBoolean();
-                    boolean unique = dis.readBoolean();
-                    String defLit = dis.readBoolean() ? dis.readUTF() : null;
-                    int len = dis.readInt();
-                    int prec = dis.readInt();
-                    int scale = dis.readInt();
-                    cols.add(new ColumnDefinition(name, type, nullable, pk, isAutoInc, unique, defLit, len, prec, scale));
-                }
-                int pkCount = dis.readInt();
-                List<String> pkCols = new ArrayList<>(pkCount);
-                for (int p = 0; p < pkCount; p++) {
-                    pkCols.add(dis.readUTF());
-                }
-                int pageCount = dis.readInt();
-                List<Integer> pages = new ArrayList<>(pageCount);
-                for (int p = 0; p < pageCount; p++) {
-                    pages.add(dis.readInt());
-                }
-                int fkCount = dis.readInt();
-                List<ForeignKeyDefinition> fks = new ArrayList<>(fkCount);
-                for (int f = 0; f < fkCount; f++) {
-                    String cName = dis.readUTF();
-                    String colName = dis.readUTF();
-                    String refTable = dis.readUTF();
-                    String refCol = dis.readUTF();
-                    fks.add(new ForeignKeyDefinition(cName, colName, refTable, refCol));
-                }
-                int idxCount = dis.readInt();
-                List<IndexDefinition> idxs = new ArrayList<>(idxCount);
-                for (int i = 0; i < idxCount; i++) {
-                    String idxName = dis.readUTF();
-                    boolean unique = dis.readBoolean();
-                    int idxColCount = dis.readInt();
-                    List<String> idxCols = new ArrayList<>(idxColCount);
-                    for (int j = 0; j < idxColCount; j++) {
-                        idxCols.add(dis.readUTF());
-                    }
-                    idxs.add(new IndexDefinition(idxName, tableName, idxCols, unique));
-                }
-                TableMetadata meta = new TableMetadata(tableName, cols, pkCols, fks, idxs, pages, autoInc);
-                tables.put(tableName.toLowerCase(), meta);
-            }
-            int seqCount = dis.readInt();
-            for (int s = 0; s < seqCount; s++) {
-                String name = dis.readUTF();
-                long nextVal = dis.readLong();
-                long inc = dis.readLong();
-                sequences.put(name.toLowerCase(), new SequenceMetadata(name, nextVal, inc));
-            }
+            readCatalog(dis, tables, sequences);
         } catch (IOException e) {
             throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to load catalog", e);
+        }
+    }
+
+    private static void readCatalog(
+            DataInputStream dis,
+            Map<String, TableMetadata> tables,
+            Map<String, SequenceMetadata> sequences
+    ) throws IOException {
+        int magic = dis.readInt();
+        int version = dis.readInt();
+        if (magic != MAGIC || (version != 1 && version != VERSION)) {
+            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Corrupt catalog file");
+        }
+        int tableCount = dis.readInt();
+        for (int t = 0; t < tableCount; t++) {
+            String tableName = dis.readUTF();
+            long autoInc = dis.readLong();
+            int colCount = dis.readInt();
+            List<ColumnDefinition> cols = new ArrayList<>(colCount);
+            for (int c = 0; c < colCount; c++) {
+                String name = dis.readUTF();
+                DataType type = DataType.fromCode(dis.readByte());
+                boolean nullable = dis.readBoolean();
+                boolean pk = dis.readBoolean();
+                boolean isAutoInc = dis.readBoolean();
+                boolean unique = dis.readBoolean();
+                String defLit = dis.readBoolean() ? dis.readUTF() : null;
+                int len = dis.readInt();
+                int prec = dis.readInt();
+                int scale = dis.readInt();
+                if (version == 1 && type == DataType.VARCHAR && len == 255) {
+                    // v1 defaulted every column to 255 and an explicit VARCHAR(255) looks the same: keep it unbounded
+                    len = 0;
+                }
+                cols.add(new ColumnDefinition(name, type, nullable, pk, isAutoInc, unique, defLit, len, prec, scale));
+            }
+            int pkCount = dis.readInt();
+            List<String> pkCols = new ArrayList<>(pkCount);
+            for (int p = 0; p < pkCount; p++) {
+                pkCols.add(dis.readUTF());
+            }
+            int pageCount = dis.readInt();
+            List<Integer> pages = new ArrayList<>(pageCount);
+            for (int p = 0; p < pageCount; p++) {
+                pages.add(dis.readInt());
+            }
+            int fkCount = dis.readInt();
+            List<ForeignKeyDefinition> fks = new ArrayList<>(fkCount);
+            for (int f = 0; f < fkCount; f++) {
+                String cName = dis.readUTF();
+                String colName = dis.readUTF();
+                String refTable = dis.readUTF();
+                String refCol = dis.readUTF();
+                // v1 predates referential actions; it always enforced the reference strictly
+                ForeignKeyDefinition.Action onDelete = ForeignKeyDefinition.Action.RESTRICT;
+                ForeignKeyDefinition.Action onUpdate = ForeignKeyDefinition.Action.RESTRICT;
+                if (version >= 2) {
+                    onDelete = ForeignKeyDefinition.Action.fromCode(dis.readByte());
+                    onUpdate = ForeignKeyDefinition.Action.fromCode(dis.readByte());
+                }
+                fks.add(new ForeignKeyDefinition(cName, colName, refTable, refCol, onDelete, onUpdate));
+            }
+            int idxCount = dis.readInt();
+            List<IndexDefinition> idxs = new ArrayList<>(idxCount);
+            for (int i = 0; i < idxCount; i++) {
+                String idxName = dis.readUTF();
+                boolean unique = dis.readBoolean();
+                int idxColCount = dis.readInt();
+                List<String> idxCols = new ArrayList<>(idxColCount);
+                for (int j = 0; j < idxColCount; j++) {
+                    idxCols.add(dis.readUTF());
+                }
+                idxs.add(new IndexDefinition(idxName, tableName, idxCols, unique));
+            }
+            List<CheckConstraint> checks = new ArrayList<>();
+            if (version >= 2) {
+                int checkCount = dis.readInt();
+                for (int c = 0; c < checkCount; c++) {
+                    checks.add(new CheckConstraint(dis.readUTF(), dis.readUTF()));
+                }
+            }
+            TableMetadata meta = new TableMetadata(tableName, cols, pkCols, fks, idxs, checks, pages, autoInc);
+            tables.put(tableName.toLowerCase(), meta);
+        }
+        int seqCount = dis.readInt();
+        for (int s = 0; s < seqCount; s++) {
+            String name = dis.readUTF();
+            long nextVal = dis.readLong();
+            long inc = dis.readLong();
+            sequences.put(name.toLowerCase(), new SequenceMetadata(name, nextVal, inc));
         }
     }
 

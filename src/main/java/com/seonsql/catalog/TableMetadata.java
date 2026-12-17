@@ -17,6 +17,7 @@ public final class TableMetadata {
     private final List<Integer> pageIds;
     private final List<ForeignKeyDefinition> foreignKeys;
     private final List<IndexDefinition> indexes;
+    private final List<CheckConstraint> checks;
     private long autoIncrementCounter;
 
     public TableMetadata(
@@ -28,18 +29,27 @@ public final class TableMetadata {
             List<Integer> pageIds,
             long autoIncrementCounter
     ) {
+        this(tableName, columns, primaryKeyColumns, foreignKeys, indexes, List.of(), pageIds, autoIncrementCounter);
+    }
+
+    public TableMetadata(
+            String tableName,
+            List<ColumnDefinition> columns,
+            List<String> primaryKeyColumns,
+            List<ForeignKeyDefinition> foreignKeys,
+            List<IndexDefinition> indexes,
+            List<CheckConstraint> checks,
+            List<Integer> pageIds,
+            long autoIncrementCounter
+    ) {
         this.tableName = tableName;
         this.columns = new ArrayList<>(columns);
         this.columnIndexMap = new HashMap<>();
-        for (int i = 0; i < this.columns.size(); i++) {
-            String key = this.columns.get(i).getName().toLowerCase();
-            if (this.columnIndexMap.put(key, i) != null) {
-                throw new SeonSqlException(SqlState.DUPLICATE_COLUMN, "Duplicate column: " + this.columns.get(i).getName());
-            }
-        }
+        rebuildColumnIndex();
         this.primaryKeyColumns = new ArrayList<>(primaryKeyColumns);
         this.foreignKeys = new ArrayList<>(foreignKeys);
         this.indexes = new ArrayList<>(indexes);
+        this.checks = new ArrayList<>(checks);
         this.pageIds = new ArrayList<>(pageIds);
         this.autoIncrementCounter = autoIncrementCounter;
     }
@@ -69,11 +79,27 @@ public final class TableMetadata {
         return Collections.unmodifiableList(primaryKeyColumns);
     }
 
-    public List<Integer> getPageIds() {
-        return pageIds;
+    public synchronized List<Integer> getPageIds() {
+        return List.copyOf(pageIds);
     }
 
-    public void addPageId(int pageId) {
+    public synchronized int pageCount() {
+        return pageIds.size();
+    }
+
+    public synchronized int pageIdAt(int index) {
+        return pageIds.get(index);
+    }
+
+    /** Rolls the page list and auto-increment counter back to a savepoint mark; pages are only ever appended. */
+    public synchronized void resetTo(int pageCount, long autoIncrementCounter) {
+        if (pageIds.size() > pageCount) {
+            pageIds.subList(pageCount, pageIds.size()).clear();
+        }
+        this.autoIncrementCounter = autoIncrementCounter;
+    }
+
+    public synchronized void addPageId(int pageId) {
         if (!pageIds.contains(pageId)) {
             pageIds.add(pageId);
         }
@@ -97,6 +123,53 @@ public final class TableMetadata {
 
     public void removeIndex(String indexName) {
         indexes.removeIf(idx -> idx.getName().equalsIgnoreCase(indexName));
+    }
+
+    public List<CheckConstraint> getChecks() {
+        return Collections.unmodifiableList(checks);
+    }
+
+    public void addCheck(CheckConstraint check) {
+        checks.add(check);
+    }
+
+    public boolean removeCheck(String name) {
+        return checks.removeIf(c -> c.name().equalsIgnoreCase(name));
+    }
+
+    /** Removes the column definition only; callers rewrite the stored rows. */
+    public void dropColumn(String colName) {
+        int idx = getColumnIndex(colName);
+        if (idx < 0) {
+            throw new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "Column not found: " + colName);
+        }
+        columns.remove(idx);
+        rebuildColumnIndex();
+    }
+
+    public void setPrimaryKey(List<String> pkColumns) {
+        primaryKeyColumns.clear();
+        primaryKeyColumns.addAll(pkColumns);
+        for (int i = 0; i < columns.size(); i++) {
+            ColumnDefinition col = columns.get(i);
+            if (pkColumns.stream().anyMatch(pk -> pk.equalsIgnoreCase(col.getName()))) {
+                columns.set(i, col.withPrimaryKey(true));
+            }
+        }
+    }
+
+    public void removeForeignKeysTo(String referencedTable) {
+        foreignKeys.removeIf(fk -> fk.getReferencedTable().equalsIgnoreCase(referencedTable));
+    }
+
+    private void rebuildColumnIndex() {
+        columnIndexMap.clear();
+        for (int i = 0; i < columns.size(); i++) {
+            String key = columns.get(i).getName().toLowerCase();
+            if (columnIndexMap.put(key, i) != null) {
+                throw new SeonSqlException(SqlState.DUPLICATE_COLUMN, "Duplicate column: " + columns.get(i).getName());
+            }
+        }
     }
 
     public void addColumn(ColumnDefinition col) {

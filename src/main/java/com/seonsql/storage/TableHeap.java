@@ -21,41 +21,7 @@ public final class TableHeap {
     public RecordId insert(byte[] recordBytes) {
         boolean overflow = recordBytes.length > SlottedPage.MAX_INLINE_SIZE;
         int firstOverflowPageId = overflow ? writeOverflowChain(recordBytes) : -1;
-
-        List<Integer> pageIds = metadata.getPageIds();
-        for (int i = pageIds.size() - 1; i >= 0; i--) {
-            int pageId = pageIds.get(i);
-            BufferFrame frame = bufferPool.fetchPage(pageId);
-            try {
-                SlottedPage page = new SlottedPage(frame.getData());
-                int slotId = overflow
-                        ? page.insertOverflowPointer(firstOverflowPageId, recordBytes.length)
-                        : page.insertInline(recordBytes);
-                if (slotId != -1) {
-                    bufferPool.unpinPage(pageId, true);
-                    return new RecordId(pageId, slotId);
-                }
-                bufferPool.unpinPage(pageId, false);
-            } catch (RuntimeException e) {
-                bufferPool.unpinPage(pageId, false);
-                throw e;
-            }
-        }
-
-        BufferFrame newFrame = bufferPool.newPage();
-        int newPageId = newFrame.getPageId();
-        try {
-            SlottedPage newPage = SlottedPage.init(newFrame.getData());
-            int slotId = overflow
-                    ? newPage.insertOverflowPointer(firstOverflowPageId, recordBytes.length)
-                    : newPage.insertInline(recordBytes);
-            metadata.addPageId(newPageId);
-            bufferPool.unpinPage(newPageId, true);
-            return new RecordId(newPageId, slotId);
-        } catch (RuntimeException e) {
-            bufferPool.unpinPage(newPageId, false);
-            throw e;
-        }
+        return insertPreAllocated(recordBytes, overflow, firstOverflowPageId);
     }
 
     public byte[] read(RecordId rid) {
@@ -80,14 +46,14 @@ public final class TableHeap {
         int firstOverflowPageId = overflow ? writeOverflowChain(newBytes) : -1;
 
         BufferFrame frame = bufferPool.fetchPage(rid.pageId());
-        boolean updatedInPlace;
         try {
             SlottedPage page = new SlottedPage(frame.getData());
             if (!page.isSlotAlive(rid.slotId())) {
                 bufferPool.unpinPage(rid.pageId(), false);
                 return null;
             }
-            updatedInPlace = overflow
+            bufferPool.captureBeforeModify(rid.pageId(), frame.getData());
+            boolean updatedInPlace = overflow
                     ? page.updateOverflowPointer(rid.slotId(), firstOverflowPageId, newBytes.length)
                     : page.updateInline(rid.slotId(), newBytes);
             if (updatedInPlace) {
@@ -104,23 +70,23 @@ public final class TableHeap {
     }
 
     private RecordId insertPreAllocated(byte[] recordBytes, boolean overflow, int firstOverflowPageId) {
-        List<Integer> pageIds = metadata.getPageIds();
-        for (int i = pageIds.size() - 1; i >= 0; i--) {
-            int pageId = pageIds.get(i);
+        for (int i = metadata.pageCount() - 1; i >= 0; i--) {
+            int pageId = metadata.pageIdAt(i);
             BufferFrame frame = bufferPool.fetchPage(pageId);
+            int slotId = -1;
             try {
                 SlottedPage page = new SlottedPage(frame.getData());
-                int slotId = overflow
-                        ? page.insertOverflowPointer(firstOverflowPageId, recordBytes.length)
-                        : page.insertInline(recordBytes);
-                if (slotId != -1) {
-                    bufferPool.unpinPage(pageId, true);
-                    return new RecordId(pageId, slotId);
+                if (page.canInsert(overflow ? SlottedPage.OVERFLOW_POINTER_SIZE : recordBytes.length)) {
+                    bufferPool.captureBeforeModify(pageId, frame.getData());
+                    slotId = overflow
+                            ? page.insertOverflowPointer(firstOverflowPageId, recordBytes.length)
+                            : page.insertInline(recordBytes);
                 }
-                bufferPool.unpinPage(pageId, false);
-            } catch (RuntimeException e) {
-                bufferPool.unpinPage(pageId, false);
-                throw e;
+            } finally {
+                bufferPool.unpinPage(pageId, slotId != -1);
+            }
+            if (slotId != -1) {
+                return new RecordId(pageId, slotId);
             }
         }
         BufferFrame newFrame = bufferPool.newPage();
@@ -143,6 +109,11 @@ public final class TableHeap {
         BufferFrame frame = bufferPool.fetchPage(rid.pageId());
         try {
             SlottedPage page = new SlottedPage(frame.getData());
+            if (!page.isSlotAlive(rid.slotId())) {
+                bufferPool.unpinPage(rid.pageId(), false);
+                return false;
+            }
+            bufferPool.captureBeforeModify(rid.pageId(), frame.getData());
             boolean deleted = page.deleteSlot(rid.slotId());
             bufferPool.unpinPage(rid.pageId(), deleted);
             return deleted;
@@ -154,7 +125,7 @@ public final class TableHeap {
 
     public List<HeapRow> scanAll() {
         List<HeapRow> results = new ArrayList<>();
-        for (int pageId : new ArrayList<>(metadata.getPageIds())) {
+        for (int pageId : metadata.getPageIds()) {
             BufferFrame frame = bufferPool.fetchPage(pageId);
             try {
                 SlottedPage page = new SlottedPage(frame.getData());
@@ -180,9 +151,10 @@ public final class TableHeap {
     }
 
     public void compactAllPages() {
-        for (int pageId : new ArrayList<>(metadata.getPageIds())) {
+        for (int pageId : metadata.getPageIds()) {
             BufferFrame frame = bufferPool.fetchPage(pageId);
             try {
+                bufferPool.captureBeforeModify(pageId, frame.getData());
                 SlottedPage page = new SlottedPage(frame.getData());
                 page.compact();
                 bufferPool.unpinPage(pageId, true);

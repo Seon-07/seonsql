@@ -1,6 +1,6 @@
 package com.seonsql.jdbc;
 
-import com.seonsql.engine.QueryResult;
+import com.seonsql.exception.SeonSqlException;
 import com.seonsql.sql.SqlParser;
 import com.seonsql.type.Value;
 
@@ -24,6 +24,9 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLXML;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
@@ -33,13 +36,30 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
     private final String sql;
     private final int paramCount;
     private final List<Value> parameters;
-    private final List<List<Value>> batchParameters = new ArrayList<>();
 
-    public SeonPreparedStatement(SeonConnection connection, String sql) {
+    public SeonPreparedStatement(SeonConnection connection, String sql) throws SQLException {
         super(connection);
         this.sql = sql;
-        this.paramCount = SqlParser.countParameters(sql);
+        try {
+            this.paramCount = SqlParser.countParameters(sql);
+        } catch (RuntimeException e) {
+            throw SeonSqlException.toSQLException(e);
+        }
         this.parameters = new ArrayList<>(Collections.nCopies(this.paramCount, Value.NULL));
+    }
+
+    private static Value bind(Object x) throws SQLException {
+        try {
+            return Value.fromJavaObject(x);
+        } catch (RuntimeException e) {
+            throw SeonSqlException.toSQLException(e);
+        }
+    }
+
+    /** Wall clock of the instant in the calendar's zone; a null calendar means the JVM zone. */
+    private static LocalDateTime wallClock(java.util.Date x, Calendar cal) {
+        ZoneId zone = cal == null ? ZoneId.systemDefault() : cal.getTimeZone().toZoneId();
+        return Instant.ofEpochMilli(x.getTime()).atZone(zone).toLocalDateTime();
     }
 
     private void setParam(int parameterIndex, Value value) throws SQLException {
@@ -55,28 +75,17 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public ResultSet executeQuery() throws SQLException {
-        ensureOpen();
-        QueryResult result = connection.executeSql(sql, new ArrayList<>(parameters));
-        applyResult(result);
-        if (currentResultSet == null) {
-            return new SeonResultSet(this, Collections.emptyList(), Collections.emptyList());
-        }
-        return currentResultSet;
+        return runQuery(sql, new ArrayList<>(parameters));
     }
 
     @Override
     public int executeUpdate() throws SQLException {
-        ensureOpen();
-        QueryResult result = connection.executeSql(sql, new ArrayList<>(parameters));
-        applyResult(result);
-        return Math.max(0, currentUpdateCount);
+        return runUpdate(sql, new ArrayList<>(parameters));
     }
 
     @Override
     public boolean execute() throws SQLException {
-        ensureOpen();
-        QueryResult result = connection.executeSql(sql, new ArrayList<>(parameters));
-        return applyResult(result);
+        return runAny(sql, new ArrayList<>(parameters));
     }
 
     @Override
@@ -126,7 +135,7 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setBigDecimal(int parameterIndex, BigDecimal x) throws SQLException {
-        setParam(parameterIndex, x == null ? Value.NULL : Value.ofDecimal(x));
+        setParam(parameterIndex, bind(x));
     }
 
     @Override
@@ -141,18 +150,7 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setBytes(int parameterIndex, byte[] x) throws SQLException {
-        if (x == null) {
-            setParam(parameterIndex, Value.NULL);
-            return;
-        }
-        if (x.length == 16) {
-            java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(x);
-            long msb = bb.getLong();
-            long lsb = bb.getLong();
-            setParam(parameterIndex, Value.ofVarchar(new java.util.UUID(msb, lsb).toString()));
-            return;
-        }
-        setParam(parameterIndex, Value.ofVarchar(java.util.Base64.getEncoder().encodeToString(x)));
+        setParam(parameterIndex, bind(x));
     }
 
     @Override
@@ -162,7 +160,7 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setDate(int parameterIndex, Date x, Calendar cal) throws SQLException {
-        setDate(parameterIndex, x);
+        setDate(parameterIndex, x == null || cal == null ? x : Date.valueOf(wallClock(x, cal).toLocalDate()));
     }
 
     @Override
@@ -172,7 +170,7 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setTime(int parameterIndex, Time x, Calendar cal) throws SQLException {
-        setTime(parameterIndex, x);
+        setTime(parameterIndex, x == null || cal == null ? x : Time.valueOf(wallClock(x, cal).toLocalTime()));
     }
 
     @Override
@@ -182,22 +180,28 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setTimestamp(int parameterIndex, Timestamp x, Calendar cal) throws SQLException {
-        setTimestamp(parameterIndex, x);
+        if (x == null || cal == null) {
+            setTimestamp(parameterIndex, x);
+            return;
+        }
+        Timestamp local = Timestamp.valueOf(wallClock(x, cal));
+        local.setNanos(x.getNanos());
+        setTimestamp(parameterIndex, local);
     }
 
     @Override
     public void setObject(int parameterIndex, Object x) throws SQLException {
-        setParam(parameterIndex, Value.fromJavaObject(x));
+        setParam(parameterIndex, bind(x));
     }
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType) throws SQLException {
-        setParam(parameterIndex, Value.fromJavaObject(x));
+        setParam(parameterIndex, bind(x));
     }
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType, int scaleOrLength) throws SQLException {
-        setParam(parameterIndex, Value.fromJavaObject(x));
+        setParam(parameterIndex, bind(x));
     }
 
     @Override
@@ -210,32 +214,7 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
     @Override
     public void addBatch() throws SQLException {
         ensureOpen();
-        batchParameters.add(new ArrayList<>(parameters));
-    }
-
-    @Override
-    public void clearBatch() {
-        super.clearBatch();
-        batchParameters.clear();
-    }
-
-    @Override
-    public int[] executeBatch() throws SQLException {
-        ensureOpen();
-        if (batchParameters.isEmpty()) {
-            return super.executeBatch();
-        }
-        int[] counts = new int[batchParameters.size()];
-        List<Value> allGenKeys = new ArrayList<>();
-        for (int i = 0; i < batchParameters.size(); i++) {
-            QueryResult res = connection.executeSql(sql, batchParameters.get(i));
-            applyResult(res);
-            counts[i] = Math.max(0, res.getUpdateCount());
-            allGenKeys.addAll(res.getGeneratedKeys());
-        }
-        this.lastGeneratedKeys = allGenKeys;
-        batchParameters.clear();
-        return counts;
+        batch.add(new BatchEntry(sql, new ArrayList<>(parameters)));
     }
 
     @Override

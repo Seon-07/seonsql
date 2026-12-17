@@ -1,5 +1,6 @@
 package com.seonsql.engine;
 
+import com.seonsql.catalog.CheckConstraint;
 import com.seonsql.catalog.ColumnDefinition;
 import com.seonsql.catalog.ForeignKeyDefinition;
 import com.seonsql.catalog.IndexDefinition;
@@ -14,28 +15,38 @@ import com.seonsql.sql.ast.Statement;
 import com.seonsql.storage.RecordId;
 import com.seonsql.storage.TableHeap;
 import com.seonsql.tx.Transaction;
-import com.seonsql.tx.UndoEntry;
+import com.seonsql.type.ColumnAssignment;
 import com.seonsql.type.DataType;
 import com.seonsql.type.RowCodec;
 import com.seonsql.type.Value;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.locks.Lock;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 
 public final class QueryExecutor {
+    private static final int MAX_CHECK_TEXT = 8192;
+    /** Parsed CHECK text; parsing is pure, so the cache is shared by every database. */
+    private static final Map<String, Expr> CHECK_EXPRS = new ConcurrentHashMap<>();
+
     private final SeonDatabase db;
 
     public QueryExecutor(SeonDatabase db) {
@@ -48,6 +59,20 @@ public final class QueryExecutor {
     }
 
     public QueryResult execute(Statement stmt, Transaction tx, List<Value> params) {
+        db.beginStatement(tx);
+        boolean success = false;
+        try {
+            QueryResult result = dispatch(stmt, tx, params);
+            // virtual tables and catalog reads take no table lock, so a writer poisoned meanwhile could show through
+            db.checkNotPoisoned();
+            success = true;
+            return result;
+        } finally {
+            db.endStatement(tx, success);
+        }
+    }
+
+    private QueryResult dispatch(Statement stmt, Transaction tx, List<Value> params) {
         if (stmt instanceof Statement.SelectStmt s) {
             return executeSelect(s, tx, params);
         }
@@ -87,12 +112,54 @@ public final class QueryExecutor {
         throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unsupported statement: " + stmt);
     }
 
-    public long nextSequenceValue(String seqName, Transaction tx) {
-        long val = db.getCatalog().nextSequenceValue(seqName);
-        if (tx != null) {
-            tx.markCatalogModified();
+    public long nextSequenceValue(String seqName) {
+        return db.nextSequenceValue(seqName);
+    }
+
+    /** @return true when the SELECT or any of its subqueries locks FOR UPDATE */
+    private static boolean needsWriter(Statement.SelectStmt s) {
+        if (s.forUpdate() || needsWriter(s.where()) || needsWriter(s.having()) || needsWriter(s.limit()) || needsWriter(s.offset())) {
+            return true;
         }
-        return val;
+        for (Statement.SelectItem item : s.items()) {
+            if (needsWriter(item.expr())) {
+                return true;
+            }
+        }
+        for (Statement.JoinClause join : s.joins()) {
+            if (needsWriter(join.onCondition())) {
+                return true;
+            }
+        }
+        if (s.groupBy() != null && s.groupBy().stream().anyMatch(QueryExecutor::needsWriter)) {
+            return true;
+        }
+        return s.orderBy() != null && s.orderBy().stream().anyMatch(o -> needsWriter(o.expr()));
+    }
+
+    private static boolean needsWriter(Expr e) {
+        return switch (e) {
+            case null -> false;
+            case Expr.NextValueExpr n -> false;
+            case Expr.Binary b -> needsWriter(b.left()) || needsWriter(b.right());
+            case Expr.Unary u -> needsWriter(u.expr());
+            case Expr.IsNull n -> needsWriter(n.expr());
+            case Expr.IsTruth t -> needsWriter(t.expr());
+            case Expr.InList in -> needsWriter(in.expr()) || in.values().stream().anyMatch(QueryExecutor::needsWriter);
+            case Expr.InSubquery in -> needsWriter(in.expr()) || needsWriter(in.subquery());
+            case Expr.ExistsSubquery ex -> needsWriter(ex.subquery());
+            case Expr.ScalarSubquery sc -> needsWriter(sc.subquery());
+            case Expr.Between b -> needsWriter(b.expr()) || needsWriter(b.low()) || needsWriter(b.high());
+            case Expr.Like l -> needsWriter(l.expr()) || needsWriter(l.pattern()) || needsWriter(l.escape());
+            case Expr.FunctionCall f -> f.args() != null && f.args().stream().anyMatch(QueryExecutor::needsWriter);
+            case Expr.CastExpr c -> needsWriter(c.expr());
+            case Expr.CaseExpr c -> needsWriter(c.operand()) || needsWriter(c.elseExpr())
+                    || c.whenClauses().stream().anyMatch(w -> needsWriter(w.condition()) || needsWriter(w.result()));
+            case Expr.Literal l -> false;
+            case Expr.DefaultExpr d -> false;
+            case Expr.Parameter p -> false;
+            case Expr.ColumnRef c -> false;
+        };
     }
 
     private QueryResult executeCreateTable(Statement.CreateTableStmt stmt, Transaction tx) {
@@ -103,15 +170,65 @@ public final class QueryExecutor {
             }
             throw new SeonSqlException(SqlState.DUPLICATE_TABLE, "Table already exists: " + stmt.tableName());
         }
+        List<String> constrained = new ArrayList<>(stmt.primaryKeyColumns());
+        stmt.uniqueConstraints().forEach(u -> constrained.addAll(u.columns()));
+        stmt.foreignKeys().forEach(fk -> constrained.addAll(fk.getColumnNames()));
+        for (String col : constrained) {
+            if (stmt.columns().stream().noneMatch(c -> c.getName().equalsIgnoreCase(col))) {
+                throw new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "Constraint references unknown column: " + col);
+            }
+        }
+        Set<String> constraintNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        stmt.foreignKeys().stream().map(ForeignKeyDefinition::getConstraintName).filter(n -> n != null).forEach(constraintNames::add);
+        stmt.checks().stream().map(CheckConstraint::name).filter(n -> n != null).forEach(constraintNames::add);
+        for (Statement.CreateTableStmt.UniqueKey uq : stmt.uniqueConstraints()) {
+            if (uq.name() != null && !constraintNames.add(uq.name())) {
+                throw new SeonSqlException(SqlState.DUPLICATE_OBJECT, "Constraint already exists: " + uq.name());
+            }
+        }
         List<IndexDefinition> indexes = new ArrayList<>();
         int uqCounter = 0;
-        for (List<String> uqCols : stmt.uniqueConstraints()) {
+        for (Statement.CreateTableStmt.UniqueKey uq : stmt.uniqueConstraints()) {
             uqCounter++;
-            indexes.add(new IndexDefinition("__uq_tbl_" + uqCounter, stmt.tableName(), uqCols, true));
+            String name = uq.name();
+            if (name == null) {
+                while (constraintNames.contains("__uq_tbl_" + uqCounter)) {
+                    uqCounter++;
+                }
+                name = "__uq_tbl_" + uqCounter;
+            }
+            indexes.add(new IndexDefinition(name, stmt.tableName(), uq.columns(), true));
         }
         List<ForeignKeyDefinition> resolvedFks = new ArrayList<>();
         for (ForeignKeyDefinition fk : stmt.foreignKeys()) {
-            resolvedFks.add(resolveForeignKey(fk));
+            ForeignKeyDefinition resolved = resolveForeignKey(fk);
+            String refTable = resolved.getReferencedTable();
+            if (refTable.equalsIgnoreCase(stmt.tableName())) {
+                List<String> pk = stmt.primaryKeyColumns();
+                String refCol = resolved.getReferencedColumn();
+                String target = refCol == null || refCol.isEmpty()
+                        ? (pk.isEmpty() ? stmt.columns().get(0).getName() : pk.get(0))
+                        : refCol;
+                List<List<String>> keys = new ArrayList<>();
+                if (!pk.isEmpty()) {
+                    keys.add(pk);
+                }
+                stmt.uniqueConstraints().forEach(u -> keys.add(u.columns()));
+                stmt.columns().stream()
+                        .filter(c -> c.isUnique() && !c.isPrimaryKey())
+                        .forEach(c -> keys.add(List.of(c.getName())));
+                requireUniqueTarget(resolved, refTable, target, pk, keys);
+            } else if (db.getCatalog().hasTable(refTable)) {
+                requireReferencedKey(resolved, db.getCatalog().getTable(refTable));
+            }
+            resolvedFks.add(resolved);
+        }
+        List<CheckConstraint> checks = new ArrayList<>();
+        for (CheckConstraint chk : stmt.checks()) {
+            checks.add(prepareCheck(stmt.tableName(), stmt.columns(), checks, chk));
+        }
+        for (ColumnDefinition col : stmt.columns()) {
+            resolveDefaultValue(col);
         }
         TableMetadata meta = new TableMetadata(
                 stmt.tableName(),
@@ -119,28 +236,49 @@ public final class QueryExecutor {
                 stmt.primaryKeyColumns(),
                 resolvedFks,
                 indexes,
+                checks,
                 List.of(),
                 0L
         );
+        db.beforeCatalogChange(tx, meta.getTableName());
         db.getCatalog().registerTable(meta);
         db.registerTableRuntime(meta);
-        tx.addUndo(new UndoEntry.CreateTableUndo(meta.getTableName()));
-        tx.markCatalogModified();
         return QueryResult.ofUpdate(0);
     }
 
     private QueryResult executeDropTable(Statement.DropTableStmt stmt, Transaction tx) {
-        db.acquireWriteLock(tx, stmt.tableName());
+        // as the writer the catalog cannot change under us; then lock parent and children in the readers' (sorted) order
+        db.ensureWriter(tx);
         if (!db.getCatalog().hasTable(stmt.tableName())) {
             if (stmt.ifExists()) {
                 return QueryResult.ofUpdate(0);
             }
             throw new SeonSqlException(SqlState.TABLE_NOT_FOUND, "Table not found: " + stmt.tableName());
         }
-        TableMetadata dropped = db.getCatalog().dropTable(stmt.tableName());
+        List<String> children = new ArrayList<>();
+        for (TableMetadata other : db.getCatalog().getAllTables()) {
+            if (!other.getTableName().equalsIgnoreCase(stmt.tableName())
+                    && other.getForeignKeys().stream().anyMatch(fk -> fk.getReferencedTable().equalsIgnoreCase(stmt.tableName()))) {
+                children.add(other.getTableName());
+            }
+        }
+        if (!children.isEmpty() && !stmt.cascade()) {
+            throw new SeonSqlException(SqlState.DEPENDENT_OBJECTS_EXIST,
+                    "Cannot drop table " + stmt.tableName() + " because " + children + " reference it; use CASCADE");
+        }
+        Set<String> lockOrder = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        lockOrder.add(stmt.tableName());
+        lockOrder.addAll(children);
+        for (String table : lockOrder) {
+            db.acquireWriteLock(tx, table);
+        }
+        for (String child : children) {
+            db.beforeCatalogChange(tx, child);
+            db.getCatalog().getTable(child).removeForeignKeysTo(stmt.tableName());
+        }
+        db.beforeCatalogChange(tx, stmt.tableName());
+        db.getCatalog().dropTable(stmt.tableName());
         db.unregisterTableRuntime(stmt.tableName());
-        tx.addUndo(new UndoEntry.DropTableUndo(dropped));
-        tx.markCatalogModified();
         return QueryResult.ofUpdate(0);
     }
 
@@ -153,39 +291,314 @@ public final class QueryExecutor {
             throw new SeonSqlException(SqlState.TABLE_NOT_FOUND, "Table not found: " + stmt.tableName());
         }
         TableMetadata meta = db.getCatalog().getTable(stmt.tableName());
+        db.beforeCatalogChange(tx, meta.getTableName());
         switch (stmt.action()) {
-            case ADD_COLUMN -> {
-                if (meta.getColumnIndex(stmt.addedColumn().getName()) < 0) {
-                    meta.addColumn(stmt.addedColumn());
-                    tx.markCatalogModified();
-                }
-            }
-            case ADD_FOREIGN_KEY -> {
-                meta.addForeignKey(resolveForeignKey(stmt.addedForeignKey()));
-                tx.markCatalogModified();
-            }
+            case ADD_COLUMN -> addColumn(meta, stmt, tx);
+            case DROP_COLUMN -> dropColumn(meta, stmt);
+            case ADD_FOREIGN_KEY -> addForeignKey(meta, stmt.addedForeignKey());
             case ADD_UNIQUE -> {
-                if (!stmt.uniqueColumns().isEmpty()) {
-                    String idxName = stmt.constraintName() != null && !stmt.constraintName().isBlank()
-                            ? stmt.constraintName()
-                            : "__uq_alt_" + (meta.getIndexes().size() + 1);
-                    boolean exists = meta.getIndexes().stream().anyMatch(i -> i.getName().equalsIgnoreCase(idxName));
-                    if (!exists) {
-                        meta.addIndex(new IndexDefinition(idxName, meta.getTableName(), stmt.uniqueColumns(), true));
-                        db.rebuildIndexesForTable(meta);
-                        tx.markCatalogModified();
+                for (String col : stmt.constraintColumns()) {
+                    meta.getColumn(col);
+                }
+                String idxName = stmt.constraintName();
+                if (idxName == null || idxName.isBlank()) {
+                    int n = meta.getIndexes().size() + 1;
+                    while (constraintNameTaken(meta, "__uq_alt_" + n)) {
+                        n++;
+                    }
+                    idxName = "__uq_alt_" + n;
+                } else if (constraintNameTaken(meta, idxName)) {
+                    throw new SeonSqlException(SqlState.DUPLICATE_OBJECT, "Constraint already exists: " + idxName);
+                }
+                IndexDefinition def = new IndexDefinition(idxName, meta.getTableName(), stmt.constraintColumns(), true);
+                BPlusTree tree = db.buildIndex(meta, def);
+                meta.addIndex(def);
+                db.getIndexesForTable(meta.getTableName()).put(idxName.toLowerCase(), tree);
+            }
+            case ADD_PRIMARY_KEY -> {
+                if (!meta.getPrimaryKeyColumns().isEmpty()) {
+                    throw new SeonSqlException(SqlState.INVALID_TABLE_DEFINITION, "Table " + meta.getTableName() + " already has a primary key");
+                }
+                List<String> pkCols = new ArrayList<>();
+                for (String col : stmt.constraintColumns()) {
+                    pkCols.add(meta.getColumn(col).getName());
+                }
+                for (TableHeap.HeapRow hr : db.getTableHeap(meta.getTableName()).scanAll()) {
+                    Value[] values = RowCodec.decode(hr.data(), meta.getColumns());
+                    for (String col : pkCols) {
+                        if (values[meta.getColumnIndex(col)].isNull()) {
+                            throw new SeonSqlException(SqlState.NOT_NULL_VIOLATION, "Column " + col + " contains NULL values");
+                        }
                     }
                 }
+                BPlusTree tree = db.buildIndex(meta, new IndexDefinition("__pk", meta.getTableName(), pkCols, true));
+                Map<String, BPlusTree> trees = db.getIndexesForTable(meta.getTableName());
+                for (String col : pkCols) {
+                    String uqName = "__uq_" + col.toLowerCase();
+                    if (pkCols.size() == 1 || !meta.getColumn(col).isUnique()) {
+                        trees.remove(uqName);
+                    } else if (!constraintNameTaken(meta, uqName)) {
+                        // setPrimaryKey folds UNIQUE into the PK flag; keep it as an explicit key
+                        meta.addIndex(new IndexDefinition(uqName, meta.getTableName(), List.of(col), true));
+                    }
+                }
+                meta.setPrimaryKey(pkCols);
+                trees.put("__pk", tree);
             }
             case DROP_CONSTRAINT -> {
-                meta.getForeignKeys().removeIf(fk -> stmt.droppedName().equalsIgnoreCase(fk.getConstraintName()));
-                meta.removeIndex(stmt.droppedName());
-                tx.markCatalogModified();
+                String name = stmt.droppedName();
+                // __pk and a column UNIQUE's __uq_<col> name live key trees, not catalog constraints
+                boolean found = !"__pk".equalsIgnoreCase(name) && constraintNameTaken(meta, name);
+                if (!found) {
+                    if (stmt.ifColumnExists()) {
+                        return QueryResult.ofUpdate(0);
+                    }
+                    throw new SeonSqlException(SqlState.UNDEFINED_OBJECT, "Constraint not found: " + name + " on " + meta.getTableName());
+                }
+                boolean isIndex = meta.getIndexes().stream().anyMatch(i -> i.getName().equalsIgnoreCase(name));
+                requireNoDependentForeignKey(meta, name);
+                meta.getForeignKeys().removeIf(fk -> name.equalsIgnoreCase(fk.getConstraintName()));
+                meta.removeIndex(name);
+                if (isIndex) {
+                    db.getIndexesForTable(meta.getTableName()).remove(name.toLowerCase());
+                }
+                meta.removeCheck(name);
             }
-            default -> {
+            case ADD_CHECK -> {
+                CheckConstraint chk = prepareCheck(meta.getTableName(), meta.getColumns(), meta.getChecks(), stmt.addedCheck());
+                validateExistingRows(meta, chk, tx);
+                meta.addCheck(chk);
             }
+            default -> throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unsupported ALTER TABLE action: " + stmt.action());
         }
         return QueryResult.ofUpdate(0);
+    }
+
+    /** @return true when an index, FK or CHECK of meta already uses name */
+    private static boolean constraintNameTaken(TableMetadata meta, String name) {
+        return meta.getIndexes().stream().anyMatch(i -> i.getName().equalsIgnoreCase(name))
+                || meta.getForeignKeys().stream().anyMatch(fk -> name.equalsIgnoreCase(fk.getConstraintName()))
+                || meta.getChecks().stream().anyMatch(c -> c.name().equalsIgnoreCase(name));
+    }
+
+    /** @return true when a single-column primary key or unique constraint covers column */
+    private boolean isUniqueColumn(TableMetadata meta, String column) {
+        return db.collectEffectiveIndexes(meta).stream()
+                .anyMatch(d -> d.isUnique() && d.getColumns().size() == 1 && d.getColumns().get(0).equalsIgnoreCase(column));
+    }
+
+    /**
+     * CASCADE is not supported, so a drop that leaves a single-column foreign key without a unique target is refused.
+     * @throws SeonSqlException 2BP01 when indexName is the last PK or UNIQUE key on a column a foreign key references
+     */
+    private void requireNoDependentForeignKey(TableMetadata meta, String indexName) {
+        IndexDefinition dropped = meta.getIndexes().stream()
+                .filter(i -> i.getName().equalsIgnoreCase(indexName))
+                .findFirst()
+                .orElse(null);
+        if (dropped == null || !dropped.isUnique() || dropped.getColumns().size() != 1) {
+            return;
+        }
+        String column = dropped.getColumns().get(0);
+        boolean stillUnique = db.collectEffectiveIndexes(meta).stream()
+                .anyMatch(d -> !d.getName().equalsIgnoreCase(indexName) && d.isUnique()
+                        && d.getColumns().size() == 1 && d.getColumns().get(0).equalsIgnoreCase(column));
+        if (stillUnique) {
+            return;
+        }
+        int columnIdx = meta.getColumnIndex(column);
+        for (IncomingKey in : incomingForeignKeys(meta)) {
+            if (in.parentIdx() == columnIdx) {
+                throw new SeonSqlException(SqlState.DEPENDENT_OBJECTS_EXIST, "Cannot drop " + indexName + " on " + meta.getTableName()
+                        + " because foreign key " + in.child().getTableName() + "." + in.childColumn() + " references it");
+            }
+        }
+    }
+
+    /** @throws SeonSqlException 42703 for an unknown referenced column, 42830 when the target is not a PK or UNIQUE key */
+    private void requireReferencedKey(ForeignKeyDefinition resolved, TableMetadata parent) {
+        List<String> refCols = new ArrayList<>(resolved.getReferencedColumns());
+        refCols.add(resolved.getReferencedColumn());
+        for (String refCol : refCols) {
+            if (parent.getColumnIndex(refCol) < 0) {
+                throw new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "Referenced column not found: " + parent.getTableName() + "." + refCol);
+            }
+        }
+        List<List<String>> keys = db.collectEffectiveIndexes(parent).stream()
+                .filter(IndexDefinition::isUnique)
+                .map(IndexDefinition::getColumns)
+                .toList();
+        requireUniqueTarget(resolved, parent.getTableName(), resolved.getReferencedColumn(), parent.getPrimaryKeyColumns(), keys);
+    }
+
+    /**
+     * A composite key matches a PK or UNIQUE key by column set, and a valid composite key is then refused.
+     * @throws SeonSqlException 42830 on a column count mismatch or when no PK or UNIQUE key has exactly the target columns
+     * @throws SeonSqlException 0A000 for a valid composite foreign key
+     */
+    private static void requireUniqueTarget(ForeignKeyDefinition fk, String refTable, String firstTarget,
+                                            List<String> parentPk, List<List<String>> parentKeys) {
+        List<String> target;
+        if (!fk.getReferencedColumns().isEmpty()) {
+            target = fk.getReferencedColumns();
+        } else {
+            target = fk.getColumnNames().size() == 1 ? List.of(firstTarget) : parentPk;
+        }
+        if (target.size() != fk.getColumnNames().size()) {
+            throw new SeonSqlException(SqlState.INVALID_FOREIGN_KEY,
+                    "Number of referencing and referenced columns disagree for a foreign key to " + refTable);
+        }
+        boolean isKey = parentKeys.stream().anyMatch(k -> k.size() == target.size()
+                && k.stream().allMatch(c -> target.stream().anyMatch(c::equalsIgnoreCase)));
+        if (!isKey) {
+            throw nonUniqueTarget(refTable, String.join(", ", target));
+        }
+        // the catalog, the checks and the actions know one column pair; partial enforcement would leave orphans
+        if (target.size() > 1) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE,
+                    "Composite foreign keys are not supported: " + refTable + " (" + String.join(", ", target) + ")");
+        }
+    }
+
+    private static SeonSqlException nonUniqueTarget(String table, String column) {
+        return new SeonSqlException(SqlState.INVALID_FOREIGN_KEY,
+                "There is no primary key or unique constraint on referenced column " + table + "." + column);
+    }
+
+    private void addColumn(TableMetadata meta, Statement.AlterTableStmt stmt, Transaction tx) {
+        ColumnDefinition col = stmt.addedColumn();
+        if (meta.getColumnIndex(col.getName()) >= 0) {
+            if (stmt.ifColumnExists()) {
+                return;
+            }
+            throw new SeonSqlException(SqlState.DUPLICATE_COLUMN, "Column already exists: " + col.getName());
+        }
+        if (col.isPrimaryKey()) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "ADD COLUMN ... PRIMARY KEY is not supported; use ADD PRIMARY KEY");
+        }
+        Value defaultValue = resolveDefaultValue(col);
+        TableHeap heap = db.getTableHeap(meta.getTableName());
+        List<TableHeap.HeapRow> rows = heap.scanAll();
+        if (!rows.isEmpty() && !col.isNullable() && defaultValue.isNull()) {
+            throw new SeonSqlException(SqlState.NOT_NULL_VIOLATION,
+                    "Column " + col.getName() + " is NOT NULL without a DEFAULT but the table has rows");
+        }
+        List<ColumnDefinition> withNew = new ArrayList<>(meta.getColumns());
+        withNew.add(col);
+        CheckConstraint chk = stmt.addedCheck() == null
+                ? null
+                : prepareCheck(meta.getTableName(), withNew, meta.getChecks(), stmt.addedCheck());
+        meta.addColumn(col);
+        int newIdx = meta.getColumnIndex(col.getName());
+        if (!defaultValue.isNull()) {
+            // decode pads the new column with NULL; rewrite every row with the single evaluated default
+            for (TableHeap.HeapRow hr : rows) {
+                Value[] values = RowCodec.decode(hr.data(), meta.getColumns());
+                values[newIdx] = defaultValue;
+                heap.update(hr.rid(), RowCodec.encode(values, meta.getColumns()));
+            }
+        }
+        if (!rows.isEmpty()) {
+            db.rebuildIndexesForTable(meta);
+        }
+        if (chk != null) {
+            validateExistingRows(meta, chk, tx);
+            meta.addCheck(chk);
+        }
+        if (stmt.addedForeignKey() != null) {
+            addForeignKey(meta, stmt.addedForeignKey());
+        }
+    }
+
+    private void dropColumn(TableMetadata meta, Statement.AlterTableStmt stmt) {
+        String name = stmt.droppedName();
+        int dropIdx = meta.getColumnIndex(name);
+        if (dropIdx < 0) {
+            if (stmt.ifColumnExists()) {
+                return;
+            }
+            throw new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "Column not found: " + name);
+        }
+        String table = meta.getTableName();
+        List<String> dependents = new ArrayList<>();
+        if (meta.getPrimaryKeyColumns().stream().anyMatch(name::equalsIgnoreCase)) {
+            dependents.add("primary key");
+        }
+        for (IndexDefinition idx : meta.getIndexes()) {
+            if (idx.getColumns().stream().anyMatch(name::equalsIgnoreCase)) {
+                dependents.add("index " + idx.getName());
+            }
+        }
+        for (CheckConstraint chk : meta.getChecks()) {
+            if (ExprEvaluator.collectColumnRefs(checkExpr(chk.sqlText())).stream().anyMatch(r -> r.columnName().equalsIgnoreCase(name))) {
+                dependents.add("check " + chk.name());
+            }
+        }
+        for (TableMetadata other : db.getCatalog().getAllTables()) {
+            for (ForeignKeyDefinition fk : other.getForeignKeys()) {
+                boolean ownColumn = other == meta && fk.getColumnName().equalsIgnoreCase(name);
+                boolean referenced = fk.getReferencedTable().equalsIgnoreCase(table) && name.equalsIgnoreCase(fk.getReferencedColumn());
+                if (ownColumn || referenced) {
+                    dependents.add("foreign key " + other.getTableName() + "." + fk.getColumnName());
+                }
+            }
+        }
+        if (!dependents.isEmpty()) {
+            throw new SeonSqlException(SqlState.DEPENDENT_OBJECTS_EXIST, "Cannot drop column " + name + "; used by " + dependents);
+        }
+        if (meta.getColumns().size() == 1) {
+            throw new SeonSqlException(SqlState.INVALID_TABLE_DEFINITION, "Cannot drop the only column of table " + table);
+        }
+        TableHeap heap = db.getTableHeap(table);
+        List<TableHeap.HeapRow> rows = heap.scanAll();
+        List<Value[]> decoded = new ArrayList<>(rows.size());
+        for (TableHeap.HeapRow hr : rows) {
+            decoded.add(RowCodec.decode(hr.data(), meta.getColumns()));
+        }
+        meta.dropColumn(name);
+        for (int i = 0; i < rows.size(); i++) {
+            Value[] old = decoded.get(i);
+            Value[] kept = new Value[old.length - 1];
+            System.arraycopy(old, 0, kept, 0, dropIdx);
+            System.arraycopy(old, dropIdx + 1, kept, dropIdx, old.length - dropIdx - 1);
+            heap.update(rows.get(i).rid(), RowCodec.encode(kept, meta.getColumns()));
+        }
+        db.rebuildIndexesForTable(meta);
+    }
+
+    private void addForeignKey(TableMetadata meta, ForeignKeyDefinition fk) {
+        if (!db.getCatalog().hasTable(fk.getReferencedTable())) {
+            throw new SeonSqlException(SqlState.TABLE_NOT_FOUND, "Referenced table not found: " + fk.getReferencedTable());
+        }
+        ForeignKeyDefinition resolved = resolveForeignKey(fk);
+        TableMetadata parent = db.getCatalog().getTable(resolved.getReferencedTable());
+        requireReferencedKey(resolved, parent);
+        int parentIdx = parent.getColumnIndex(resolved.getReferencedColumn());
+        for (String col : fk.getColumnNames()) {
+            if (meta.getColumnIndex(col) < 0) {
+                throw new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "Column not found: " + col);
+            }
+        }
+        int childIdx = meta.getColumnIndex(fk.getColumnName());
+        // the parent is read without a table lock: as the single writer no one else can change it meanwhile
+        DataType parentType = parent.getColumns().get(parentIdx).getType();
+        for (TableHeap.HeapRow hr : db.getTableHeap(meta.getTableName()).scanAll()) {
+            Value v = RowCodec.decode(hr.data(), meta.getColumns())[childIdx];
+            if (!v.isNull() && !existsValueInTable(parent, resolved.getReferencedColumn(), parentIdx, Value.coerce(v, parentType))) {
+                throw new SeonSqlException(SqlState.FOREIGN_KEY_VIOLATION,
+                        "Foreign key violation on " + meta.getTableName() + "." + fk.getColumnName() + " = " + v);
+            }
+        }
+        meta.addForeignKey(resolved);
+    }
+
+    private void validateExistingRows(TableMetadata meta, CheckConstraint chk, Transaction tx) {
+        RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
+        layout.addTable(meta.getTableName(), null, meta.getColumns());
+        ExprEvaluator evaluator = new ExprEvaluator(this, tx, List.of());
+        for (TableHeap.HeapRow hr : db.getTableHeap(meta.getTableName()).scanAll()) {
+            validateChecks(meta, List.of(chk), new RowContext(layout, RowCodec.decode(hr.data(), meta.getColumns())), evaluator);
+        }
     }
 
     private ForeignKeyDefinition resolveForeignKey(ForeignKeyDefinition fk) {
@@ -198,7 +611,7 @@ public final class QueryExecutor {
                 refCol = refMeta.getColumns().get(0).getName();
             }
         }
-        return new ForeignKeyDefinition(fk.getConstraintName(), fk.getColumnName(), fk.getReferencedTable(), refCol);
+        return fk.withReferencedColumn(refCol);
     }
 
     private QueryResult executeCreateIndex(Statement.CreateIndexStmt stmt, Transaction tx) {
@@ -215,20 +628,24 @@ public final class QueryExecutor {
             meta.getColumn(col);
         }
         IndexDefinition idxDef = new IndexDefinition(stmt.indexName(), meta.getTableName(), stmt.columns(), stmt.unique());
+        db.beforeCatalogChange(tx, meta.getTableName());
+        BPlusTree tree = db.buildIndex(meta, idxDef);
         meta.addIndex(idxDef);
-        db.rebuildIndexesForTable(meta);
-        tx.markCatalogModified();
+        db.getIndexesForTable(meta.getTableName()).put(idxDef.getName().toLowerCase(), tree);
         return QueryResult.ofUpdate(0);
     }
 
     private QueryResult executeDropIndex(Statement.DropIndexStmt stmt, Transaction tx) {
-        for (TableMetadata meta : db.getCatalog().getAllTables()) {
-            boolean found = meta.getIndexes().stream().anyMatch(i -> i.getName().equalsIgnoreCase(stmt.indexName()));
-            if (found) {
-                db.acquireWriteLock(tx, meta.getTableName());
+        // a rollback of the writer we wait for replaces every TableMetadata, so look up only once we are the writer
+        db.ensureWriter(tx);
+        for (TableMetadata found : db.getCatalog().getAllTables()) {
+            if (found.getIndexes().stream().anyMatch(i -> i.getName().equalsIgnoreCase(stmt.indexName()))) {
+                db.acquireWriteLock(tx, found.getTableName());
+                TableMetadata meta = db.getCatalog().getTable(found.getTableName());
+                requireNoDependentForeignKey(meta, stmt.indexName());
+                db.beforeCatalogChange(tx, meta.getTableName());
                 meta.removeIndex(stmt.indexName());
                 db.getIndexesForTable(meta.getTableName()).remove(stmt.indexName().toLowerCase());
-                tx.markCatalogModified();
                 return QueryResult.ofUpdate(0);
             }
         }
@@ -239,14 +656,14 @@ public final class QueryExecutor {
     }
 
     private QueryResult executeCreateSequence(Statement.CreateSequenceStmt stmt, Transaction tx) {
+        db.beforeCatalogChange(tx, null);
         db.getCatalog().createSequence(stmt.sequenceName(), stmt.startWith(), stmt.incrementBy(), stmt.ifNotExists());
-        tx.markCatalogModified();
         return QueryResult.ofUpdate(0);
     }
 
     private QueryResult executeDropSequence(Statement.DropSequenceStmt stmt, Transaction tx) {
+        db.beforeCatalogChange(tx, null);
         db.getCatalog().dropSequence(stmt.sequenceName(), stmt.ifExists());
-        tx.markCatalogModified();
         return QueryResult.ofUpdate(0);
     }
 
@@ -275,7 +692,10 @@ public final class QueryExecutor {
         }
 
         List<Value> generatedKeys = new ArrayList<>();
+        List<Value[]> inserted = new ArrayList<>();
         int insertedCount = 0;
+        RowContext.SchemaLayout checkLayout = new RowContext.SchemaLayout();
+        checkLayout.addTable(meta.getTableName(), null, tableCols);
 
         for (List<Expr> rowExprs : stmt.rows()) {
             if (!rowExprs.isEmpty() && rowExprs.size() != targetColIndices.length) {
@@ -290,8 +710,7 @@ public final class QueryExecutor {
                 if (expr instanceof Expr.DefaultExpr) {
                     provided[colIdx] = false;
                 } else {
-                    Value evaluated = evaluator.eval(expr, null);
-                    rowValues[colIdx] = Value.coerce(evaluated, tableCols.get(colIdx).getType());
+                    rowValues[colIdx] = ColumnAssignment.assign(evaluator.eval(expr, null), tableCols.get(colIdx));
                     provided[colIdx] = true;
                 }
             }
@@ -301,7 +720,7 @@ public final class QueryExecutor {
                 if (!provided[i] || (col.isAutoIncrement() && (rowValues[i] == null || rowValues[i].isNull()))) {
                     if (col.isAutoIncrement()) {
                         long nextId = meta.nextAutoIncrement();
-                        Value idVal = col.getType() == DataType.INT ? Value.ofInt((int) nextId) : Value.ofBigInt(nextId);
+                        Value idVal = col.getType() == DataType.INT ? Value.ofInt(toIntIdentity(nextId)) : Value.ofBigInt(nextId);
                         rowValues[i] = idVal;
                         generatedKeys.add(idVal);
                     } else if (col.getDefaultLiteral() != null) {
@@ -319,37 +738,58 @@ public final class QueryExecutor {
                 }
             }
 
-            validateForeignKeys(meta, rowValues, tx);
+            validateChecks(meta, meta.getChecks(), new RowContext(checkLayout, rowValues), evaluator);
+            validateForeignKeys(meta, rowValues, null, FkScope.OTHER_TABLES);
 
-            int pagesBefore = db.getBufferPool().getDiskManager().getTotalPageCount();
-            for (int pid : meta.getPageIds()) {
-                db.captureBeforePage(tx, pid);
-            }
-
-            byte[] encoded = RowCodec.encode(rowValues, tableCols);
-            RecordId rid = heap.insert(encoded);
-            try {
-                db.insertIntoIndexes(meta, rowValues, rid);
-            } catch (RuntimeException e) {
-                heap.delete(rid);
-                throw e;
-            }
-
-            tx.recordDirtyPage(rid.pageId());
-            int pagesAfter = db.getBufferPool().getDiskManager().getTotalPageCount();
-            for (int p = pagesBefore; p < pagesAfter; p++) {
-                tx.recordDirtyPage(p);
-            }
-            tx.markCatalogModified();
-            tx.addUndo(new UndoEntry.InsertUndo(meta.getTableName(), rid, rowValues));
+            RecordId rid = heap.insert(RowCodec.encode(rowValues, tableCols));
+            db.insertIntoIndexes(meta, rowValues, rid);
+            inserted.add(rowValues);
             insertedCount++;
+        }
+        // a row may reference itself or a later row of the same statement
+        for (Value[] row : inserted) {
+            validateForeignKeys(meta, row, null, FkScope.SELF);
         }
 
         return QueryResult.ofUpdate(insertedCount, generatedKeys);
     }
 
+    private record ActionReach(TableMetadata table, boolean isDelete) {
+    }
+
+    /**
+     * Write-locks the target table and every table its ON DELETE / ON UPDATE actions can change, in sorted order.
+     * @implNote the closure is read under the writer permit, so the catalog cannot change before the locks are held
+     */
+    private void acquireDmlWriteLocks(Transaction tx, String tableName, boolean isDelete) {
+        db.ensureWriter(tx);
+        Set<String> lockOrder = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        lockOrder.add(tableName);
+        if (db.getCatalog().hasTable(tableName)) {
+            Set<String> seen = new HashSet<>();
+            Deque<ActionReach> work = new ArrayDeque<>();
+            work.add(new ActionReach(db.getCatalog().getTable(tableName), isDelete));
+            while (!work.isEmpty()) {
+                ActionReach reach = work.poll();
+                if (!seen.add((reach.isDelete() ? "d:" : "u:") + reach.table().getTableName().toLowerCase())) {
+                    continue;
+                }
+                for (IncomingKey in : incomingForeignKeys(reach.table())) {
+                    ForeignKeyDefinition.Action action = reach.isDelete() ? in.onDelete() : in.onUpdate();
+                    if (action.modifiesChildren()) {
+                        lockOrder.add(in.child().getTableName());
+                        work.add(new ActionReach(in.child(), reach.isDelete() && action == ForeignKeyDefinition.Action.CASCADE));
+                    }
+                }
+            }
+        }
+        for (String table : lockOrder) {
+            db.acquireWriteLock(tx, table);
+        }
+    }
+
     private QueryResult executeUpdate(Statement.UpdateStmt stmt, Transaction tx, List<Value> params) {
-        db.acquireWriteLock(tx, stmt.tableName());
+        acquireDmlWriteLocks(tx, stmt.tableName(), false);
         TableMetadata meta = db.getCatalog().getTable(stmt.tableName());
         TableHeap heap = db.getTableHeap(meta.getTableName());
         List<ColumnDefinition> cols = meta.getColumns();
@@ -357,9 +797,13 @@ public final class QueryExecutor {
 
         RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
         layout.addTable(meta.getTableName(), stmt.alias(), cols);
+        // CHECK text qualifies columns by the table name, which the statement alias hides
+        RowContext.SchemaLayout checkLayout = new RowContext.SchemaLayout();
+        checkLayout.addTable(meta.getTableName(), null, cols);
 
-        List<LocatedRow> candidates = fetchCandidates(meta, heap, stmt.where(), evaluator);
+        List<LocatedRow> candidates = fetchCandidates(meta, heap, layout, stmt.where(), evaluator);
         int updatedCount = 0;
+        ReferentialWork refs = new ReferentialWork(tx, evaluator);
 
         for (LocatedRow lr : candidates) {
             RowContext ctx = new RowContext(layout, lr.values);
@@ -375,48 +819,30 @@ public final class QueryExecutor {
                 ColumnDefinition col = cols.get(colIdx);
                 Value v = sc.value() instanceof Expr.DefaultExpr
                         ? resolveDefaultValue(col)
-                        : Value.coerce(evaluator.eval(sc.value(), ctx), col.getType());
+                        : ColumnAssignment.assign(evaluator.eval(sc.value(), ctx), col);
                 if (!col.isNullable() && v.isNull()) {
                     throw new SeonSqlException(SqlState.NOT_NULL_VIOLATION, "NULL not allowed for column: " + col.getName());
                 }
                 newValues[colIdx] = v;
             }
 
-            validateForeignKeys(meta, newValues, tx);
-
-            int pagesBefore = db.getBufferPool().getDiskManager().getTotalPageCount();
-            db.captureBeforePage(tx, lr.rid.pageId());
-            byte[] oldBytes = lr.rawBytes;
-            byte[] newBytes = RowCodec.encode(newValues, cols);
+            validateChecks(meta, meta.getChecks(), new RowContext(checkLayout, newValues), evaluator);
+            validateForeignKeys(meta, newValues, lr.values, FkScope.OTHER_TABLES);
 
             db.deleteFromIndexes(meta, lr.values, lr.rid);
-            RecordId newRid = heap.update(lr.rid, newBytes);
-            try {
-                db.insertIntoIndexes(meta, newValues, newRid);
-            } catch (RuntimeException e) {
-                RecordId reverted = heap.update(newRid, oldBytes);
-                db.insertIntoIndexes(meta, lr.values, reverted);
-                throw e;
-            }
-
-            tx.recordDirtyPage(lr.rid.pageId());
-            tx.recordDirtyPage(newRid.pageId());
-            int pagesAfter = db.getBufferPool().getDiskManager().getTotalPageCount();
-            for (int p = pagesBefore; p < pagesAfter; p++) {
-                tx.recordDirtyPage(p);
-            }
-            if (pagesAfter > pagesBefore) {
-                tx.markCatalogModified();
-            }
-            tx.addUndo(new UndoEntry.UpdateUndo(meta.getTableName(), newRid, oldBytes, lr.values, newValues));
+            RecordId newRid = heap.update(lr.rid, RowCodec.encode(newValues, cols));
+            db.insertIntoIndexes(meta, newValues, newRid);
+            refs.checkSelfReferenceAtEnd(meta, newRid, lr.values, newValues);
+            refs.updated(meta, lr.values, newValues, newRid);
             updatedCount++;
         }
+        refs.run();
 
         return QueryResult.ofUpdate(updatedCount);
     }
 
     private QueryResult executeDelete(Statement.DeleteStmt stmt, Transaction tx, List<Value> params) {
-        db.acquireWriteLock(tx, stmt.tableName());
+        acquireDmlWriteLocks(tx, stmt.tableName(), true);
         TableMetadata meta = db.getCatalog().getTable(stmt.tableName());
         TableHeap heap = db.getTableHeap(meta.getTableName());
         List<ColumnDefinition> cols = meta.getColumns();
@@ -425,28 +851,284 @@ public final class QueryExecutor {
         RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
         layout.addTable(meta.getTableName(), stmt.alias(), cols);
 
-        List<LocatedRow> candidates = fetchCandidates(meta, heap, stmt.where(), evaluator);
+        List<LocatedRow> candidates = fetchCandidates(meta, heap, layout, stmt.where(), evaluator);
         int deletedCount = 0;
+        ReferentialWork refs = new ReferentialWork(tx, evaluator);
 
         for (LocatedRow lr : candidates) {
             RowContext ctx = new RowContext(layout, lr.values);
             if (stmt.where() != null && !evaluator.evalBoolean(stmt.where(), ctx)) {
                 continue;
             }
-            validateNoReferencingChildren(meta, lr.values);
-            db.captureBeforePage(tx, lr.rid.pageId());
             db.deleteFromIndexes(meta, lr.values, lr.rid);
             heap.delete(lr.rid);
-            tx.recordDirtyPage(lr.rid.pageId());
-            tx.addUndo(new UndoEntry.DeleteUndo(meta.getTableName(), lr.rawBytes, lr.values));
+            refs.deleted(meta, lr.values, lr.rid);
             deletedCount++;
         }
+        refs.run();
 
         return QueryResult.ofUpdate(deletedCount);
     }
 
+    private record RowChange(TableMetadata table, Value[] oldRow, Value[] newRow) {
+    }
+
+    /** @param key parent key value; isStrict = RESTRICT, which fails even when the parent key exists again */
+    private record PendingCheck(TableMetadata parent, IncomingKey in, Value key, boolean isDelete, boolean isStrict) {
+    }
+
+    /**
+     * Referential actions of one DML statement: actions run in rounds after the target rows change,
+     * RESTRICT / NO ACTION references are verified against the end-of-statement state.
+     */
+    private final class ReferentialWork {
+        private final Transaction tx;
+        private final ExprEvaluator evaluator;
+        private final Map<String, List<IncomingKey>> incomingByTable = new HashMap<>();
+        private final Map<String, RowContext.SchemaLayout> checkLayouts = new HashMap<>();
+        // cells rewritten in this statement are not rewritten again, which ends ON UPDATE key cycles
+        private final Map<String, Map<RecordId, Set<Integer>>> rewritten = new HashMap<>();
+        private final List<PendingCheck> checks = new ArrayList<>();
+        // a key a row got from this statement may point at a row the statement changes later, as in INSERT
+        private final Map<String, Map<RecordId, List<RowChange>>> selfChecks = new HashMap<>();
+        private List<RowChange> pending = new ArrayList<>();
+
+        ReferentialWork(Transaction tx, ExprEvaluator evaluator) {
+            this.tx = tx;
+            this.evaluator = evaluator;
+        }
+
+        void deleted(TableMetadata meta, Value[] oldRow, RecordId rid) {
+            if (!incoming(meta).isEmpty()) {
+                pending.add(new RowChange(meta, oldRow, null));
+            }
+            Map<RecordId, Set<Integer>> cells = rewritten.get(meta.getTableName().toLowerCase());
+            if (cells != null) {
+                cells.remove(rid);
+            }
+            Map<RecordId, List<RowChange>> tableSelfChecks = selfChecks.get(meta.getTableName().toLowerCase());
+            if (tableSelfChecks != null) {
+                tableSelfChecks.remove(rid);
+            }
+        }
+
+        void checkSelfReferenceAtEnd(TableMetadata meta, RecordId rid, Value[] oldRow, Value[] newRow) {
+            boolean isSelfReferencing = meta.getForeignKeys().stream()
+                    .anyMatch(fk -> fk.getReferencedTable().equalsIgnoreCase(meta.getTableName()));
+            if (isSelfReferencing) {
+                selfChecks.computeIfAbsent(meta.getTableName().toLowerCase(), k -> new HashMap<>())
+                        .computeIfAbsent(rid, k -> new ArrayList<>())
+                        .add(new RowChange(meta, oldRow, newRow));
+            }
+        }
+
+        void updated(TableMetadata meta, Value[] oldRow, Value[] newRow, RecordId newRid) {
+            if (incoming(meta).isEmpty()) {
+                return;
+            }
+            pending.add(new RowChange(meta, oldRow, newRow));
+            Set<Integer> cells = rewritten.computeIfAbsent(meta.getTableName().toLowerCase(), k -> new HashMap<>())
+                    .computeIfAbsent(newRid, k -> new HashSet<>());
+            for (int i = 0; i < newRow.length; i++) {
+                boolean isSame = oldRow[i].isNull() ? newRow[i].isNull() : !newRow[i].isNull() && oldRow[i].compareTo(newRow[i]) == 0;
+                if (!isSame) {
+                    cells.add(i);
+                }
+            }
+        }
+
+        void run() {
+            while (!pending.isEmpty()) {
+                Map<String, List<RowChange>> round = new LinkedHashMap<>();
+                for (RowChange c : pending) {
+                    round.computeIfAbsent(c.table().getTableName().toLowerCase(), k -> new ArrayList<>()).add(c);
+                }
+                pending = new ArrayList<>();
+                for (List<RowChange> changes : round.values()) {
+                    TableMetadata parent = changes.get(0).table();
+                    for (IncomingKey in : incoming(parent)) {
+                        apply(parent, in, changes);
+                    }
+                }
+            }
+            for (Map<RecordId, List<RowChange>> tableSelfChecks : selfChecks.values()) {
+                for (List<RowChange> changes : tableSelfChecks.values()) {
+                    for (RowChange c : changes) {
+                        validateForeignKeys(c.table(), c.newRow(), c.oldRow(), FkScope.SELF);
+                    }
+                }
+            }
+            Map<IncomingKey, Predicate<Value>> lookups = new HashMap<>();
+            for (PendingCheck pc : checks) {
+                IncomingKey in = pc.in();
+                if (!lookups.computeIfAbsent(in, QueryExecutor.this::childKeyLookup).test(Value.coerce(pc.key(), in.childType()))) {
+                    continue;
+                }
+                String parentCol = pc.parent().getColumns().get(in.parentIdx()).getName();
+                if (!pc.isStrict()
+                        && existsValueInTable(pc.parent(), parentCol, in.parentIdx(), pc.key())) {
+                    continue;
+                }
+                throw new SeonSqlException(SqlState.FOREIGN_KEY_VIOLATION, pc.isDelete()
+                        ? "Cannot delete referenced row in " + pc.parent().getTableName() + " referenced by " + in.child().getTableName()
+                        : "Cannot update key " + pc.key() + " of " + pc.parent().getTableName() + " referenced by "
+                                + in.child().getTableName());
+            }
+        }
+
+        private List<IncomingKey> incoming(TableMetadata meta) {
+            return incomingByTable.computeIfAbsent(meta.getTableName().toLowerCase(), k -> incomingForeignKeys(meta));
+        }
+
+        private void apply(TableMetadata parent, IncomingKey in, List<RowChange> changes) {
+            Set<Value> deletedKeys = new HashSet<>();
+            Map<Value, Value> movedKeys = new HashMap<>();
+            Set<Value> parentKeys = null;
+            for (RowChange c : changes) {
+                Value oldKey = c.oldRow()[in.parentIdx()];
+                boolean isDelete = c.newRow() == null;
+                Value newKey = isDelete ? null : c.newRow()[in.parentIdx()];
+                if (oldKey.isNull() || (newKey != null && !newKey.isNull() && oldKey.compareTo(newKey) == 0)) {
+                    continue;
+                }
+                if (!in.isParentUnique()) {
+                    if (parentKeys == null) {
+                        parentKeys = new HashSet<>();
+                        for (TableHeap.HeapRow hr : db.getTableHeap(parent.getTableName()).scanAll()) {
+                            Value v = RowCodec.decode(hr.data(), parent.getColumns())[in.parentIdx()];
+                            if (!v.isNull()) {
+                                parentKeys.add(v);
+                            }
+                        }
+                    }
+                    if (parentKeys.contains(oldKey)) {
+                        // another parent row still carries the key, so its children keep a valid reference
+                        checks.add(new PendingCheck(parent, in, oldKey, isDelete, false));
+                        continue;
+                    }
+                }
+                ForeignKeyDefinition.Action action = isDelete ? in.onDelete() : in.onUpdate();
+                Value childKey = Value.coerce(oldKey, in.childType());
+                if (!action.modifiesChildren()) {
+                    checks.add(new PendingCheck(parent, in, oldKey, isDelete, action == ForeignKeyDefinition.Action.RESTRICT));
+                } else if (isDelete) {
+                    deletedKeys.add(childKey);
+                } else {
+                    movedKeys.putIfAbsent(childKey, newKey);
+                }
+            }
+            if (deletedKeys.isEmpty() && movedKeys.isEmpty()) {
+                return;
+            }
+            TableMetadata child = in.child();
+            db.acquireWriteLock(tx, child.getTableName());
+            TableHeap heap = db.getTableHeap(child.getTableName());
+            List<ColumnDefinition> cols = child.getColumns();
+            ColumnDefinition col = cols.get(in.childIdx());
+            Map<RecordId, Set<Integer>> childCells = rewritten.computeIfAbsent(child.getTableName().toLowerCase(), k -> new HashMap<>());
+            for (TableHeap.HeapRow hr : heap.scanAll()) {
+                Value[] row = RowCodec.decode(hr.data(), cols);
+                Value key = row[in.childIdx()];
+                boolean isDelete = deletedKeys.contains(key);
+                if (key.isNull() || (!isDelete && !movedKeys.containsKey(key))) {
+                    continue;
+                }
+                ForeignKeyDefinition.Action action = isDelete ? in.onDelete() : in.onUpdate();
+                if (isDelete && action == ForeignKeyDefinition.Action.CASCADE) {
+                    db.deleteFromIndexes(child, row, hr.rid());
+                    heap.delete(hr.rid());
+                    deleted(child, row, hr.rid());
+                    continue;
+                }
+                Set<Integer> cells = childCells.remove(hr.rid());
+                if (cells != null && cells.contains(in.childIdx())) {
+                    childCells.put(hr.rid(), cells);
+                    // a cell is rewritten once per statement, so the reference it kept must resolve at statement end
+                    checks.add(new PendingCheck(parent, in, key, isDelete, false));
+                    continue;
+                }
+                Value[] newRow = Arrays.copyOf(row, row.length);
+                newRow[in.childIdx()] = switch (action) {
+                    case CASCADE -> ColumnAssignment.assign(movedKeys.get(key), col);
+                    case SET_NULL -> Value.ofNull(col.getType());
+                    default -> resolveDefaultValue(col);
+                };
+                if (!col.isNullable() && newRow[in.childIdx()].isNull()) {
+                    throw new SeonSqlException(SqlState.NOT_NULL_VIOLATION, "NULL not allowed for column: " + col.getName()
+                            + " (ON " + (isDelete ? "DELETE " : "UPDATE ") + action.name().replace('_', ' ') + ")");
+                }
+                validateChecks(child, child.getChecks(), new RowContext(checkLayout(child), newRow), evaluator);
+                validateForeignKeys(child, newRow, row, FkScope.OTHER_TABLES);
+                if (!newRow[in.childIdx()].isNull() && newRow[in.childIdx()].compareTo(key) == 0) {
+                    // SET DEFAULT kept the removed key, so the reference must still resolve at statement end
+                    checks.add(new PendingCheck(parent, in, key, isDelete, false));
+                }
+                db.deleteFromIndexes(child, row, hr.rid());
+                RecordId newRid = heap.update(hr.rid(), RowCodec.encode(newRow, cols));
+                db.insertIntoIndexes(child, newRow, newRid);
+                Map<RecordId, List<RowChange>> tableSelfChecks = selfChecks.get(child.getTableName().toLowerCase());
+                List<RowChange> earlierChecks = tableSelfChecks == null ? null : tableSelfChecks.remove(hr.rid());
+                if (earlierChecks != null) {
+                    tableSelfChecks.put(newRid, earlierChecks);
+                }
+                checkSelfReferenceAtEnd(child, newRid, row, newRow);
+                cells = cells == null ? new HashSet<>() : cells;
+                cells.add(in.childIdx());
+                childCells.put(newRid, cells);
+                if (!incoming(child).isEmpty()) {
+                    pending.add(new RowChange(child, row, newRow));
+                }
+            }
+        }
+
+        private RowContext.SchemaLayout checkLayout(TableMetadata meta) {
+            return checkLayouts.computeIfAbsent(meta.getTableName().toLowerCase(), k -> {
+                RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
+                layout.addTable(meta.getTableName(), null, meta.getColumns());
+                return layout;
+            });
+        }
+    }
+
+    /** @return membership test for the child FK column; an unindexed child is scanned once per statement */
+    private Predicate<Value> childKeyLookup(IncomingKey in) {
+        boolean indexed = db.collectEffectiveIndexes(in.child()).stream()
+                .anyMatch(d -> d.getColumns().size() == 1 && d.getColumns().get(0).equalsIgnoreCase(in.childColumn()));
+        if (indexed) {
+            return v -> existsValueInTable(in.child(), in.childColumn(), in.childIdx(), v);
+        }
+        Set<Value> values = new HashSet<>();
+        for (TableHeap.HeapRow hr : db.getTableHeap(in.child().getTableName()).scanAll()) {
+            Value v = RowCodec.decode(hr.data(), in.child().getColumns())[in.childIdx()];
+            if (!v.isNull()) {
+                values.add(v);
+            }
+        }
+        return values::contains;
+    }
+
     public QueryResult executeSelect(Statement.SelectStmt stmt, Transaction tx, List<Value> params) {
-        ExprEvaluator evaluator = new ExprEvaluator(this, tx, params);
+        return executeSelect(stmt, tx, params, null, new ExprEvaluator.StatementCache(), false);
+    }
+
+    /**
+     * @param boundary RowContext.boundary of the enclosing row for a subquery, null for a top-level SELECT;
+     *                 every row context built here chains to it so outer columns resolve after local ones
+     * @param isExistsOnly the caller only tests for emptiness (EXISTS), so scanning may stop at the first match
+     */
+    QueryResult executeSelect(
+            Statement.SelectStmt stmt,
+            Transaction tx,
+            List<Value> params,
+            RowContext boundary,
+            ExprEvaluator.StatementCache subqueryCache,
+            boolean isExistsOnly
+    ) {
+        if (tx != null && !tx.isWriter() && needsWriter(stmt)) {
+            // waiting for the writer permit while holding table read locks could deadlock with the active writer
+            db.ensureWriter(tx);
+        }
+        ExprEvaluator evaluator = new ExprEvaluator(this, tx, params, boundary, subqueryCache);
 
         if (stmt.from() == null) {
             List<QueryResult.ResultColumn> resultCols = new ArrayList<>();
@@ -474,124 +1156,129 @@ public final class QueryExecutor {
             tableNamesToLock.add(jc.table().tableName());
         }
 
-        List<Lock> acquiredReadLocks = new ArrayList<>();
-        try {
-            if (stmt.forUpdate()) {
-                for (String tn : tableNamesToLock) {
-                    db.acquireWriteLock(tx, tn);
-                }
-            } else {
-                for (String tn : tableNamesToLock) {
-                    Lock lock = db.acquireStatementReadLock(tx, tn);
-                    if (lock != null) {
-                        acquiredReadLocks.add(lock);
-                    }
+        if (stmt.forUpdate()) {
+            for (String tn : tableNamesToLock) {
+                db.acquireWriteLock(tx, tn);
+            }
+        } else {
+            for (String tn : tableNamesToLock) {
+                db.acquireStatementReadLock(tx, tn);
+            }
+        }
+
+        TableMetadata baseMeta = db.getCatalog().getTable(stmt.from().tableName());
+        TableHeap baseHeap = db.getTableHeap(baseMeta.getTableName());
+        RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
+        layout.addTable(baseMeta.getTableName(), stmt.from().alias(), baseMeta.getColumns());
+
+        List<Value[]> workingRows;
+        if (stmt.joins().isEmpty()) {
+            List<LocatedRow> candidates = fetchCandidates(baseMeta, baseHeap, layout, stmt.where(), evaluator);
+            workingRows = new ArrayList<>(candidates.size());
+            for (LocatedRow lr : candidates) {
+                workingRows.add(lr.values);
+            }
+        } else {
+            List<TableHeap.HeapRow> baseScan = baseHeap.scanAll();
+            db.recordFullScan();
+            workingRows = new ArrayList<>(baseScan.size());
+            for (TableHeap.HeapRow hr : baseScan) {
+                workingRows.add(RowCodec.decode(hr.data(), baseMeta.getColumns()));
+            }
+            for (Statement.JoinClause jc : stmt.joins()) {
+                workingRows = executeJoin(layout, workingRows, jc, evaluator);
+            }
+        }
+
+        boolean hasAggregate = !stmt.groupBy().isEmpty()
+                || stmt.having() != null
+                || stmt.items().stream().anyMatch(it -> !it.allColumns() && ExprEvaluator.containsAggregate(it.expr()));
+        // DISTINCT and ORDER BY never empty a non-empty result; aggregates, LIMIT and OFFSET can
+        boolean isFirstMatchEnough = isExistsOnly && !hasAggregate && stmt.limit() == null && stmt.offset() == null;
+        List<RowContext> filtered = new ArrayList<>();
+        for (Value[] rowVals : workingRows) {
+            RowContext ctx = new RowContext(layout, rowVals, boundary);
+            if (stmt.where() == null || evaluator.evalBoolean(stmt.where(), ctx)) {
+                filtered.add(ctx);
+                if (isFirstMatchEnough) {
+                    break;
                 }
             }
+        }
 
-            TableMetadata baseMeta = db.getCatalog().getTable(stmt.from().tableName());
-            TableHeap baseHeap = db.getTableHeap(baseMeta.getTableName());
-            RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
-            layout.addTable(baseMeta.getTableName(), stmt.from().alias(), baseMeta.getColumns());
 
-            List<Value[]> workingRows;
-            if (stmt.joins().isEmpty()) {
-                List<LocatedRow> candidates = fetchCandidates(baseMeta, baseHeap, stmt.where(), evaluator);
-                workingRows = new ArrayList<>(candidates.size());
-                for (LocatedRow lr : candidates) {
-                    workingRows.add(lr.values);
+        List<Statement.SelectItem> expandedItems = expandSelectItems(stmt.items(), layout);
+        List<QueryResult.ResultColumn> resultColumns = buildResultColumns(expandedItems, layout, boundary);
+
+        List<ProjectedRow> projected;
+        if (hasAggregate) {
+            projected = executeAggregation(stmt, expandedItems, filtered, evaluator);
+        } else {
+            projected = new ArrayList<>(filtered.size());
+            for (RowContext ctx : filtered) {
+                Value[] out = new Value[expandedItems.size()];
+                for (int i = 0; i < expandedItems.size(); i++) {
+                    out[i] = evaluator.eval(expandedItems.get(i).expr(), ctx);
                 }
-            } else {
-                List<TableHeap.HeapRow> baseScan = baseHeap.scanAll();
-                db.recordFullScan();
-                workingRows = new ArrayList<>(baseScan.size());
-                for (TableHeap.HeapRow hr : baseScan) {
-                    workingRows.add(RowCodec.decode(hr.data(), baseMeta.getColumns()));
-                }
-                for (Statement.JoinClause jc : stmt.joins()) {
-                    workingRows = executeJoin(layout, workingRows, jc, evaluator);
+                projected.add(new ProjectedRow(out, ctx, null));
+            }
+        }
+
+        if (!stmt.orderBy().isEmpty()) {
+            for (Statement.OrderByItem item : stmt.orderBy()) {
+                Long position = orderByPosition(item.expr());
+                if (position != null && (position < 1 || position > expandedItems.size())) {
+                    throw new SeonSqlException(SqlState.SYNTAX_ERROR, "ORDER BY position " + position + " is not in select list");
                 }
             }
-
-            List<RowContext> filtered = new ArrayList<>();
-            for (Value[] rowVals : workingRows) {
-                RowContext ctx = new RowContext(layout, rowVals);
-                if (stmt.where() == null || evaluator.evalBoolean(stmt.where(), ctx)) {
-                    filtered.add(ctx);
-                }
+            Map<String, Integer> aliasToProjection = new HashMap<>();
+            for (int i = 0; i < resultColumns.size(); i++) {
+                aliasToProjection.put(resultColumns.get(i).label().toLowerCase(), i);
             }
+            projected.sort((a, b) -> compareOrderBy(a, b, stmt.orderBy(), aliasToProjection, evaluator, hasAggregate));
+        }
 
-            boolean hasAggregate = !stmt.groupBy().isEmpty()
-                    || stmt.having() != null
-                    || stmt.items().stream().anyMatch(it -> !it.allColumns() && ExprEvaluator.containsAggregate(it.expr()));
-
-            List<Statement.SelectItem> expandedItems = expandSelectItems(stmt.items(), layout);
-            List<QueryResult.ResultColumn> resultColumns = buildResultColumns(expandedItems, layout);
-
-            List<ProjectedRow> projected;
-            if (hasAggregate) {
-                projected = executeAggregation(stmt, expandedItems, filtered, evaluator);
-            } else {
-                projected = new ArrayList<>(filtered.size());
-                for (RowContext ctx : filtered) {
-                    Value[] out = new Value[expandedItems.size()];
-                    for (int i = 0; i < expandedItems.size(); i++) {
-                        out[i] = evaluator.eval(expandedItems.get(i).expr(), ctx);
-                    }
-                    projected.add(new ProjectedRow(out, ctx, null));
-                }
-            }
-
-            if (!stmt.orderBy().isEmpty()) {
-                Map<String, Integer> aliasToProjection = new HashMap<>();
-                for (int i = 0; i < resultColumns.size(); i++) {
-                    aliasToProjection.put(resultColumns.get(i).label().toLowerCase(), i);
-                }
-                projected.sort((a, b) -> compareOrderBy(a, b, stmt.orderBy(), aliasToProjection, evaluator, hasAggregate));
-            }
-
-            List<Value[]> finalRows = new ArrayList<>(projected.size());
-            if (stmt.distinct()) {
-                Set<List<Value>> seen = new LinkedHashSet<>();
-                for (ProjectedRow pr : projected) {
-                    List<Value> key = Arrays.asList(pr.values);
-                    if (seen.add(key)) {
-                        finalRows.add(pr.values);
-                    }
-                }
-            } else {
-                for (ProjectedRow pr : projected) {
+        List<Value[]> finalRows = new ArrayList<>(projected.size());
+        if (stmt.distinct()) {
+            Set<List<Value>> seen = new LinkedHashSet<>();
+            for (ProjectedRow pr : projected) {
+                List<Value> key = Arrays.asList(pr.values);
+                if (seen.add(key)) {
                     finalRows.add(pr.values);
                 }
             }
-
-            int offsetVal = 0;
-            if (stmt.offset() != null) {
-                Value ov = evaluator.eval(stmt.offset(), null);
-                if (!ov.isNull()) {
-                    offsetVal = Math.max(0, ov.asInt());
-                }
-            }
-            Integer limitVal = null;
-            if (stmt.limit() != null) {
-                Value lv = evaluator.eval(stmt.limit(), null);
-                if (!lv.isNull()) {
-                    limitVal = Math.max(0, lv.asInt());
-                }
-            }
-
-            if (offsetVal > 0 || limitVal != null) {
-                int fromIdx = Math.min(offsetVal, finalRows.size());
-                int toIdx = limitVal == null ? finalRows.size() : Math.min(finalRows.size(), fromIdx + limitVal);
-                finalRows = new ArrayList<>(finalRows.subList(fromIdx, toIdx));
-            }
-
-            return QueryResult.ofResultSet(resultColumns, finalRows);
-        } finally {
-            for (int i = acquiredReadLocks.size() - 1; i >= 0; i--) {
-                acquiredReadLocks.get(i).unlock();
+        } else {
+            for (ProjectedRow pr : projected) {
+                finalRows.add(pr.values);
             }
         }
+
+        Integer offsetBound = stmt.offset() == null ? null : rowBound(evaluator.eval(stmt.offset(), null));
+        int offsetVal = offsetBound == null ? 0 : offsetBound;
+        Integer limitVal = stmt.limit() == null ? null : rowBound(evaluator.eval(stmt.limit(), null));
+
+        if (offsetVal > 0 || limitVal != null) {
+            int fromIdx = Math.min(offsetVal, finalRows.size());
+            int toIdx = limitVal == null ? finalRows.size() : (int) Math.min(finalRows.size(), (long) fromIdx + limitVal);
+            finalRows = new ArrayList<>(finalRows.subList(fromIdx, toIdx));
+        }
+
+        return QueryResult.ofResultSet(resultColumns, finalRows);
+    }
+
+    /** @return LIMIT/OFFSET clamped to [0, Integer.MAX_VALUE] (no result list is longer), null for NULL */
+    private static Integer rowBound(Value v) {
+        if (v.isNull()) {
+            return null;
+        }
+        BigDecimal bd = v.asBigDecimal();
+        if (bd.signum() <= 0) {
+            return 0;
+        }
+        if (bd.compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) >= 0) {
+            return Integer.MAX_VALUE;
+        }
+        return bd.setScale(0, RoundingMode.HALF_UP).intValue();
     }
 
     private List<Value[]> executeJoin(
@@ -624,7 +1311,7 @@ public final class QueryExecutor {
                 boolean matched = false;
                 for (Value[] lr : leftRows) {
                     Value[] combined = concat(lr, rr);
-                    if (jc.onCondition() == null || evaluator.evalBoolean(jc.onCondition(), new RowContext(layout, combined))) {
+                    if (jc.onCondition() == null || evaluator.evalBoolean(jc.onCondition(), new RowContext(layout, combined, evaluator.scope()))) {
                         joined.add(combined);
                         matched = true;
                     }
@@ -642,7 +1329,7 @@ public final class QueryExecutor {
                 Value[] combined = concat(lr, rr);
                 if (jc.joinType() == Statement.JoinType.CROSS
                         || jc.onCondition() == null
-                        || evaluator.evalBoolean(jc.onCondition(), new RowContext(layout, combined))) {
+                        || evaluator.evalBoolean(jc.onCondition(), new RowContext(layout, combined, evaluator.scope()))) {
                     joined.add(combined);
                     matched = true;
                 }
@@ -681,7 +1368,7 @@ public final class QueryExecutor {
             if (bucket != null) {
                 for (Value[] rr : bucket) {
                     Value[] combined = concat(lr, rr);
-                    if (evaluator.evalBoolean(fullOnCondition, new RowContext(layout, combined))) {
+                    if (evaluator.evalBoolean(fullOnCondition, new RowContext(layout, combined, evaluator.scope()))) {
                         result.add(combined);
                         matched = true;
                     }
@@ -700,8 +1387,16 @@ public final class QueryExecutor {
         }
         if (on instanceof Expr.Binary b && "=".equals(b.op())) {
             if (b.left() instanceof Expr.ColumnRef lref && b.right() instanceof Expr.ColumnRef rref) {
-                int lIdx = layout.resolve(lref.qualifier(), lref.columnName());
-                int rIdx = layout.resolve(rref.qualifier(), rref.columnName());
+                int lIdx = layout.tryResolve(lref.qualifier(), lref.columnName());
+                int rIdx = layout.tryResolve(rref.qualifier(), rref.columnName());
+                if (lIdx < 0 || rIdx < 0) {
+                    // an enclosing query's column (or an unknown one, which the nested loop reports)
+                    return null;
+                }
+                if (!Value.sameFamily(layout.getSlots().get(lIdx).type(), layout.getSlots().get(rIdx).type())) {
+                    // mixed families never hash-match (e.g. VARCHAR vs INT); compareTo in a nested loop still converts
+                    return null;
+                }
                 if (lIdx < leftWidth && rIdx >= leftWidth) {
                     return new EquiJoinKeys(lIdx, rIdx);
                 }
@@ -730,9 +1425,25 @@ public final class QueryExecutor {
         if (stmt.groupBy().isEmpty()) {
             groups.put(List.of(), filtered);
         } else {
+            List<Expr> groupExprs = new ArrayList<>(stmt.groupBy().size());
+            for (Expr gExpr : stmt.groupBy()) {
+                Long position = orderByPosition(gExpr);
+                if (position == null) {
+                    groupExprs.add(gExpr);
+                    continue;
+                }
+                if (position < 1 || position > expandedItems.size()) {
+                    throw new SeonSqlException(SqlState.SYNTAX_ERROR, "GROUP BY position " + position + " is not in select list");
+                }
+                Expr item = expandedItems.get((int) (position - 1)).expr();
+                if (ExprEvaluator.containsAggregate(item)) {
+                    throw new SeonSqlException(SqlState.GROUPING_ERROR, "GROUP BY position " + position + " refers to an aggregate");
+                }
+                groupExprs.add(item);
+            }
             for (RowContext ctx : filtered) {
-                List<Value> gKey = new ArrayList<>(stmt.groupBy().size());
-                for (Expr gExpr : stmt.groupBy()) {
+                List<Value> gKey = new ArrayList<>(groupExprs.size());
+                for (Expr gExpr : groupExprs) {
                     gKey.add(evaluator.eval(gExpr, ctx));
                 }
                 groups.computeIfAbsent(gKey, k -> new ArrayList<>()).add(ctx);
@@ -800,6 +1511,10 @@ public final class QueryExecutor {
             ExprEvaluator evaluator,
             boolean hasAggregate
     ) {
+        Long position = orderByPosition(expr);
+        if (position != null) {
+            return pr.values[(int) (position - 1)];
+        }
         if (expr instanceof Expr.ColumnRef ref && ref.qualifier() == null) {
             Integer projIdx = aliasToProjection.get(ref.columnName().toLowerCase());
             if (projIdx != null) {
@@ -812,11 +1527,26 @@ public final class QueryExecutor {
         return evaluator.eval(expr, pr.context);
     }
 
+    /** @return the 1-based select-list position for an INT/BIGINT literal sort key, else null */
+    private static Long orderByPosition(Expr expr) {
+        if (expr instanceof Expr.Literal lit
+                && (lit.value().getType() == DataType.INT || lit.value().getType() == DataType.BIGINT)
+                && !lit.value().isNull()) {
+            return lit.value().asLong();
+        }
+        return null;
+    }
+
     private List<Statement.SelectItem> expandSelectItems(List<Statement.SelectItem> items, RowContext.SchemaLayout layout) {
         List<Statement.SelectItem> expanded = new ArrayList<>();
         for (Statement.SelectItem item : items) {
             if (item.allColumns()) {
-                for (RowContext.ColumnSlot slot : layout.getSlotsForQualifier(item.tableQualifier())) {
+                List<RowContext.ColumnSlot> slots = layout.getSlotsForQualifier(item.tableQualifier());
+                if (slots.isEmpty() && item.tableQualifier() != null) {
+                    throw new SeonSqlException(SqlState.TABLE_NOT_FOUND,
+                            "Missing FROM-clause entry for table: " + item.tableQualifier());
+                }
+                for (RowContext.ColumnSlot slot : slots) {
                     String qual = slot.alias() != null ? slot.alias() : slot.tableName();
                     expanded.add(new Statement.SelectItem(new Expr.ColumnRef(qual, slot.columnName()), slot.columnName(), false, null));
                 }
@@ -827,12 +1557,19 @@ public final class QueryExecutor {
         return expanded;
     }
 
-    private List<QueryResult.ResultColumn> buildResultColumns(List<Statement.SelectItem> items, RowContext.SchemaLayout layout) {
+    private List<QueryResult.ResultColumn> buildResultColumns(
+            List<Statement.SelectItem> items,
+            RowContext.SchemaLayout layout,
+            RowContext boundary
+    ) {
         List<QueryResult.ResultColumn> cols = new ArrayList<>(items.size());
         for (int i = 0; i < items.size(); i++) {
             Statement.SelectItem item = items.get(i);
             Expr expr = item.expr();
-            if (expr instanceof Expr.ColumnRef ref) {
+            boolean outerColumn = expr instanceof Expr.ColumnRef ref
+                    && layout.tryResolve(ref.qualifier(), ref.columnName()) < 0
+                    && boundary != null && boundary.canResolve(ref.qualifier(), ref.columnName());
+            if (expr instanceof Expr.ColumnRef ref && !outerColumn) {
                 int idx = layout.resolve(ref.qualifier(), ref.columnName());
                 RowContext.ColumnSlot slot = layout.getSlots().get(idx);
                 String label = item.alias() != null ? item.alias() : slot.columnName();
@@ -880,9 +1617,16 @@ public final class QueryExecutor {
         return "col_" + (index + 1);
     }
 
-    private List<LocatedRow> fetchCandidates(TableMetadata meta, TableHeap heap, Expr where, ExprEvaluator evaluator) {
+    /** @param layout the single-table layout WHERE is evaluated against; decides which column refs are local */
+    private List<LocatedRow> fetchCandidates(
+            TableMetadata meta,
+            TableHeap heap,
+            RowContext.SchemaLayout layout,
+            Expr where,
+            ExprEvaluator evaluator
+    ) {
         if (where != null) {
-            List<RecordId> indexRids = tryIndexLookup(meta, where, evaluator);
+            List<RecordId> indexRids = tryIndexLookup(meta, layout, where, evaluator);
             if (indexRids != null) {
                 db.recordIndexHit();
                 List<LocatedRow> rows = new ArrayList<>(indexRids.size());
@@ -905,13 +1649,14 @@ public final class QueryExecutor {
         return rows;
     }
 
-    private List<RecordId> tryIndexLookup(TableMetadata meta, Expr where, ExprEvaluator evaluator) {
+    private List<RecordId> tryIndexLookup(TableMetadata meta, RowContext.SchemaLayout layout, Expr where, ExprEvaluator evaluator) {
         List<Expr> conjuncts = new ArrayList<>();
         flattenAnd(where, conjuncts);
 
         Map<String, BPlusTree> indexTrees = db.getIndexesForTable(meta.getTableName());
         List<IndexDefinition> indexDefs = db.collectEffectiveIndexes(meta);
 
+        // every probe returns a superset of the matching rows; the caller re-evaluates WHERE on each candidate
         for (IndexDefinition def : indexDefs) {
             if (def.getColumns().size() != 1) {
                 continue;
@@ -921,93 +1666,175 @@ public final class QueryExecutor {
             if (tree == null) {
                 continue;
             }
-            ColumnDefinition colDef = meta.getColumn(idxCol);
+            DataType colType = meta.getColumn(idxCol).getType();
 
             for (Expr pred : conjuncts) {
                 if (pred instanceof Expr.Binary b && "=".equals(b.op())) {
-                    Value targetVal = extractConstantForColumn(b.left(), b.right(), idxCol, colDef.getType(), evaluator);
-                    if (targetVal != null && !targetVal.isNull()) {
-                        return tree.get(new IndexKey(targetVal));
+                    Expr constant = constantOperand(b, idxCol, layout, evaluator);
+                    if (constant != null) {
+                        Probe p = probe(evaluator.eval(constant, null), colType, 0, true);
+                        if (p.kind() == ProbeKind.EMPTY) {
+                            return List.of();
+                        }
+                        if (p.kind() == ProbeKind.KEY) {
+                            return tree.get(new IndexKey(p.key()));
+                        }
                     }
                 }
-                if (pred instanceof Expr.InList inList && !inList.negated() && matchesColumn(inList.expr(), idxCol)) {
+                if (pred instanceof Expr.InList inList && !inList.negated() && matchesColumn(inList.expr(), idxCol, layout)
+                        && inList.values().stream().allMatch(v -> isConstantExpr(v, layout, evaluator))) {
                     List<RecordId> rids = new ArrayList<>();
-                    boolean allConst = true;
+                    boolean usable = true;
                     for (Expr valExpr : inList.values()) {
-                        if (!isConstantExpr(valExpr)) {
-                            allConst = false;
+                        Probe p = probe(evaluator.eval(valExpr, null), colType, 0, true);
+                        if (p.kind() == ProbeKind.GIVE_UP) {
+                            usable = false;
                             break;
                         }
-                        Value v = Value.coerce(evaluator.eval(valExpr, null), colDef.getType());
-                        if (!v.isNull()) {
-                            rids.addAll(tree.get(new IndexKey(v)));
+                        if (p.kind() == ProbeKind.KEY) {
+                            rids.addAll(tree.get(new IndexKey(p.key())));
                         }
                     }
-                    if (allConst) {
+                    if (usable) {
                         return rids;
                     }
                 }
             }
 
-            Value low = null;
+            IndexKey lowKey = null;
             boolean lowInc = false;
-            Value high = null;
+            IndexKey highKey = null;
             boolean highInc = false;
-            boolean hasRange = false;
 
             for (Expr pred : conjuncts) {
-                if (pred instanceof Expr.Between bet && !bet.negated() && matchesColumn(bet.expr(), idxCol)
-                        && isConstantExpr(bet.low()) && isConstantExpr(bet.high())) {
-                    Value lo = Value.coerce(evaluator.eval(bet.low(), null), colDef.getType());
-                    Value hi = Value.coerce(evaluator.eval(bet.high(), null), colDef.getType());
-                    if (!lo.isNull() && !hi.isNull()) {
-                        low = lo;
-                        lowInc = true;
-                        high = hi;
-                        highInc = true;
-                        hasRange = true;
-                    }
-                } else if (pred instanceof Expr.Binary b) {
-                    String op = b.op();
-                    if ((">".equals(op) || ">=".equals(op) || "<".equals(op) || "<=".equals(op))) {
-                        if (matchesColumn(b.left(), idxCol) && isConstantExpr(b.right())) {
-                            Value v = Value.coerce(evaluator.eval(b.right(), null), colDef.getType());
-                            if (!v.isNull()) {
-                                if (">".equals(op) || ">=".equals(op)) {
-                                    low = v;
-                                    lowInc = ">=".equals(op);
-                                    hasRange = true;
-                                } else {
-                                    high = v;
-                                    highInc = "<=".equals(op);
-                                    hasRange = true;
-                                }
-                            }
-                        } else if (matchesColumn(b.right(), idxCol) && isConstantExpr(b.left())) {
-                            Value v = Value.coerce(evaluator.eval(b.left(), null), colDef.getType());
-                            if (!v.isNull()) {
-                                if ("<".equals(op) || "<=".equals(op)) {
-                                    low = v;
-                                    lowInc = "<=".equals(op);
-                                    hasRange = true;
-                                } else {
-                                    high = v;
-                                    highInc = ">=".equals(op);
-                                    hasRange = true;
-                                }
-                            }
+                Probe lower = null;
+                Probe upper = null;
+                if (pred instanceof Expr.Between bet && !bet.negated() && matchesColumn(bet.expr(), idxCol, layout)
+                        && isConstantExpr(bet.low(), layout, evaluator) && isConstantExpr(bet.high(), layout, evaluator)) {
+                    lower = probe(evaluator.eval(bet.low(), null), colType, 1, true);
+                    upper = probe(evaluator.eval(bet.high(), null), colType, -1, true);
+                } else if (pred instanceof Expr.Binary b
+                        && (">".equals(b.op()) || ">=".equals(b.op()) || "<".equals(b.op()) || "<=".equals(b.op()))) {
+                    Expr constant = constantOperand(b, idxCol, layout, evaluator);
+                    if (constant != null) {
+                        // normalize to "column op constant"
+                        String op = constant == b.right() ? b.op() : b.op().replace('<', '#').replace('>', '<').replace('#', '>');
+                        boolean inclusive = op.endsWith("=");
+                        Value v = evaluator.eval(constant, null);
+                        if (op.startsWith(">")) {
+                            lower = probe(v, colType, 1, inclusive);
+                        } else {
+                            upper = probe(v, colType, -1, inclusive);
                         }
+                    }
+                }
+                if (lower != null) {
+                    if (lower.kind() == ProbeKind.EMPTY) {
+                        return List.of();
+                    }
+                    if (lower.kind() == ProbeKind.KEY) {
+                        lowKey = new IndexKey(lower.key());
+                        lowInc = lower.inclusive();
+                    }
+                }
+                if (upper != null) {
+                    if (upper.kind() == ProbeKind.EMPTY) {
+                        return List.of();
+                    }
+                    if (upper.kind() == ProbeKind.KEY) {
+                        highKey = new IndexKey(upper.key());
+                        highInc = upper.inclusive();
                     }
                 }
             }
 
-            if (hasRange) {
-                IndexKey lowKey = low == null ? null : new IndexKey(low);
-                IndexKey highKey = high == null ? null : new IndexKey(high);
+            if (lowKey != null || highKey != null) {
                 return tree.rangeScan(lowKey, lowInc, highKey, highInc);
             }
         }
         return null;
+    }
+
+    private enum ProbeKind {
+        KEY,
+        UNBOUNDED,
+        EMPTY,
+        GIVE_UP
+    }
+
+    private record Probe(ProbeKind kind, Value key, boolean inclusive) {
+        static final Probe EMPTY = new Probe(ProbeKind.EMPTY, null, false);
+        static final Probe UNBOUNDED = new Probe(ProbeKind.UNBOUNDED, null, false);
+        static final Probe GIVE_UP = new Probe(ProbeKind.GIVE_UP, null, false);
+    }
+
+    /**
+     * Index key for "column op v". side: 0 equality, 1 lower bound, -1 upper bound.
+     * INT/BIGINT bounds use the exact value so 5.7 never truncates to 5; NULL never matches.
+     */
+    private static Probe probe(Value v, DataType colType, int side, boolean inclusive) {
+        if (v.isNull()) {
+            return Probe.EMPTY;
+        }
+        if (colType != DataType.INT && colType != DataType.BIGINT) {
+            // a cross-type key may sort differently (VARCHAR vs number) or truncate (TIMESTAMP into DATE)
+            boolean sameOrder = v.getType() == colType
+                    || colType == DataType.DECIMAL && (v.getType() == DataType.INT || v.getType() == DataType.BIGINT);
+            return sameOrder ? new Probe(ProbeKind.KEY, Value.coerce(v, colType), inclusive) : Probe.GIVE_UP;
+        }
+        if (v.getType() == DataType.DOUBLE) {
+            double d = v.asDouble();
+            if (Double.isNaN(d)) {
+                return Probe.GIVE_UP;
+            }
+            if (Double.isInfinite(d)) {
+                return side == 0 || (side > 0) == (d > 0) ? Probe.EMPTY : Probe.UNBOUNDED;
+            }
+        }
+        if (!v.getType().isNumeric() && v.getType() != DataType.VARCHAR) {
+            return Probe.GIVE_UP;
+        }
+        BigDecimal exact;
+        try {
+            exact = v.asBigDecimal();
+        } catch (SeonSqlException e) {
+            return Probe.GIVE_UP;
+        }
+        BigDecimal min = BigDecimal.valueOf(colType == DataType.INT ? Integer.MIN_VALUE : Long.MIN_VALUE);
+        BigDecimal max = BigDecimal.valueOf(colType == DataType.INT ? Integer.MAX_VALUE : Long.MAX_VALUE);
+        boolean integral = exact.signum() == 0 || exact.stripTrailingZeros().scale() <= 0;
+        if (side == 0) {
+            if (!integral || exact.compareTo(min) < 0 || exact.compareTo(max) > 0) {
+                return Probe.EMPTY;
+            }
+            return new Probe(ProbeKind.KEY, integerKey(exact, colType), true);
+        }
+        BigDecimal bound = exact;
+        boolean inc = inclusive;
+        if (!integral) {
+            bound = exact.setScale(0, side > 0 ? RoundingMode.CEILING : RoundingMode.FLOOR);
+            inc = true;
+        }
+        if (side > 0) {
+            if (bound.compareTo(max) > 0) {
+                return Probe.EMPTY;
+            }
+            if (bound.compareTo(min) < 0) {
+                return Probe.UNBOUNDED;
+            }
+        } else {
+            if (bound.compareTo(min) < 0) {
+                return Probe.EMPTY;
+            }
+            if (bound.compareTo(max) > 0) {
+                return Probe.UNBOUNDED;
+            }
+        }
+        return new Probe(ProbeKind.KEY, integerKey(bound, colType), inc);
+    }
+
+    private static Value integerKey(BigDecimal integral, DataType colType) {
+        return colType == DataType.INT ? Value.ofInt(integral.intValueExact()) : Value.ofBigInt(integral.longValueExact());
     }
 
     private void flattenAnd(Expr expr, List<Expr> out) {
@@ -1019,41 +1846,64 @@ public final class QueryExecutor {
         }
     }
 
-    private Value extractConstantForColumn(Expr left, Expr right, String colName, DataType type, ExprEvaluator evaluator) {
-        if (matchesColumn(left, colName) && isConstantExpr(right)) {
-            return Value.coerce(evaluator.eval(right, null), type);
+    /** @return the constant side of "column op constant" or "constant op column", else null */
+    private Expr constantOperand(Expr.Binary b, String colName, RowContext.SchemaLayout layout, ExprEvaluator evaluator) {
+        if (matchesColumn(b.left(), colName, layout) && isConstantExpr(b.right(), layout, evaluator)) {
+            return b.right();
         }
-        if (matchesColumn(right, colName) && isConstantExpr(left)) {
-            return Value.coerce(evaluator.eval(left, null), type);
+        if (matchesColumn(b.right(), colName, layout) && isConstantExpr(b.left(), layout, evaluator)) {
+            return b.left();
         }
         return null;
     }
 
-    private boolean matchesColumn(Expr expr, String colName) {
-        return expr instanceof Expr.ColumnRef ref && ref.columnName().equalsIgnoreCase(colName);
+    /** @return true when expr is a reference that resolves to colName of the scanned table (its name or alias) */
+    private static boolean matchesColumn(Expr expr, String colName, RowContext.SchemaLayout layout) {
+        if (!(expr instanceof Expr.ColumnRef ref) || !ref.columnName().equalsIgnoreCase(colName)) {
+            return false;
+        }
+        int idx = layout.tryResolve(ref.qualifier(), ref.columnName());
+        return idx >= 0 && layout.getSlots().get(idx).columnName().equalsIgnoreCase(colName);
     }
 
-    private boolean isConstantExpr(Expr expr) {
+    /** Constant for the whole scan: literals, parameters, and columns of an enclosing query's current row. */
+    private static boolean isConstantExpr(Expr expr, RowContext.SchemaLayout layout, ExprEvaluator evaluator) {
         if (expr instanceof Expr.Literal || expr instanceof Expr.Parameter) {
             return true;
         }
+        if (expr instanceof Expr.ColumnRef ref) {
+            return evaluator.isOuterReference(ref, layout);
+        }
         if (expr instanceof Expr.Unary u) {
-            return isConstantExpr(u.expr());
+            return isConstantExpr(u.expr(), layout, evaluator);
         }
         if (expr instanceof Expr.CastExpr c) {
-            return isConstantExpr(c.expr());
+            return isConstantExpr(c.expr(), layout, evaluator);
         }
         return false;
     }
 
-    private void validateForeignKeys(TableMetadata meta, Value[] rowValues, Transaction tx) {
+    private enum FkScope {
+        OTHER_TABLES,
+        SELF
+    }
+
+    /** @param oldValues the row before an UPDATE (an unchanged FK value is not re-checked), null for INSERT */
+    private void validateForeignKeys(TableMetadata meta, Value[] rowValues, Value[] oldValues, FkScope scope) {
         for (ForeignKeyDefinition fk : meta.getForeignKeys()) {
+            boolean selfRef = fk.getReferencedTable().equalsIgnoreCase(meta.getTableName());
+            if (selfRef ? scope == FkScope.OTHER_TABLES : scope == FkScope.SELF) {
+                continue;
+            }
             int colIdx = meta.getColumnIndex(fk.getColumnName());
             if (colIdx < 0) {
                 continue;
             }
             Value fkVal = rowValues[colIdx];
             if (fkVal == null || fkVal.isNull()) {
+                continue;
+            }
+            if (oldValues != null && !oldValues[colIdx].isNull() && oldValues[colIdx].compareTo(fkVal) == 0) {
                 continue;
             }
             if (!db.getCatalog().hasTable(fk.getReferencedTable())) {
@@ -1081,36 +1931,34 @@ public final class QueryExecutor {
         }
     }
 
-    private void validateNoReferencingChildren(TableMetadata parentMeta, Value[] deletedValues) {
-        for (TableMetadata childMeta : db.getCatalog().getAllTables()) {
-            for (ForeignKeyDefinition fk : childMeta.getForeignKeys()) {
-                if (!fk.getReferencedTable().equalsIgnoreCase(parentMeta.getTableName())) {
+    /** @param isParentUnique false only for a target column that lost (or, in a legacy catalog, never had) a unique key */
+    private record IncomingKey(TableMetadata child, String childColumn, int childIdx, DataType childType, int parentIdx,
+                               ForeignKeyDefinition.Action onDelete, ForeignKeyDefinition.Action onUpdate, boolean isParentUnique) {
+    }
+
+    /** Foreign keys of every table (this one included) that reference a column of parent. */
+    private List<IncomingKey> incomingForeignKeys(TableMetadata parent) {
+        List<IncomingKey> result = new ArrayList<>();
+        for (TableMetadata child : db.getCatalog().getAllTables()) {
+            for (ForeignKeyDefinition fk : child.getForeignKeys()) {
+                if (!fk.getReferencedTable().equalsIgnoreCase(parent.getTableName())) {
                     continue;
                 }
                 String refCol = fk.getReferencedColumn();
                 if (refCol == null || refCol.isEmpty()) {
-                    refCol = parentMeta.getPrimaryKeyColumns().isEmpty()
-                            ? parentMeta.getColumns().get(0).getName()
-                            : parentMeta.getPrimaryKeyColumns().get(0);
+                    refCol = parent.getPrimaryKeyColumns().isEmpty()
+                            ? parent.getColumns().get(0).getName()
+                            : parent.getPrimaryKeyColumns().get(0);
                 }
-                int parentColIdx = parentMeta.getColumnIndex(refCol);
-                int childColIdx = childMeta.getColumnIndex(fk.getColumnName());
-                if (parentColIdx < 0 || childColIdx < 0) {
-                    continue;
-                }
-                Value parentVal = deletedValues[parentColIdx];
-                if (parentVal == null || parentVal.isNull()) {
-                    continue;
-                }
-                Value coerced = Value.coerce(parentVal, childMeta.getColumns().get(childColIdx).getType());
-                if (existsValueInTable(childMeta, fk.getColumnName(), childColIdx, coerced)) {
-                    throw new SeonSqlException(
-                            SqlState.FOREIGN_KEY_VIOLATION,
-                            "Cannot delete referenced row in " + parentMeta.getTableName() + " referenced by " + childMeta.getTableName()
-                    );
+                int parentIdx = parent.getColumnIndex(refCol);
+                int childIdx = child.getColumnIndex(fk.getColumnName());
+                if (parentIdx >= 0 && childIdx >= 0) {
+                    result.add(new IncomingKey(child, fk.getColumnName(), childIdx, child.getColumns().get(childIdx).getType(), parentIdx,
+                            fk.getOnDelete(), fk.getOnUpdate(), isUniqueColumn(parent, refCol)));
                 }
             }
         }
+        return result;
     }
 
     private boolean existsValueInTable(TableMetadata meta, String colName, int colIdx, Value val) {
@@ -1133,18 +1981,92 @@ public final class QueryExecutor {
         return false;
     }
 
+    private static int toIntIdentity(long nextId) {
+        try {
+            return Math.toIntExact(nextId);
+        } catch (ArithmeticException e) {
+            throw new SeonSqlException(SqlState.NUMERIC_OUT_OF_RANGE, "Identity value " + nextId + " out of range for INT", e);
+        }
+    }
+
     private Value resolveDefaultValue(ColumnDefinition col) {
         String lit = col.getDefaultLiteral();
         if (lit == null) {
             return Value.ofNull(col.getType());
         }
         if ("CURRENT_TIMESTAMP".equalsIgnoreCase(lit)) {
-            return Value.coerce(Value.ofTimestamp(Timestamp.from(Instant.now())), col.getType());
+            return ColumnAssignment.assign(Value.ofTimestamp(Timestamp.from(Instant.now())), col);
         }
         if ("CURRENT_DATE".equalsIgnoreCase(lit)) {
-            return Value.coerce(Value.ofDate(Date.valueOf(LocalDate.now())), col.getType());
+            return ColumnAssignment.assign(Value.ofDate(Date.valueOf(LocalDate.now())), col);
         }
-        return Value.coerce(Value.ofVarchar(lit), col.getType());
+        return ColumnAssignment.assign(Value.ofVarchar(lit), col);
+    }
+
+    private static Expr checkExpr(String sqlText) {
+        Expr cached = CHECK_EXPRS.get(sqlText);
+        if (cached != null) {
+            return cached;
+        }
+        // also guards CHECK text read back from a catalog file, not only new DDL
+        if (sqlText.length() > MAX_CHECK_TEXT) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "CHECK text longer than " + MAX_CHECK_TEXT + " characters");
+        }
+        Expr parsed = SqlParser.parseStandaloneExpression(sqlText);
+        ExprEvaluator.validateCheckExpression(parsed);
+        if (CHECK_EXPRS.size() >= 4096) {
+            CHECK_EXPRS.clear();
+        }
+        CHECK_EXPRS.put(sqlText, parsed);
+        return parsed;
+    }
+
+    /** Validates a new CHECK against the table's columns and assigns the __ck_n name when it has none. */
+    private static CheckConstraint prepareCheck(
+            String tableName,
+            List<ColumnDefinition> columns,
+            List<CheckConstraint> existing,
+            CheckConstraint chk
+    ) {
+        Expr expr = checkExpr(chk.sqlText());
+        for (Expr.ColumnRef ref : ExprEvaluator.collectColumnRefs(expr)) {
+            boolean known = (ref.qualifier() == null || ref.qualifier().equalsIgnoreCase(tableName))
+                    && columns.stream().anyMatch(c -> c.getName().equalsIgnoreCase(ref.columnName()));
+            if (!known) {
+                throw new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "CHECK references unknown column: " + ref.columnName());
+            }
+        }
+        String name = chk.name();
+        if (name == null || name.isBlank()) {
+            int max = 0;
+            for (CheckConstraint c : existing) {
+                if (c.name().startsWith("__ck_")) {
+                    try {
+                        max = Math.max(max, Integer.parseInt(c.name().substring(5)));
+                    } catch (NumberFormatException ignored) {
+                        // a user may name a constraint __ck_x; it does not take part in numbering
+                    }
+                }
+            }
+            name = "__ck_" + (max + 1);
+        } else {
+            String requested = name;
+            if (existing.stream().anyMatch(c -> c.name().equalsIgnoreCase(requested))) {
+                throw new SeonSqlException(SqlState.DUPLICATE_OBJECT, "Constraint already exists: " + name);
+            }
+        }
+        return new CheckConstraint(name, chk.sqlText());
+    }
+
+    /** @throws SeonSqlException 23514 when a check is FALSE; UNKNOWN passes */
+    private void validateChecks(TableMetadata meta, List<CheckConstraint> checks, RowContext row, ExprEvaluator evaluator) {
+        for (CheckConstraint chk : checks) {
+            Value v = evaluator.eval(checkExpr(chk.sqlText()), row);
+            if (!v.isNull() && !v.asBoolean()) {
+                throw new SeonSqlException(SqlState.CHECK_VIOLATION,
+                        "Check constraint " + chk.name() + " violated on table " + meta.getTableName());
+            }
+        }
     }
 
     private QueryResult executeVirtualSequencesQuery() {
