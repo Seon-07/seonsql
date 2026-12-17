@@ -3,7 +3,9 @@ package com.seonsql.storage;
 import com.seonsql.exception.SeonSqlException;
 import com.seonsql.exception.SqlState;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public final class BufferPoolManager {
@@ -12,6 +14,7 @@ public final class BufferPoolManager {
     private final BufferFrame[] frames;
     private final Map<Integer, Integer> pageTable;
     private int clockHand = 0;
+    private volatile PageWriteListener listener;
 
     public BufferPoolManager(DiskManager diskManager, int poolSize) {
         this.diskManager = diskManager;
@@ -21,6 +24,10 @@ public final class BufferPoolManager {
         for (int i = 0; i < poolSize; i++) {
             this.frames[i] = new BufferFrame();
         }
+    }
+
+    public void setPageWriteListener(PageWriteListener listener) {
+        this.listener = listener;
     }
 
     public synchronized BufferFrame fetchPage(int pageId) {
@@ -47,21 +54,34 @@ public final class BufferPoolManager {
         return victim;
     }
 
-    public synchronized BufferFrame newPage() {
-        int newPageId = diskManager.allocatePage();
-        int victimIdx = findVictimFrame();
-        BufferFrame victim = frames[victimIdx];
-        flushIfDirty(victim);
-        if (victim.getPageId() != -1) {
-            pageTable.remove(victim.getPageId());
+    public BufferFrame newPage() {
+        BufferFrame victim;
+        int newPageId;
+        synchronized (this) {
+            newPageId = diskManager.allocatePage();
+            int victimIdx = findVictimFrame();
+            victim = frames[victimIdx];
+            flushIfDirty(victim);
+            if (victim.getPageId() != -1) {
+                pageTable.remove(victim.getPageId());
+            }
+            victim.reset();
+            victim.setPageId(newPageId);
+            victim.setData(new byte[DiskManager.PAGE_SIZE]);
+            victim.setDirty(true);
+            victim.pin();
+            victim.setReferenced(true);
+            pageTable.put(newPageId, victimIdx);
         }
-        victim.reset();
-        victim.setPageId(newPageId);
-        victim.setData(new byte[DiskManager.PAGE_SIZE]);
-        victim.setDirty(true);
-        victim.pin();
-        victim.setReferenced(true);
-        pageTable.put(newPageId, victimIdx);
+        PageWriteListener l = listener;
+        if (l != null) {
+            try {
+                l.onPageAllocated(newPageId);
+            } catch (RuntimeException e) {
+                unpinPage(newPageId, true);
+                throw e;
+            }
+        }
         return victim;
     }
 
@@ -77,6 +97,24 @@ public final class BufferPoolManager {
         }
     }
 
+    /** Reports the current content of a pinned page as its before-image if the active writer has not captured it. */
+    public void captureBeforeModify(int pageId, byte[] liveData) {
+        PageWriteListener l = listener;
+        if (l != null && l.needsBeforeImage(pageId)) {
+            l.beforePageModify(pageId, liveData.clone());
+        }
+    }
+
+    /** Overwrites a page with an earlier image without reporting it as a new modification. */
+    public void restorePage(int pageId, byte[] image) {
+        BufferFrame frame = fetchPage(pageId);
+        try {
+            System.arraycopy(image, 0, frame.getData(), 0, DiskManager.PAGE_SIZE);
+        } finally {
+            unpinPage(pageId, true);
+        }
+    }
+
     public synchronized void flushPage(int pageId) {
         Integer frameIndex = pageTable.get(pageId);
         if (frameIndex == null) {
@@ -86,10 +124,25 @@ public final class BufferPoolManager {
     }
 
     public synchronized void flushAll() {
-        for (BufferFrame frame : frames) {
-            flushIfDirty(frame);
+        PageWriteListener l = listener;
+        if (l != null) {
+            l.beforeFlushAll();
         }
+        List<BufferFrame> written = new ArrayList<>();
+        for (BufferFrame frame : frames) {
+            if (frame.isDirty() && frame.getPageId() != -1) {
+                if (l != null) {
+                    l.beforePageFlush(frame.getPageId());
+                }
+                diskManager.writePage(frame.getPageId(), frame.getData());
+                written.add(frame);
+            }
+        }
+        // a page stays dirty until the fsync succeeds, so a failed sync never passes for a flushed page
         diskManager.sync();
+        for (BufferFrame frame : written) {
+            frame.setDirty(false);
+        }
     }
 
     public synchronized void clear() {
@@ -126,6 +179,10 @@ public final class BufferPoolManager {
 
     private void flushIfDirty(BufferFrame frame) {
         if (frame.isDirty() && frame.getPageId() != -1) {
+            PageWriteListener l = listener;
+            if (l != null) {
+                l.beforePageFlush(frame.getPageId());
+            }
             diskManager.writePage(frame.getPageId(), frame.getData());
             frame.setDirty(false);
         }

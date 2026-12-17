@@ -103,7 +103,7 @@ public final class RowCodec {
                     int len = buf.getInt();
                     byte[] unscaled = new byte[len];
                     buf.get(unscaled);
-                    yield Value.ofDecimal(new BigDecimal(new BigInteger(unscaled), scale));
+                    yield Value.ofStoredDecimal(new BigDecimal(new BigInteger(unscaled), scale));
                 }
                 case VARCHAR -> {
                     int len = buf.getInt();

@@ -1,5 +1,8 @@
 package com.seonsql.jdbc;
 
+import com.seonsql.exception.SeonSqlException;
+import com.seonsql.exception.SqlState;
+
 import javax.sql.DataSource;
 import java.io.PrintWriter;
 import java.sql.Connection;
@@ -54,6 +57,10 @@ public final class SeonDataSource implements DataSource {
 
     @Override
     public Connection getConnection(String username, String pwd) throws SQLException {
+        if (!driver.acceptsURL(url)) {
+            throw SeonSqlException.toSQLException("Invalid SeonSQL JDBC URL: " + SeonDriver.redactUrl(url),
+                    SqlState.UNABLE_TO_CONNECT);
+        }
         Properties props = new Properties();
         if (username != null) {
             props.setProperty("user", username);

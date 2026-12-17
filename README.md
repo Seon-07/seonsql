@@ -70,12 +70,16 @@ try (Connection conn = DriverManager.getConnection(url, "seon", System.getenv("S
 
 ## 라이선스 키 설정
 
-SeonSQL은 발급받은 라이선스 키(`SEON1...`)를 설정해야 연결할 수 있습니다. 아래 방법 중 편한 방식으로 전달하세요.
+SeonSQL은 발급받은 라이선스 키(`SEON1...`)를 설정해야 연결할 수 있습니다. 아래 순서로 먼저 찾은 키를 씁니다.
 
-1. **JDBC password** (`spring.datasource.password`)
-2. **JDBC URL 옵션** (`jdbc:seonsql:file:./data/mydb;key=SEON1...`)
+1. **JDBC URL 옵션** (`jdbc:seonsql:file:./data/mydb;key=SEON1...`)
+2. **연결 속성** `key`
 3. **JVM 옵션** (`-Dseonsql.key=SEON1...` 또는 `-Dseonsql.keyFile=/path/to/license.lic`)
 4. **환경변수** (`SEONSQL_KEY=SEON1...` 또는 `SEONSQL_KEY_FILE=/path/to/license.lic`)
+5. **JDBC password**: `SEON1` 로 시작할 때만 키로 인정합니다. `sa` 같은 일반 비밀번호는 무시하므로 H2 설정을 그대로 옮겨도 위 1~4의 키가 쓰입니다.
+
+- URL에 넣은 `;key=` 값은 `Connection.getMetaData().getURL()`, 로그, 예외 메시지에서 지워집니다.
+- 라이선스 공개키는 드라이버 jar 자신에 들어 있는 것만 읽습니다. 다른 jar에 같은 이름의 키를 넣어도 무시됩니다.
 
 ## 지원 데이터 타입
 
@@ -86,7 +90,52 @@ SeonSQL은 발급받은 라이선스 키(`SEON1...`)를 설정해야 연결할 �
 - **DDL**: `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE / DROP INDEX`, `CREATE / DROP SEQUENCE`, `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `FOREIGN KEY`, `IDENTITY` / `AUTO_INCREMENT`
 - **DML**: `INSERT`, `SELECT`, `UPDATE`, `DELETE`, 배치 실행, `getGeneratedKeys`
 - **쿼리**: `WHERE` 복합 조건(`AND`/`OR`/`NOT`/`IN`/`BETWEEN`/`LIKE`/`IS NULL`), `INNER`/`LEFT`/`RIGHT`/`CROSS JOIN`, `GROUP BY`, `HAVING`, 집계(`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`), `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`/`FETCH FIRST`
-- **트랜잭션**: `BEGIN` / `COMMIT` / `ROLLBACK`, 테이블 단위 Read/Write Lock
+- **서브쿼리**: 상관 서브쿼리(`EXISTS`, `IN`, 스칼라)를 중첩 깊이 제한 없이 지원. 바깥 행을 참조하지 않는 서브쿼리는 문장당 1회만 실행
+- **제약**: `CHECK`(23514), `FOREIGN KEY` + `ON DELETE / ON UPDATE` 의 `CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`, `NO ACTION`(문장 끝 검사)
+- **ALTER TABLE**: `ADD COLUMN`(DEFAULT 로 기존 행 채움), `DROP COLUMN`(행 재작성), `ADD PRIMARY KEY`, `ADD CONSTRAINT ... UNIQUE / CHECK / FOREIGN KEY`, `DROP CONSTRAINT`
+- **트랜잭션**: `BEGIN` / `COMMIT` / `ROLLBACK`, 문장 실패 시 그 문장만 원복하고 트랜잭션은 계속 사용 가능
+
+## 동시성과 트랜잭션
+
+- **쓰기는 DB 전체에서 한 번에 하나**입니다. 쓰기 트랜잭션(INSERT/UPDATE/DELETE/DDL/`SELECT ... FOR UPDATE`)이 열려 있으면 다른 연결의 쓰기는 테이블이 달라도 기다립니다.
+- 기다림은 기본 10초이며, 넘으면 `SQLTransientException`(SQLState `55P03`)이 납니다. 실패한 문장만 원복되고 트랜잭션은 열린 채 남으므로 호출자가 커밋 또는 롤백을 정해야 합니다. `-Dseonsql.lockTimeoutMs=<밀리초>` 로 바꿀 수 있습니다.
+- 읽기는 쓰기 중이 아닌 테이블이면 바로 진행됩니다.
+- 실제 격리 수준은 `READ_COMMITTED` 입니다(읽기 락은 문장이 끝나면 풀림). `READ_UNCOMMITTED` 요청은 `READ_COMMITTED` 로 올려 적용하고, `REPEATABLE_READ` / `SERIALIZABLE` / `NONE` 요청은 `SQLFeatureNotSupportedException` 입니다.
+- 시퀀스(`NEXT VALUE FOR`, `nextval`)와 IDENTITY 값은 **롤백해도 되돌아가지 않습니다**(Hibernate pooled 최적화기의 ID 중복 방지). 비정상 종료 뒤에는 커밋되지 않은 트랜잭션에 나갔던 값이 다시 나올 수 있습니다.
+- Savepoint 는 지원하지 않습니다. autocommit 상태의 배치는 항목마다 커밋되므로, 배치를 한꺼번에 반영하려면 트랜잭션 안에서 실행하세요.
+
+## 데이터 검사 규칙
+
+- `INT` / `BIGINT` 범위를 넘는 값, `INT` 컬럼에 넣는 소수는 `22003` 오류입니다(잘라서 저장하지 않음). 정수 연산 오버플로도 `22003`, 0으로 나누기는 `22012` 입니다.
+- `VARCHAR(n)` 초과는 `22001`, `DECIMAL(p,s)` 는 scale 로 반올림하고 정밀도를 넘으면 `22003` 입니다.
+- `ResultSet.getInt / getLong / getShort / getByte` 는 소수를 0 방향으로 버리고, 범위를 넘으면 `22003` 입니다.
+- `NULL` 비교와 `BETWEEN`, `NOT IN` 은 SQL 표준 3값 논리를 따릅니다.
+- 외래키는 부모의 `PRIMARY KEY` 또는 `UNIQUE` 컬럼만 가리킬 수 있습니다(아니면 `42830`). 외래키가 쓰는 UNIQUE 제약이나 인덱스는 지울 수 없습니다(`2BP01`).
+- `CREATE TABLE` 안의 `CONSTRAINT 이름 UNIQUE (...)` 이름은 보존되어 그 이름으로 `DROP CONSTRAINT` 할 수 있습니다. 없는 제약 이름을 지우면 `42704`(`IF EXISTS` 는 무시)이며, 내부 이름(`__pk`, 컬럼 UNIQUE 의 `__uq_<컬럼>`)은 제약 이름으로 보지 않습니다. 자기 참조 외래키는 INSERT, UPDATE 모두 문장 끝에 검사합니다.
+- 지원하지 않는 `ALTER` 형태(`ALTER COLUMN`, `RENAME` 등)는 성공한 척하지 않고 `0A000` 을 냅니다.
+
+## JDBC 동작
+
+- 예외는 모두 `SQLException` 하위 클래스로 나옵니다: `23xxx` 무결성 위반은 `SQLIntegrityConstraintViolationException`, `40xxx` 는 `SQLTransactionRollbackException`, `55P03` 은 `SQLTransientException`, `42xxx` 는 `SQLSyntaxErrorException`, `22xxx` 는 `SQLDataException`, `0A000` 은 `SQLFeatureNotSupportedException`.
+- `executeQuery` 에 결과가 없는 DML 을 넘기면 실행하지 않고 `07000` 을 냅니다(`SET` / `SHOW` 는 빈 결과). 배치가 실패하면 `BatchUpdateException`(성공한 항목 수 포함)을 내고 배치를 비웁니다.
+- `Connection.close()` 는 열린 `Statement` / `ResultSet` 을 함께 닫습니다. 파일 DB와 메모리 DB 모두 마지막 연결이 닫혀도 JVM 이 끝날 때까지 열린 채 유지되며, 파일 DB는 JVM 종료 시 체크포인트 후 닫힙니다.
+- `setBytes` / `setObject(byte[])` 는 16바이트 배열이면 이전 버전과 같이 UUID 문자열로, 그 외 길이는 Base64 문자열로 저장합니다. `getBytes` 는 표준 UUID 문자열(8-4-4-4-12 16진수)이면 16바이트로, Base64 로 다시 인코딩했을 때 저장값과 정확히 같으면 디코드하고, 아니면 문자열의 UTF-8 바이트를 줍니다. 전용 바이너리 타입은 없습니다.
+- `setObject` 는 알 수 없는 타입을 `toString()` 으로 저장하고, 문자열로 의미가 없는 타입(배열, 컬렉션, 맵, 스트림, LOB 등)만 `22018` 입니다. `Calendar` 를 받는 날짜/시간 메서드는 그 시간대를 반영합니다.
+- `isValid()` 는 DB 가 손상 의심 상태면 `false` 를 돌려주어 커넥션 풀이 연결을 버리고 새로 열게 합니다.
+
+## 장애 처리
+
+- 커밋은 WAL 을 `fsync` 한 뒤 성공하고, 데이터 페이지는 WAL 보다 먼저 디스크에 가지 않습니다. 체크포인트는 쓰기 트랜잭션이 없을 때만 돌며, 64번 커밋마다 또는 커밋/롤백 끝에 WAL 이 `seonsql.walCheckpointBytes`(기본 64 MiB)를 넘으면 실행됩니다.
+- WAL 상태가 불확실하거나 데이터 파일 쓰기 / `fsync` 가 실패하면 DB 는 **손상 의심 상태**가 되어 이후 문장이 `58030` 으로 거부됩니다. 파일 DB는 다음 연결이 WAL 로 복구한 새 인스턴스를 받습니다. 메모리 DB는 다시 쓸 수 없습니다.
+- 큰 트랜잭션은 건드린 페이지마다 4KB 원본을 메모리에 보관합니다(상한 없음).
+
+## 알려진 제약
+
+- 카탈로그 형식이 v2 로 바뀌었습니다. 이 버전이 연 DB 는 이전 버전에서 열 수 없습니다. 이전 버전 DB(v1)는 그대로 읽습니다.
+- 복합 외래키(`FOREIGN KEY (a, b)`)는 `0A000` 으로 거부합니다.
+- 두 테이블이 서로를 `ON UPDATE CASCADE` 로 참조하면 `23503` 이 날 수 있습니다. 연쇄 동작의 자식 행 탐색은 인덱스를 쓰지 않습니다.
+- 다중 행을 돌려주는 스칼라 서브쿼리는 첫 행을 씁니다(`21000` 미발생). `UPDATE` / `DELETE` 안의 서브쿼리는 문장 시작 시점의 스냅샷이 아닙니다.
+- 오버플로 페이지 체인은 회수되지 않고, B+Tree 인덱스는 메모리에만 있어 열 때 다시 만듭니다.
 
 ## 스토리지 엔진 구조
 
@@ -95,5 +144,5 @@ SeonSQL은 발급받은 라이선스 키(`SEON1...`)를 설정해야 연결할 �
 | **Storage** | 4KB `SlottedPage`, 슬롯 재사용 & 자동 Compaction, 4KB 초과 레코드용 `OverflowPage` 체인 |
 | **Buffer Pool** | Clock 페이지 교체 알고리즘 기반 버퍼풀 |
 | **Index** | `BPlusTree` 기반 PK / Unique / 보조 인덱스 (단건·범위·`IN` 탐색 가속) |
-| **Durability** | CRC32 체크섬 WAL + `fsync` 커밋 + 비정상 종료 시 자동 UNDO/REDO 복구 |
-| **Catalog** | 원자적 바이너리 카탈로그 저장 |
+| **Durability** | CRC32 체크섬 WAL + `fsync` 커밋 + 비정상 종료 시 자동 복구, 페이지 원본 기반 롤백 |
+| **Catalog** | 임시 파일 `fsync` 후 원자적 교체 + 폴더 `fsync` (형식 v2) |

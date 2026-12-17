@@ -1,6 +1,8 @@
 package com.seonsql.jdbc;
 
 import com.seonsql.engine.QueryResult;
+import com.seonsql.exception.SeonSqlException;
+import com.seonsql.exception.SqlState;
 import com.seonsql.type.Value;
 
 import java.io.InputStream;
@@ -28,14 +30,23 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Base64;
 import java.util.Calendar;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.regex.Pattern;
 
 public final class SeonResultSet implements ResultSet {
+    private static final Pattern CANONICAL_UUID =
+            Pattern.compile("\\p{XDigit}{8}-\\p{XDigit}{4}-\\p{XDigit}{4}-\\p{XDigit}{4}-\\p{XDigit}{12}");
+
     private final Statement statement;
     private final List<QueryResult.ResultColumn> columns;
     private final List<Value[]> rows;
@@ -59,10 +70,20 @@ public final class SeonResultSet implements ResultSet {
         }
     }
 
-    private Value getValue(int columnIndex) throws SQLException {
+    private void ensureOpen() throws SQLException {
         if (closed) {
-            throw new SQLException("ResultSet is closed");
+            throw SeonSqlException.toSQLException("ResultSet is closed", SqlState.OBJECT_CLOSED);
         }
+    }
+
+    /** Instant whose wall clock in the calendar's zone equals the stored value; a null calendar means the JVM zone. */
+    private static Instant atZone(LocalDateTime stored, Calendar cal) {
+        ZoneId zone = cal == null ? ZoneId.systemDefault() : cal.getTimeZone().toZoneId();
+        return stored.atZone(zone).toInstant();
+    }
+
+    private Value getValue(int columnIndex) throws SQLException {
+        ensureOpen();
         if (cursor < 0 || cursor >= rows.size()) {
             throw new SQLException("Cursor not positioned on a valid row");
         }
@@ -75,11 +96,43 @@ public final class SeonResultSet implements ResultSet {
         return lastWasNull ? Value.NULL : v;
     }
 
+    private <T> T convert(int columnIndex, T ifNull, Function<Value, T> conversion) throws SQLException {
+        Value v = getValue(columnIndex);
+        if (v.isNull()) {
+            return ifNull;
+        }
+        try {
+            return conversion.apply(v);
+        } catch (RuntimeException e) {
+            throw SeonSqlException.toSQLException(e);
+        }
+    }
+
+    /**
+     * JDBC getter conversion, unlike CAST: a fraction is truncated toward zero.
+     * @throws SeonSqlException 22003 when the truncated value is outside [min, max]
+     */
+    private static long integral(Value v, long min, long max, String targetName) {
+        Object raw = v.getRaw();
+        if (raw instanceof Boolean b) {
+            return b ? 1L : 0L;
+        }
+        BigDecimal exact = raw instanceof Integer || raw instanceof Long
+                ? BigDecimal.valueOf(((Number) raw).longValue())
+                : v.asBigDecimal();
+        // the integer digit count is bounded first so setScale never expands an absurd exponent
+        if (exact.precision() - exact.scale() <= 19) {
+            BigDecimal truncated = exact.setScale(0, RoundingMode.DOWN);
+            if (truncated.compareTo(BigDecimal.valueOf(min)) >= 0 && truncated.compareTo(BigDecimal.valueOf(max)) <= 0) {
+                return truncated.longValueExact();
+            }
+        }
+        throw new SeonSqlException(SqlState.NUMERIC_OUT_OF_RANGE, "Value " + raw + " out of range for " + targetName);
+    }
+
     @Override
     public boolean next() throws SQLException {
-        if (closed) {
-            throw new SQLException("ResultSet is closed");
-        }
+        ensureOpen();
         if (cursor + 1 < rows.size()) {
             cursor++;
             return true;
@@ -109,8 +162,7 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public String getString(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? null : v.asString();
+        return convert(columnIndex, null, Value::asString);
     }
 
     @Override
@@ -130,8 +182,7 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public boolean getBoolean(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return !v.isNull() && v.asBoolean();
+        return convert(columnIndex, false, Value::asBoolean);
     }
 
     @Override
@@ -141,8 +192,7 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public byte getByte(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? 0 : (byte) v.asInt();
+        return convert(columnIndex, (byte) 0, v -> (byte) integral(v, Byte.MIN_VALUE, Byte.MAX_VALUE, "TINYINT"));
     }
 
     @Override
@@ -152,8 +202,7 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public short getShort(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? 0 : (short) v.asInt();
+        return convert(columnIndex, (short) 0, v -> (short) integral(v, Short.MIN_VALUE, Short.MAX_VALUE, "SMALLINT"));
     }
 
     @Override
@@ -163,8 +212,7 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public int getInt(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? 0 : v.asInt();
+        return convert(columnIndex, 0, v -> (int) integral(v, Integer.MIN_VALUE, Integer.MAX_VALUE, "INT"));
     }
 
     @Override
@@ -174,8 +222,7 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public long getLong(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? 0L : v.asLong();
+        return convert(columnIndex, 0L, v -> integral(v, Long.MIN_VALUE, Long.MAX_VALUE, "BIGINT"));
     }
 
     @Override
@@ -185,8 +232,7 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public float getFloat(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? 0.0f : (float) v.asDouble();
+        return convert(columnIndex, 0.0f, v -> (float) v.asDouble());
     }
 
     @Override
@@ -196,8 +242,7 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public double getDouble(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? 0.0 : v.asDouble();
+        return convert(columnIndex, 0.0, Value::asDouble);
     }
 
     @Override
@@ -207,8 +252,7 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public BigDecimal getBigDecimal(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? null : v.asBigDecimal();
+        return convert(columnIndex, null, Value::asBigDecimal);
     }
 
     @Override
@@ -231,8 +275,7 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public Date getDate(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? null : v.asDate();
+        return convert(columnIndex, null, Value::asDate);
     }
 
     @Override
@@ -242,18 +285,21 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public Date getDate(int columnIndex, Calendar cal) throws SQLException {
-        return getDate(columnIndex);
+        Date stored = getDate(columnIndex);
+        if (stored == null || cal == null) {
+            return stored;
+        }
+        return new Date(atZone(stored.toLocalDate().atStartOfDay(), cal).toEpochMilli());
     }
 
     @Override
     public Date getDate(String columnLabel, Calendar cal) throws SQLException {
-        return getDate(findColumn(columnLabel));
+        return getDate(findColumn(columnLabel), cal);
     }
 
     @Override
     public Time getTime(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? null : v.asTime();
+        return convert(columnIndex, null, Value::asTime);
     }
 
     @Override
@@ -263,18 +309,22 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public Time getTime(int columnIndex, Calendar cal) throws SQLException {
-        return getTime(columnIndex);
+        Time stored = getTime(columnIndex);
+        if (stored == null || cal == null) {
+            return stored;
+        }
+        LocalDateTime onEpochDay = LocalDate.of(1970, 1, 1).atTime(stored.toLocalTime());
+        return new Time(atZone(onEpochDay, cal).toEpochMilli());
     }
 
     @Override
     public Time getTime(String columnLabel, Calendar cal) throws SQLException {
-        return getTime(findColumn(columnLabel));
+        return getTime(findColumn(columnLabel), cal);
     }
 
     @Override
     public Timestamp getTimestamp(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        return v.isNull() ? null : v.asTimestamp();
+        return convert(columnIndex, null, Value::asTimestamp);
     }
 
     @Override
@@ -284,12 +334,16 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public Timestamp getTimestamp(int columnIndex, Calendar cal) throws SQLException {
-        return getTimestamp(columnIndex);
+        Timestamp stored = getTimestamp(columnIndex);
+        if (stored == null || cal == null) {
+            return stored;
+        }
+        return Timestamp.from(atZone(stored.toLocalDateTime(), cal));
     }
 
     @Override
     public Timestamp getTimestamp(String columnLabel, Calendar cal) throws SQLException {
-        return getTimestamp(findColumn(columnLabel));
+        return getTimestamp(findColumn(columnLabel), cal);
     }
 
     @Override
@@ -320,20 +374,29 @@ public final class SeonResultSet implements ResultSet {
         if (v.isNull()) {
             return null;
         }
+        try {
+            return convertObject(v, type);
+        } catch (RuntimeException e) {
+            throw SeonSqlException.toSQLException(e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T convertObject(Value v, Class<T> type) throws SQLException {
         if (type == String.class) {
             return (T) v.asString();
         }
         if (type == Integer.class) {
-            return (T) Integer.valueOf(v.asInt());
+            return (T) Integer.valueOf((int) integral(v, Integer.MIN_VALUE, Integer.MAX_VALUE, "INT"));
         }
         if (type == Long.class) {
-            return (T) Long.valueOf(v.asLong());
+            return (T) Long.valueOf(integral(v, Long.MIN_VALUE, Long.MAX_VALUE, "BIGINT"));
         }
         if (type == Short.class) {
-            return (T) Short.valueOf((short) v.asInt());
+            return (T) Short.valueOf((short) integral(v, Short.MIN_VALUE, Short.MAX_VALUE, "SMALLINT"));
         }
         if (type == Byte.class) {
-            return (T) Byte.valueOf((byte) v.asInt());
+            return (T) Byte.valueOf((byte) integral(v, Byte.MIN_VALUE, Byte.MAX_VALUE, "TINYINT"));
         }
         if (type == Double.class) {
             return (T) Double.valueOf(v.asDouble());
@@ -545,21 +608,20 @@ public final class SeonResultSet implements ResultSet {
             return null;
         }
         String s = v.asString();
-        if (s.length() == 36 && s.charAt(8) == '-' && s.charAt(13) == '-') {
-            try {
-                UUID u = UUID.fromString(s);
-                java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocate(16);
-                bb.putLong(u.getMostSignificantBits());
-                bb.putLong(u.getLeastSignificantBits());
-                return bb.array();
-            } catch (IllegalArgumentException ignored) {
-            }
+        if (CANONICAL_UUID.matcher(s).matches()) {
+            UUID u = UUID.fromString(s);
+            return ByteBuffer.allocate(16).putLong(u.getMostSignificantBits()).putLong(u.getLeastSignificantBits()).array();
         }
         try {
-            return java.util.Base64.getDecoder().decode(s);
-        } catch (IllegalArgumentException e) {
-            return s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] decoded = Base64.getDecoder().decode(s);
+            // only the exact encoding setBytes writes; text such as "abc" also decodes but is not canonical
+            if (Base64.getEncoder().encodeToString(decoded).equals(s)) {
+                return decoded;
+            }
+        } catch (IllegalArgumentException notBase64) {
+            // plain text column: fall through to its UTF-8 bytes
         }
+        return s.getBytes(StandardCharsets.UTF_8);
     }
 
     @Override

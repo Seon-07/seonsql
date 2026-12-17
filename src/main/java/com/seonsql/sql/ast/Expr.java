@@ -13,6 +13,7 @@ public sealed interface Expr permits
         Expr.Binary,
         Expr.Unary,
         Expr.IsNull,
+        Expr.IsTruth,
         Expr.InList,
         Expr.InSubquery,
         Expr.ExistsSubquery,
@@ -45,6 +46,9 @@ public sealed interface Expr permits
     record IsNull(Expr expr, boolean negated) implements Expr {
     }
 
+    record IsTruth(Expr expr, boolean truthValue, boolean negated) implements Expr {
+    }
+
     record InList(Expr expr, List<Expr> values, boolean negated) implements Expr {
     }
 
@@ -66,7 +70,7 @@ public sealed interface Expr permits
     record FunctionCall(String name, List<Expr> args, boolean distinct, boolean star) implements Expr {
     }
 
-    record CastExpr(Expr expr, DataType targetType) implements Expr {
+    record CastExpr(Expr expr, DataType targetType, int length, int precision, int scale) implements Expr {
     }
 
     record WhenClause(Expr condition, Expr result) {

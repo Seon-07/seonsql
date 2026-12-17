@@ -134,22 +134,33 @@ public final class SlottedPage {
         return insertPayload(ptr, OVERFLOW_MARKER);
     }
 
-    private int insertPayload(byte[] payload, int storedLengthField) {
+    /** @return true when a payload of this length fits, after a compaction if needed; never changes the page */
+    public boolean canInsert(int payloadLength) {
+        int slotOverhead = findReusableSlot() == -1 ? SLOT_SIZE : 0;
+        if (getContiguousFreeSpace() >= payloadLength + slotOverhead) {
+            return true;
+        }
+        int maxPossibleFree = DiskManager.PAGE_SIZE - (HEADER_SIZE + getSlotCount() * SLOT_SIZE + slotOverhead) - getTotalLivePayloadBytes();
+        return maxPossibleFree >= payloadLength;
+    }
+
+    private int findReusableSlot() {
         int slotCount = getSlotCount();
-        int reusableSlot = -1;
         for (int i = 0; i < slotCount; i++) {
             if (getSlotLength(i) == 0) {
-                reusableSlot = i;
-                break;
+                return i;
             }
         }
-        int slotOverhead = reusableSlot == -1 ? SLOT_SIZE : 0;
-        int needed = payload.length + slotOverhead;
-        if (getContiguousFreeSpace() < needed) {
-            int maxPossibleFree = DiskManager.PAGE_SIZE - (HEADER_SIZE + slotCount * SLOT_SIZE + slotOverhead) - getTotalLivePayloadBytes();
-            if (maxPossibleFree < payload.length) {
-                return -1;
-            }
+        return -1;
+    }
+
+    private int insertPayload(byte[] payload, int storedLengthField) {
+        if (!canInsert(payload.length)) {
+            return -1;
+        }
+        int slotCount = getSlotCount();
+        int reusableSlot = findReusableSlot();
+        if (getContiguousFreeSpace() < payload.length + (reusableSlot == -1 ? SLOT_SIZE : 0)) {
             compact();
         }
         int freeEnd = getFreeEnd() - payload.length;

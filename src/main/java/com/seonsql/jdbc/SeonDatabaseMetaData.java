@@ -5,6 +5,7 @@ import com.seonsql.catalog.ForeignKeyDefinition;
 import com.seonsql.catalog.IndexDefinition;
 import com.seonsql.catalog.TableMetadata;
 import com.seonsql.engine.QueryResult;
+import com.seonsql.exception.SeonSqlException;
 import com.seonsql.type.DataType;
 import com.seonsql.type.Value;
 
@@ -16,6 +17,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Supplier;
 
 public final class SeonDatabaseMetaData implements DatabaseMetaData {
     private final SeonConnection connection;
@@ -90,7 +92,44 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
     }
 
     @Override
-    public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types) {
+    public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types)
+            throws SQLException {
+        return catalogQuery(() -> tables(tableNamePattern, types));
+    }
+
+    @Override
+    public ResultSet getColumns(String catalog, String schemaPattern, String tableNamePattern, String columnNamePattern)
+            throws SQLException {
+        return catalogQuery(() -> columns(tableNamePattern, columnNamePattern));
+    }
+
+    @Override
+    public ResultSet getPrimaryKeys(String catalog, String schema, String table) throws SQLException {
+        return catalogQuery(() -> primaryKeys(table));
+    }
+
+    @Override
+    public ResultSet getIndexInfo(String catalog, String schema, String table, boolean unique, boolean approximate)
+            throws SQLException {
+        return catalogQuery(() -> indexInfo(table, unique));
+    }
+
+    @Override
+    public ResultSet getImportedKeys(String catalog, String schema, String table) throws SQLException {
+        return catalogQuery(() -> importedKeys(table));
+    }
+
+    /** @throws SQLException 08003 on a closed connection; engine failures keep their SQLSTATE */
+    private ResultSet catalogQuery(Supplier<ResultSet> query) throws SQLException {
+        connection.ensureOpen();
+        try {
+            return query.get();
+        } catch (RuntimeException e) {
+            throw SeonSqlException.toSQLException(e);
+        }
+    }
+
+    private ResultSet tables(String tableNamePattern, String[] types) {
         List<QueryResult.ResultColumn> cols = List.of(
                 col("TABLE_CAT", DataType.VARCHAR),
                 col("TABLE_SCHEM", DataType.VARCHAR),
@@ -134,8 +173,7 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
         return new SeonResultSet(null, cols, rows);
     }
 
-    @Override
-    public ResultSet getColumns(String catalog, String schemaPattern, String tableNamePattern, String columnNamePattern) {
+    private ResultSet columns(String tableNamePattern, String columnNamePattern) {
         List<QueryResult.ResultColumn> cols = List.of(
                 col("TABLE_CAT", DataType.VARCHAR),
                 col("TABLE_SCHEM", DataType.VARCHAR),
@@ -205,8 +243,7 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
         return new SeonResultSet(null, cols, rows);
     }
 
-    @Override
-    public ResultSet getPrimaryKeys(String catalog, String schema, String table) {
+    private ResultSet primaryKeys(String table) {
         List<QueryResult.ResultColumn> cols = List.of(
                 col("TABLE_CAT", DataType.VARCHAR),
                 col("TABLE_SCHEM", DataType.VARCHAR),
@@ -233,8 +270,7 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
         return new SeonResultSet(null, cols, rows);
     }
 
-    @Override
-    public ResultSet getIndexInfo(String catalog, String schema, String table, boolean unique, boolean approximate) {
+    private ResultSet indexInfo(String table, boolean unique) {
         List<QueryResult.ResultColumn> cols = List.of(
                 col("TABLE_CAT", DataType.VARCHAR),
                 col("TABLE_SCHEM", DataType.VARCHAR),
@@ -866,7 +902,8 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsTransactionIsolationLevel(int level) {
-        return level == Connection.TRANSACTION_READ_COMMITTED;
+        // READ_UNCOMMITTED is accepted and raised to READ_COMMITTED, see SeonConnection.setTransactionIsolation
+        return level == Connection.TRANSACTION_READ_UNCOMMITTED || level == Connection.TRANSACTION_READ_COMMITTED;
     }
 
     @Override
@@ -919,8 +956,7 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
         return emptyResultSet();
     }
 
-    @Override
-    public ResultSet getImportedKeys(String catalog, String schema, String table) {
+    private ResultSet importedKeys(String table) {
         List<QueryResult.ResultColumn> cols = List.of(
                 col("PKTABLE_CAT", DataType.VARCHAR),
                 col("PKTABLE_SCHEM", DataType.VARCHAR),
@@ -956,8 +992,8 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
                         Value.ofVarchar(meta.getTableName()),
                         Value.ofVarchar(fk.getColumnName()),
                         Value.ofInt(seq),
-                        Value.ofInt(importedKeyNoAction),
-                        Value.ofInt(importedKeyNoAction),
+                        Value.ofInt(ruleCode(fk.getOnUpdate())),
+                        Value.ofInt(ruleCode(fk.getOnDelete())),
                         Value.ofVarchar(fkName),
                         Value.ofVarchar("PK_" + fk.getReferencedTable()),
                         Value.ofInt(importedKeyNotDeferrable)
@@ -968,13 +1004,14 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
     }
 
     @Override
-    public ResultSet getExportedKeys(String catalog, String schema, String table) {
-        return emptyResultSet();
+    public ResultSet getExportedKeys(String catalog, String schema, String table) throws SQLException {
+        return catalogQuery(this::emptyResultSet);
     }
 
     @Override
-    public ResultSet getCrossReference(String parentCatalog, String parentSchema, String parentTable, String foreignCatalog, String foreignSchema, String foreignTable) {
-        return emptyResultSet();
+    public ResultSet getCrossReference(String parentCatalog, String parentSchema, String parentTable, String foreignCatalog, String foreignSchema, String foreignTable)
+            throws SQLException {
+        return catalogQuery(this::emptyResultSet);
     }
 
     @Override
@@ -1153,5 +1190,15 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
     @Override
     public boolean isWrapperFor(Class<?> iface) {
         return iface.isInstance(this);
+    }
+
+    private static int ruleCode(ForeignKeyDefinition.Action action) {
+        return switch (action) {
+            case NO_ACTION -> importedKeyNoAction;
+            case RESTRICT -> importedKeyRestrict;
+            case CASCADE -> importedKeyCascade;
+            case SET_NULL -> importedKeySetNull;
+            case SET_DEFAULT -> importedKeySetDefault;
+        };
     }
 }

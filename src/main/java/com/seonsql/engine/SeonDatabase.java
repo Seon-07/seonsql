@@ -14,9 +14,13 @@ import com.seonsql.storage.BufferPoolManager;
 import com.seonsql.storage.DiskManager;
 import com.seonsql.storage.FileDiskManager;
 import com.seonsql.storage.MemoryDiskManager;
+import com.seonsql.storage.PageWriteListener;
 import com.seonsql.storage.RecordId;
 import com.seonsql.storage.TableHeap;
 import com.seonsql.tx.LockManager;
+import com.seonsql.tx.LockManager.LockHandle;
+import com.seonsql.tx.Savepoint;
+import com.seonsql.tx.Savepoint.TableMark;
 import com.seonsql.tx.Transaction;
 import com.seonsql.tx.UndoEntry;
 import com.seonsql.type.RowCodec;
@@ -25,10 +29,7 @@ import com.seonsql.wal.WalManager;
 import com.seonsql.wal.WalRecord;
 import com.seonsql.wal.WalRecordType;
 
-import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -39,11 +40,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.Lock;
+import java.util.function.Consumer;
 
 public final class SeonDatabase implements AutoCloseable {
     public static final int DEFAULT_BUFFER_POOL_SIZE = 512;
     private static final int CHECKPOINT_INTERVAL = 64;
+    private static final long DEFAULT_WAL_CHECKPOINT_BYTES = 64L * 1024 * 1024;
+    private static final System.Logger LOG = System.getLogger(SeonDatabase.class.getName());
+    private static volatile Consumer<String> crashHook;
 
     private final String key;
     private final boolean inMemory;
@@ -55,11 +59,18 @@ public final class SeonDatabase implements AutoCloseable {
     private final LockManager lockManager;
     private final Map<String, TableHeap> tableHeaps;
     private final Map<String, Map<String, BPlusTree>> tableIndexes;
+    private final long walCheckpointBytes = Long.getLong("seonsql.walCheckpointBytes", DEFAULT_WAL_CHECKPOINT_BYTES);
     private final AtomicLong txIdGenerator = new AtomicLong(0);
     private final AtomicInteger commitsSinceCheckpoint = new AtomicInteger(0);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicLong indexHitCount = new AtomicLong(0);
     private final AtomicLong fullScanCount = new AtomicLong(0);
+    private final Map<Integer, Long> unsyncedBeforeImages = new ConcurrentHashMap<>();
+    private final AtomicLong sequenceAdvances = new AtomicLong(0);
+    // written only while holding the writer permit
+    private volatile long persistedSequenceAdvances;
+    private volatile Transaction currentWriter;
+    private volatile String poisonReason;
 
     public SeonDatabase(String key, Path basePath, int bufferPoolSize) {
         BannerPrinter.printOnce();
@@ -75,24 +86,39 @@ public final class SeonDatabase implements AutoCloseable {
             this.walManager = new WalManager(null);
             this.catalog = new CatalogManager(null);
             this.bufferPool = new BufferPoolManager(diskManager, bufferPoolSize);
-        } else {
-            Path dbPath = Path.of(basePath.toString() + ".db");
-            Path walPath = Path.of(basePath.toString() + ".wal");
-            this.catalogPath = Path.of(basePath.toString() + ".cat");
-            this.diskManager = new FileDiskManager(dbPath);
-            this.walManager = new WalManager(walPath);
-            boolean recovered = recoverFromWal();
+            this.bufferPool.setPageWriteListener(new WriterPageListener());
+            return;
+        }
+        this.catalogPath = Path.of(basePath + ".cat");
+        DiskManager disk = new FileDiskManager(Path.of(basePath + ".db"));
+        WalManager wal = null;
+        boolean recovered;
+        try {
+            wal = new WalManager(Path.of(basePath + ".wal"));
+            recovered = recoverFromWal(disk, wal);
             this.catalog = new CatalogManager(catalogPath);
-            this.bufferPool = new BufferPoolManager(diskManager, bufferPoolSize);
+        } catch (RuntimeException e) {
+            closeQuietly(wal, disk, e);
+            throw e;
+        }
+        this.diskManager = disk;
+        this.walManager = wal;
+        this.bufferPool = new BufferPoolManager(diskManager, bufferPoolSize);
+        this.bufferPool.setPageWriteListener(new WriterPageListener());
+        try {
             initTablesAndIndexes();
-            if (recovered) {
+            // a WAL holding only a torn tail or a bare CHECKPOINT must be emptied before new records follow it
+            if (recovered || walManager.size() > 0) {
                 checkpoint();
             }
+        } catch (RuntimeException e) {
+            closeQuietly(walManager, diskManager, e);
+            throw e;
         }
     }
 
-    private boolean recoverFromWal() {
-        List<WalRecord> records = walManager.readRecordsSinceLastCheckpoint();
+    private boolean recoverFromWal(DiskManager disk, WalManager wal) {
+        List<WalRecord> records = wal.readRecordsSinceLastCheckpoint();
         if (records.isEmpty()) {
             return false;
         }
@@ -105,8 +131,8 @@ public final class SeonDatabase implements AutoCloseable {
         for (int i = records.size() - 1; i >= 0; i--) {
             WalRecord r = records.get(i);
             if (!committed.contains(r.txId()) && r.type() == WalRecordType.PAGE_BEFORE && r.payload().length == DiskManager.PAGE_SIZE) {
-                if (r.pageId() >= 0 && r.pageId() < diskManager.getTotalPageCount()) {
-                    diskManager.writePage(r.pageId(), r.payload());
+                if (r.pageId() >= 0 && r.pageId() < disk.getTotalPageCount()) {
+                    disk.writePage(r.pageId(), r.payload());
                 }
             }
         }
@@ -116,26 +142,32 @@ public final class SeonDatabase implements AutoCloseable {
                 continue;
             }
             if (r.type() == WalRecordType.PAGE_AFTER && r.payload().length == DiskManager.PAGE_SIZE) {
-                diskManager.writePage(r.pageId(), r.payload());
+                disk.writePage(r.pageId(), r.payload());
             } else if (r.type() == WalRecordType.CATALOG_SNAPSHOT && r.payload().length > 0) {
                 latestCatalog = r.payload();
             }
         }
-        diskManager.sync();
-        if (latestCatalog != null && catalogPath != null) {
-            try {
-                Path parent = catalogPath.getParent();
-                if (parent != null && !Files.exists(parent)) {
-                    Files.createDirectories(parent);
-                }
-                Path tmp = catalogPath.resolveSibling(catalogPath.getFileName() + ".rec");
-                Files.write(tmp, latestCatalog);
-                Files.move(tmp, catalogPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException e) {
-                throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to recover catalog from WAL", e);
-            }
+        disk.sync();
+        fireCrashHook("recovery.afterPages");
+        if (latestCatalog != null) {
+            CatalogManager.writeAtomically(catalogPath, latestCatalog);
         }
         return true;
+    }
+
+    private static void closeQuietly(WalManager wal, DiskManager disk, RuntimeException cause) {
+        try {
+            if (wal != null) {
+                wal.close();
+            }
+        } catch (RuntimeException e) {
+            cause.addSuppressed(e);
+        }
+        try {
+            disk.close();
+        } catch (RuntimeException e) {
+            cause.addSuppressed(e);
+        }
     }
 
     private void initTablesAndIndexes() {
@@ -188,14 +220,7 @@ public final class SeonDatabase implements AutoCloseable {
     }
 
     public TableHeap getTableHeap(String tableName) {
-        String tKey = tableName.toLowerCase();
-        TableHeap heap = tableHeaps.get(tKey);
-        if (heap == null) {
-            TableMetadata meta = catalog.getTable(tableName);
-            heap = new TableHeap(bufferPool, meta);
-            tableHeaps.put(tKey, heap);
-        }
-        return heap;
+        return tableHeaps.computeIfAbsent(tableName.toLowerCase(), k -> new TableHeap(bufferPool, catalog.getTable(tableName)));
     }
 
     public void registerTableRuntime(TableMetadata meta) {
@@ -236,6 +261,30 @@ public final class SeonDatabase implements AutoCloseable {
         }
     }
 
+    /**
+     * Builds a tree for def from the heap without installing it, so a failure leaves the table untouched.
+     * @throws SeonSqlException 23505 when a unique index meets a duplicate key
+     */
+    public BPlusTree buildIndex(TableMetadata meta, IndexDefinition def) {
+        BPlusTree tree = new BPlusTree(def.isUnique());
+        for (TableHeap.HeapRow hr : getTableHeap(meta.getTableName()).scanAll()) {
+            IndexKey key = extractIndexKey(meta, def, RowCodec.decode(hr.data(), meta.getColumns()));
+            if (key.hasNull()) {
+                continue;
+            }
+            try {
+                tree.insert(key, hr.rid());
+            } catch (SeonSqlException e) {
+                if (e.getSqlState() != SqlState.UNIQUE_VIOLATION) {
+                    throw e;
+                }
+                throw new SeonSqlException(SqlState.UNIQUE_VIOLATION,
+                        "Could not create unique index " + def.getName() + ": " + e.getMessage(), e);
+            }
+        }
+        return tree;
+    }
+
     public List<IndexDefinition> collectEffectiveIndexes(TableMetadata meta) {
         List<IndexDefinition> defs = new ArrayList<>();
         if (!meta.getPrimaryKeyColumns().isEmpty()) {
@@ -263,6 +312,7 @@ public final class SeonDatabase implements AutoCloseable {
     public void insertIntoIndexes(TableMetadata meta, Value[] values, RecordId rid) {
         Map<String, BPlusTree> idxMap = getIndexesForTable(meta.getTableName());
         List<IndexDefinition> defs = collectEffectiveIndexes(meta);
+        Transaction writer = currentWriter;
         List<IndexDefinition> inserted = new ArrayList<>();
         try {
             for (IndexDefinition def : defs) {
@@ -270,16 +320,21 @@ public final class SeonDatabase implements AutoCloseable {
                 if (key.hasNull()) {
                     continue;
                 }
-                BPlusTree tree = idxMap.computeIfAbsent(def.getName().toLowerCase(), k -> new BPlusTree(def.isUnique()));
+                String idxName = def.getName().toLowerCase();
+                BPlusTree tree = idxMap.computeIfAbsent(idxName, k -> new BPlusTree(def.isUnique()));
                 tree.insert(key, rid);
+                if (writer != null) {
+                    writer.addIndexUndo(new UndoEntry.IndexInsert(meta.getTableName(), idxName, key, rid));
+                }
                 inserted.add(def);
             }
         } catch (RuntimeException e) {
             for (IndexDefinition def : inserted) {
                 IndexKey key = extractIndexKey(meta, def, values);
-                BPlusTree tree = idxMap.get(def.getName().toLowerCase());
-                if (tree != null) {
-                    tree.delete(key, rid);
+                String idxName = def.getName().toLowerCase();
+                BPlusTree tree = idxMap.get(idxName);
+                if (tree != null && tree.delete(key, rid) && writer != null) {
+                    writer.addIndexUndo(new UndoEntry.IndexDelete(meta.getTableName(), idxName, key, rid));
                 }
             }
             throw e;
@@ -288,162 +343,568 @@ public final class SeonDatabase implements AutoCloseable {
 
     public void deleteFromIndexes(TableMetadata meta, Value[] values, RecordId rid) {
         Map<String, BPlusTree> idxMap = getIndexesForTable(meta.getTableName());
+        Transaction writer = currentWriter;
         for (IndexDefinition def : collectEffectiveIndexes(meta)) {
             IndexKey key = extractIndexKey(meta, def, values);
             if (key.hasNull()) {
                 continue;
             }
-            BPlusTree tree = idxMap.get(def.getName().toLowerCase());
-            if (tree != null) {
-                tree.delete(key, rid);
+            String idxName = def.getName().toLowerCase();
+            BPlusTree tree = idxMap.get(idxName);
+            if (tree != null && tree.delete(key, rid) && writer != null) {
+                writer.addIndexUndo(new UndoEntry.IndexDelete(meta.getTableName(), idxName, key, rid));
             }
         }
     }
 
     public Transaction beginTransaction() {
-        long txId = txIdGenerator.incrementAndGet();
-        Transaction tx = new Transaction(txId);
-        if (walManager.isEnabled()) {
-            walManager.append(txId, WalRecordType.BEGIN, -1, null, false);
+        return new Transaction(txIdGenerator.incrementAndGet());
+    }
+
+    /**
+     * Promotes the transaction to the single database writer, waiting up to the lock timeout.
+     * @throws SeonSqlException LOCK_TIMEOUT while another transaction holds the writer permit
+     */
+    public void ensureWriter(Transaction tx) {
+        checkUsable(tx);
+        if (tx.isWriter()) {
+            return;
         }
-        return tx;
+        LockHandle permit = lockManager.acquireWriterPermit();
+        Map<String, TableMark> marks;
+        try {
+            if (closed.get()) {
+                throw new SeonSqlException(SqlState.CONNECTION_CLOSED, "Database is closed: " + key);
+            }
+            checkNotPoisoned();
+            marks = tableMarks();
+            if (walManager.isEnabled()) {
+                walManager.append(tx.getTxId(), WalRecordType.BEGIN, -1, null, false);
+            }
+        } catch (RuntimeException e) {
+            permit.release();
+            throw e;
+        }
+        tx.becomeWriter(permit, new Savepoint(marks, 0));
+        if (tx.isInStatement()) {
+            tx.setStatementScope(new Savepoint(marks, 0));
+        }
+        currentWriter = tx;
+    }
+
+    /**
+     * Must run before every DDL, CREATE/DROP SEQUENCE included: snapshots the catalog once per enclosing scope.
+     * @param tableName table whose schema is about to change, or null for a sequence DDL
+     */
+    public void beforeCatalogChange(Transaction tx, String tableName) {
+        ensureWriter(tx);
+        CatalogManager.Snapshot image = null;
+        for (Savepoint scope : new Savepoint[] {tx.getTxScope(), tx.getStatementScope()}) {
+            if (scope != null && scope.getCatalogImage() == null) {
+                if (image == null) {
+                    image = catalog.snapshot();
+                }
+                scope.captureCatalogImage(image);
+            }
+        }
+        if (tableName != null) {
+            tx.markSchemaChanged(tableName);
+        }
+    }
+
+    /**
+     * NEXT VALUE FOR without the writer permit; the value stays consumed when the caller rolls back.
+     * @implNote durable with the next writer commit, checkpoint or close; a crash before that may reissue it
+     */
+    public long nextSequenceValue(String sequenceName) {
+        long value = catalog.nextSequenceValue(sequenceName);
+        sequenceAdvances.incrementAndGet();
+        return value;
+    }
+
+    private Map<String, TableMark> tableMarks() {
+        Map<String, TableMark> marks = new HashMap<>();
+        for (TableMetadata meta : catalog.getAllTables()) {
+            marks.put(meta.getTableName().toLowerCase(), new TableMark(meta.pageCount(), meta.getAutoIncrementCounter()));
+        }
+        return marks;
+    }
+
+    private static void checkUsable(Transaction tx) {
+        if (!tx.isActive()) {
+            throw new SeonSqlException(SqlState.INVALID_TRANSACTION_STATE, "Transaction " + tx.getTxId() + " is no longer active");
+        }
+        if (tx.isFailed()) {
+            throw new SeonSqlException(SqlState.INVALID_TRANSACTION_STATE,
+                    "Transaction " + tx.getTxId() + " is aborted because a statement rollback failed; roll it back");
+        }
+    }
+
+    /** @return true once the in-memory state or the WAL can no longer be trusted; only a reopen recovers */
+    public boolean isPoisoned() {
+        return poisonReason != null || walManager.isBroken();
+    }
+
+    void checkNotPoisoned() {
+        if (isPoisoned()) {
+            throw poisonedError();
+        }
+    }
+
+    private SeonSqlException poisonedError() {
+        String reason = poisonReason != null ? poisonReason : "a WAL write or fsync failed";
+        if (inMemory) {
+            return new SeonSqlException(SqlState.DATABASE_POISONED, "In-memory database " + key
+                    + " is unusable and is not reopened, because reopening would lose all of its data: " + reason);
+        }
+        return new SeonSqlException(SqlState.DATABASE_POISONED, "Database " + key + " must be reopened: " + reason);
+    }
+
+    private void poison(String reason, Throwable cause) {
+        if (poisonReason == null) {
+            poisonReason = reason;
+        }
+        LOG.log(System.Logger.Level.ERROR, "Database " + key + " poisoned (" + reason + "); reopen required", cause);
     }
 
     public void acquireWriteLock(Transaction tx, String tableName) {
-        if (!tx.hasWriteLock(tableName)) {
-            Lock lock = lockManager.acquireWrite(tableName);
-            tx.registerWriteLock(tableName, lock);
-        }
-    }
-
-    public Lock acquireStatementReadLock(Transaction tx, String tableName) {
+        ensureWriter(tx);
         if (tx.hasWriteLock(tableName)) {
-            return null;
-        }
-        return lockManager.acquireRead(tableName);
-    }
-
-    public void captureBeforePage(Transaction tx, int pageId) {
-        if (!walManager.isEnabled()) {
             return;
         }
-        if (pageId >= 0 && tx.markBeforeImageLogged(pageId)) {
-            BufferFrame frame = bufferPool.fetchPage(pageId);
-            try {
-                walManager.append(tx.getTxId(), WalRecordType.PAGE_BEFORE, pageId, frame.getData().clone(), false);
-            } finally {
-                bufferPool.unpinPage(pageId, false);
+        // Semaphore permits are not reentrant: drop our own read permit before asking for all of them
+        LockHandle ownRead = tx.removeStatementReadLock(tableName);
+        if (ownRead != null) {
+            ownRead.release();
+        }
+        tx.registerWriteLock(tableName, lockManager.acquireWrite(tableName));
+        checkNotPoisoned();
+    }
+
+    public void acquireStatementReadLock(Transaction tx, String tableName) {
+        if (tx.hasWriteLock(tableName) || tx.hasStatementReadLock(tableName)) {
+            return;
+        }
+        tx.registerStatementReadLock(tableName, lockManager.acquireRead(tableName));
+        // a poisoned writer hands its table locks over without undoing its pages
+        checkNotPoisoned();
+    }
+
+    private void discardMissingTables(Set<String> releasedTables) {
+        for (String table : releasedTables) {
+            if (!catalog.hasTable(table)) {
+                lockManager.discardIfUnused(table);
             }
         }
     }
 
-    public void recordTouchedPages(Transaction tx, TableMetadata meta) {
-        for (int pid : meta.getPageIds()) {
-            tx.recordDirtyPage(pid);
+    public void beginStatement(Transaction tx) {
+        checkNotPoisoned();
+        checkUsable(tx);
+        Savepoint scope = !tx.isInStatement() && tx.isWriter()
+                ? new Savepoint(tableMarks(), tx.getIndexJournal().size())
+                : null;
+        tx.enterStatement();
+        if (scope != null) {
+            tx.setStatementScope(scope);
         }
     }
 
+    /** Ends the outermost statement: undoes its effects when it failed, then releases its read locks. */
+    public void endStatement(Transaction tx, boolean success) {
+        if (tx.exitStatement() > 0) {
+            return;
+        }
+        Savepoint scope = tx.takeStatementScope();
+        // an interrupt left by a lock wait must not close the WAL or data FileChannel during cleanup
+        boolean interrupted = Thread.interrupted();
+        try {
+            if (!success && scope != null && tx.isActive() && !isPoisoned()) {
+                try {
+                    restore(tx, scope);
+                } catch (RuntimeException | Error e) {
+                    tx.markFailed();
+                    poison("statement rollback of transaction " + tx.getTxId() + " failed", e);
+                }
+            }
+        } finally {
+            try {
+                discardMissingTables(tx.releaseStatementLocks());
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    private void restore(Transaction tx, Savepoint scope) {
+        fireCrashHook("restore.begin");
+        for (Map.Entry<Integer, byte[]> image : scope.getPageImages().entrySet()) {
+            bufferPool.restorePage(image.getKey(), image.getValue());
+        }
+        if (scope.getCatalogImage() != null) {
+            catalog.restore(scope.getCatalogImage());
+            Set<String> liveTables = new HashSet<>();
+            for (TableMetadata meta : catalog.getAllTables()) {
+                String tKey = meta.getTableName().toLowerCase();
+                liveTables.add(tKey);
+                tableHeaps.put(tKey, new TableHeap(bufferPool, meta));
+            }
+            tableHeaps.keySet().retainAll(liveTables);
+            tableIndexes.keySet().retainAll(liveTables);
+        }
+        // marks predate the lazily taken catalog image, so they win over it
+        for (Map.Entry<String, TableMark> mark : scope.getTableMarks().entrySet()) {
+            if (catalog.hasTable(mark.getKey())) {
+                catalog.getTable(mark.getKey()).resetTo(mark.getValue().pageCount(), mark.getValue().autoIncrementCounter());
+            }
+        }
+        for (String tKey : scope.getSchemaChangedTables()) {
+            if (catalog.hasTable(tKey)) {
+                rebuildIndexesForTable(catalog.getTable(tKey));
+            }
+        }
+        List<UndoEntry> journal = tx.getIndexJournal();
+        for (int i = journal.size() - 1; i >= scope.getIndexJournalMark(); i--) {
+            UndoEntry entry = journal.get(i);
+            String tKey = entry.tableName().toLowerCase();
+            if (scope.getSchemaChangedTables().contains(tKey)) {
+                continue;
+            }
+            Map<String, BPlusTree> idxMap = tableIndexes.get(tKey);
+            BPlusTree tree = idxMap == null ? null : idxMap.get(entry.indexName());
+            if (tree == null) {
+                continue;
+            }
+            if (entry instanceof UndoEntry.IndexInsert) {
+                tree.delete(entry.key(), entry.rid());
+            } else {
+                tree.insert(entry.key(), entry.rid());
+            }
+        }
+        tx.truncateIndexJournal(scope.getIndexJournalMark());
+    }
+
+    /**
+     * Makes the transaction durable and releases its locks.
+     * @throws SeonSqlException DATABASE_POISONED when the COMMIT record may or may not be durable (outcome unknown)
+     */
     public void commit(Transaction tx) {
         if (tx == null || !tx.isActive()) {
             return;
         }
+        boolean interrupted = Thread.interrupted();
         try {
-            if (walManager.isEnabled() && (!tx.getDirtyPages().isEmpty() || tx.isCatalogModified())) {
-                for (int pageId : tx.getDirtyPages()) {
-                    BufferFrame frame = bufferPool.fetchPage(pageId);
+            if (tx.isFailed() || (tx.isWriter() && isPoisoned())) {
+                SeonSqlException rejected = isPoisoned() ? poisonedError()
+                        : new SeonSqlException(SqlState.INVALID_TRANSACTION_STATE,
+                                "Transaction " + tx.getTxId() + " was rolled back because a statement rollback had failed");
+                try {
+                    rollback(tx);
+                } catch (RuntimeException rollbackFailure) {
+                    rejected.addSuppressed(rollbackFailure);
+                }
+                throw rejected;
+            }
+            if (tx.isWriter() && walManager.isEnabled()) {
+                boolean logged;
+                // read before the snapshot is serialized: a later NEXT VALUE FOR stays pending for the next commit
+                long sequenceMark = sequenceAdvances.get();
+                try {
+                    Savepoint txScope = tx.getTxScope();
+                    boolean catalogChanged = txScope.getCatalogImage() != null
+                            || sequenceMark != persistedSequenceAdvances
+                            || !tableMarks().equals(txScope.getTableMarks());
+                    logged = catalogChanged || !tx.getDirtyPages().isEmpty();
+                    if (logged) {
+                        for (int pageId : tx.getDirtyPages()) {
+                            BufferFrame frame = bufferPool.fetchPage(pageId);
+                            try {
+                                walManager.append(tx.getTxId(), WalRecordType.PAGE_AFTER, pageId, frame.getData().clone(), false);
+                            } finally {
+                                bufferPool.unpinPage(pageId, false);
+                            }
+                        }
+                        if (catalogChanged) {
+                            walManager.append(tx.getTxId(), WalRecordType.CATALOG_SNAPSHOT, -1, catalog.serializeToBytes(), false);
+                        }
+                        fireCrashHook("commit.beforeCommitRecord");
+                    }
+                } catch (RuntimeException | Error e) {
                     try {
-                        walManager.append(tx.getTxId(), WalRecordType.PAGE_AFTER, pageId, frame.getData().clone(), false);
-                    } finally {
-                        bufferPool.unpinPage(pageId, false);
+                        rollback(tx);
+                    } catch (RuntimeException rollbackFailure) {
+                        e.addSuppressed(rollbackFailure);
+                    }
+                    throw e;
+                }
+                if (logged) {
+                    try {
+                        walManager.append(tx.getTxId(), WalRecordType.COMMIT, -1, null, true);
+                        fireCrashHook("commit.afterCommitRecord");
+                    } catch (RuntimeException | Error e) {
+                        poison("COMMIT record of transaction " + tx.getTxId() + " may or may not be durable", e);
+                        finishAfterFailure(tx, e);
+                        if (e instanceof Error error) {
+                            throw error;
+                        }
+                        throw new SeonSqlException(SqlState.DATABASE_POISONED, "Outcome of the commit of transaction "
+                                + tx.getTxId() + " is unknown; reopen the database to recover it", e);
+                    }
+                    persistedSequenceAdvances = sequenceMark;
+                }
+                boolean isCheckpointDue = (logged && commitsSinceCheckpoint.incrementAndGet() >= CHECKPOINT_INTERVAL)
+                        || walManager.size() > walCheckpointBytes;
+                if (isCheckpointDue) {
+                    try {
+                        checkpointLocked();
+                    } catch (RuntimeException e) {
+                        LOG.log(System.Logger.Level.WARNING, "Checkpoint after commit failed; WAL is kept for the next checkpoint", e);
+                    } catch (Error e) {
+                        // the COMMIT is durable: a caller must not be able to roll this transaction back in memory
+                        finishAfterFailure(tx, e);
+                        throw e;
                     }
                 }
-                if (tx.isCatalogModified()) {
-                    walManager.append(tx.getTxId(), WalRecordType.CATALOG_SNAPSHOT, -1, catalog.serializeToBytes(), false);
-                }
-                walManager.append(tx.getTxId(), WalRecordType.COMMIT, -1, null, true);
-                if (commitsSinceCheckpoint.incrementAndGet() >= CHECKPOINT_INTERVAL) {
-                    checkpoint();
-                }
             }
+            finishTransaction(tx);
         } finally {
-            tx.markInactive();
-            tx.releaseAllLocks();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
+    /** Undoes the transaction in memory; on a poisoned database only releases its locks (reopen recovers). */
     public void rollback(Transaction tx) {
         if (tx == null || !tx.isActive()) {
             return;
         }
+        boolean interrupted = Thread.interrupted();
         try {
-            List<UndoEntry> undo = tx.getUndoLog();
-            for (int i = undo.size() - 1; i >= 0; i--) {
-                UndoEntry entry = undo.get(i);
-                applyUndo(entry);
-            }
-            if (walManager.isEnabled()) {
-                walManager.append(tx.getTxId(), WalRecordType.ROLLBACK, -1, null, false);
+            if (tx.isWriter() && !isPoisoned()) {
+                try {
+                    restore(tx, tx.getTxScope());
+                } catch (RuntimeException | Error e) {
+                    poison("rollback of transaction " + tx.getTxId() + " failed", e);
+                    throw e;
+                }
+                if (walManager.isEnabled()) {
+                    try {
+                        walManager.append(tx.getTxId(), WalRecordType.ROLLBACK, -1, null, false);
+                    } catch (RuntimeException e) {
+                        // recovery treats a transaction without COMMIT as rolled back, so this record is advisory
+                        LOG.log(System.Logger.Level.WARNING, "Could not log ROLLBACK of transaction " + tx.getTxId(), e);
+                    }
+                    if (walManager.size() > walCheckpointBytes) {
+                        try {
+                            checkpointLocked();
+                        } catch (RuntimeException e) {
+                            LOG.log(System.Logger.Level.WARNING, "Checkpoint after rollback failed; WAL is kept for the next checkpoint", e);
+                        }
+                    }
+                }
             }
         } finally {
-            tx.markInactive();
-            tx.releaseAllLocks();
-        }
-    }
-
-    private void applyUndo(UndoEntry entry) {
-        if (entry instanceof UndoEntry.InsertUndo ins) {
-            TableMetadata meta = catalog.getTable(ins.tableName());
-            TableHeap heap = getTableHeap(ins.tableName());
-            deleteFromIndexes(meta, ins.insertedValues(), ins.insertedRid());
-            heap.delete(ins.insertedRid());
-        } else if (entry instanceof UndoEntry.UpdateUndo upd) {
-            TableMetadata meta = catalog.getTable(upd.tableName());
-            TableHeap heap = getTableHeap(upd.tableName());
-            deleteFromIndexes(meta, upd.newValues(), upd.currentRid());
-            RecordId restored = heap.update(upd.currentRid(), upd.oldRowBytes());
-            if (restored != null) {
-                insertIntoIndexes(meta, upd.oldValues(), restored);
+            try {
+                finishTransaction(tx);
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
-        } else if (entry instanceof UndoEntry.DeleteUndo del) {
-            TableMetadata meta = catalog.getTable(del.tableName());
-            TableHeap heap = getTableHeap(del.tableName());
-            RecordId restored = heap.insert(del.deletedRowBytes());
-            insertIntoIndexes(meta, del.deletedValues(), restored);
-        } else if (entry instanceof UndoEntry.CreateTableUndo ct) {
-            catalog.dropTable(ct.tableName());
-            unregisterTableRuntime(ct.tableName());
-        } else if (entry instanceof UndoEntry.DropTableUndo dt) {
-            catalog.putTableForce(dt.metadata());
-            registerTableRuntime(dt.metadata());
         }
     }
 
-    public synchronized void checkpoint() {
+    private void finishAfterFailure(Transaction tx, Throwable failure) {
+        try {
+            finishTransaction(tx);
+        } catch (RuntimeException finishFailure) {
+            failure.addSuppressed(finishFailure);
+        }
+    }
+
+    private void finishTransaction(Transaction tx) {
+        tx.markInactive();
+        try {
+            discardMissingTables(tx.releaseAllLocks());
+        } finally {
+            if (tx.isWriter()) {
+                if (currentWriter == tx) {
+                    currentWriter = null;
+                    // committed pages are covered by the forced COMMIT, rolled back pages hold committed bytes again
+                    if (!isPoisoned()) {
+                        unsyncedBeforeImages.clear();
+                    }
+                }
+                LockHandle permit = tx.takeWriterPermit();
+                if (permit != null) {
+                    permit.release();
+                }
+            }
+        }
+    }
+
+    /**
+     * Flushes committed pages and empties the WAL.
+     * @throws SeonSqlException LOCK_TIMEOUT while a writer transaction stays active past the lock timeout
+     */
+    public void checkpoint() {
         if (inMemory) {
             return;
         }
-        bufferPool.flushAll();
+        checkNotPoisoned();
+        LockHandle permit = lockManager.acquireWriterPermit();
+        boolean interrupted = Thread.interrupted();
+        try {
+            checkNotPoisoned();
+            checkpointLocked();
+        } finally {
+            permit.release();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void checkpointLocked() {
+        if (inMemory) {
+            return;
+        }
+        long sequenceMark = sequenceAdvances.get();
+        try {
+            bufferPool.flushAll();
+        } catch (RuntimeException | Error e) {
+            // after a failed write or fsync the OS may drop the dirty data; only the WAL still has it, so keep it
+            if (!isPoisoned()) {
+                poison("data file flush or fsync failed during a checkpoint", e);
+            }
+            if (e instanceof Error error) {
+                throw error;
+            }
+            if (e instanceof SeonSqlException se && se.getSqlState() == SqlState.DATABASE_POISONED) {
+                throw se;
+            }
+            throw new SeonSqlException(SqlState.DATABASE_POISONED, "Checkpoint of " + key
+                    + " could not write the data file; reopen the database to recover from the WAL", e);
+        }
+        fireCrashHook("checkpoint.afterFlush");
         catalog.save();
+        fireCrashHook("checkpoint.afterCatalogSave");
         walManager.append(0L, WalRecordType.CHECKPOINT, -1, null, true);
         walManager.truncate();
         commitsSinceCheckpoint.set(0);
+        persistedSequenceAdvances = sequenceMark;
     }
 
-    public synchronized void simulateCrashForTest() {
+    static void crashHookForTest(Consumer<String> hook) {
+        crashHook = hook;
+    }
+
+    private static void fireCrashHook(String point) {
+        Consumer<String> hook = crashHook;
+        if (hook != null) {
+            hook.accept(point);
+        }
+    }
+
+    /** Closes the files without a checkpoint and drops WAL bytes that were never forced, like a power loss. */
+    void simulateCrashForTest() {
         if (closed.compareAndSet(false, true)) {
-            walManager.close();
-            diskManager.close();
+            try {
+                walManager.truncateToSyncedForTest();
+            } finally {
+                closeFiles(null);
+            }
         }
     }
 
     @Override
-    public synchronized void close() {
-        if (closed.compareAndSet(false, true)) {
-            if (!inMemory) {
-                checkpoint();
+    public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        LockHandle permit = inMemory ? null : lockManager.tryAcquireWriterPermitNow();
+        boolean interrupted = Thread.interrupted();
+        try {
+            if (permit != null && !isPoisoned()) {
+                checkpointLocked();
+            } else if (!inMemory) {
+                LOG.log(System.Logger.Level.WARNING, (isPoisoned() ? "Database is poisoned" : "Writer transaction still active")
+                        + " while closing " + key + "; checkpoint skipped, WAL replays on next open");
             }
+        } finally {
+            try {
+                closeFiles(permit);
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    private void closeFiles(LockHandle permit) {
+        try {
             walManager.close();
-            diskManager.close();
+        } finally {
+            try {
+                diskManager.close();
+            } finally {
+                if (permit != null) {
+                    permit.release();
+                }
+            }
+        }
+    }
+
+    private final class WriterPageListener implements PageWriteListener {
+        @Override
+        public boolean needsBeforeImage(int pageId) {
+            Transaction writer = currentWriter;
+            return writer != null && writer.needsBeforeImage(pageId);
+        }
+
+        @Override
+        public void beforePageModify(int pageId, byte[] beforeImage) {
+            Transaction writer = currentWriter;
+            if (writer == null || !writer.captureBeforeImage(pageId, beforeImage) || !walManager.isEnabled()) {
+                return;
+            }
+            try {
+                walManager.append(writer.getTxId(), WalRecordType.PAGE_BEFORE, pageId, beforeImage, false);
+            } catch (RuntimeException e) {
+                // without its PAGE_BEFORE the page must be captured (and logged) again on the next change
+                writer.forgetTxImage(pageId);
+                throw e;
+            }
+            unsyncedBeforeImages.put(pageId, walManager.size());
+        }
+
+        @Override
+        public void onPageAllocated(int pageId) {
+            Transaction writer = currentWriter;
+            if (writer != null) {
+                writer.recordNewPage(pageId);
+            }
+        }
+
+        @Override
+        public void beforePageFlush(int pageId) {
+            // after a poison a dirty page may hold changes without an undo record; reopen replays the WAL instead
+            checkNotPoisoned();
+            Long requiredWalSize = unsyncedBeforeImages.get(pageId);
+            if (requiredWalSize != null) {
+                walManager.syncTo(requiredWalSize);
+                unsyncedBeforeImages.remove(pageId, requiredWalSize);
+            }
+        }
+
+        @Override
+        public void beforeFlushAll() {
+            checkNotPoisoned();
+            walManager.sync();
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.seonsql.sql;
 
+import com.seonsql.catalog.CheckConstraint;
 import com.seonsql.catalog.ColumnDefinition;
 import com.seonsql.catalog.ForeignKeyDefinition;
 import com.seonsql.exception.SeonSqlException;
@@ -14,11 +15,16 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class SqlParser {
+    private final String sql;
     private final List<Token> tokens;
+    private static final int MAX_DEPTH = 200;
+
     private int pos;
     private int paramCounter;
+    private int depth;
 
     public SqlParser(String sql) {
+        this.sql = sql;
         this.tokens = new SqlLexer(sql).tokenize();
         this.pos = 0;
         this.paramCounter = 0;
@@ -43,7 +49,7 @@ public final class SqlParser {
                 if ("?".equals(t.text())) {
                     count++;
                 } else {
-                    int idx = Integer.parseInt(t.text().substring(1));
+                    int idx = paramIndex(t.text());
                     if (idx > count) {
                         count = idx;
                     }
@@ -51,6 +57,36 @@ public final class SqlParser {
             }
         }
         return count;
+    }
+
+    /** @throws SeonSqlException 42000 for $0, a non-number or an index above 65535 (the PostgreSQL limit) */
+    private static int paramIndex(String text) {
+        int idx;
+        try {
+            idx = Integer.parseInt(text.substring(1));
+        } catch (NumberFormatException e) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Invalid parameter: " + text, e);
+        }
+        if (idx < 1 || idx > 65535) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Parameter index out of range: " + text);
+        }
+        return idx;
+    }
+
+    private static int intArgument(Token t) {
+        try {
+            return Integer.parseInt(t.text());
+        } catch (NumberFormatException e) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Expected an integer type argument: " + t.text(), e);
+        }
+    }
+
+    private static BigDecimal decimalLiteral(String txt) {
+        try {
+            return new BigDecimal(txt);
+        } catch (NumberFormatException e) {
+            throw new SeonSqlException(SqlState.NUMERIC_OUT_OF_RANGE, "Numeric literal out of range: " + txt, e);
+        }
     }
 
     private Statement parseStatement() {
@@ -158,13 +194,14 @@ public final class SqlParser {
         List<ColumnDefinition> columns = new ArrayList<>();
         List<String> primaryKeyColumns = new ArrayList<>();
         List<ForeignKeyDefinition> foreignKeys = new ArrayList<>();
-        List<List<String>> uniqueConstraints = new ArrayList<>();
+        List<Statement.CreateTableStmt.UniqueKey> uniqueConstraints = new ArrayList<>();
+        List<CheckConstraint> checks = new ArrayList<>();
 
         while (!check(TokenType.RPAREN) && !check(TokenType.EOF)) {
             if (isTableConstraintStart()) {
-                parseTableConstraint(primaryKeyColumns, foreignKeys, uniqueConstraints);
+                parseTableConstraint(primaryKeyColumns, foreignKeys, uniqueConstraints, checks);
             } else {
-                ColumnDefinition col = parseColumnDefinition(primaryKeyColumns, foreignKeys);
+                ColumnDefinition col = parseColumnDefinition(primaryKeyColumns, foreignKeys, checks);
                 columns.add(col);
             }
             if (!match(TokenType.COMMA)) {
@@ -177,12 +214,17 @@ public final class SqlParser {
             List<ColumnDefinition> updated = new ArrayList<>(columns.size());
             for (ColumnDefinition col : columns) {
                 boolean isPk = primaryKeyColumns.stream().anyMatch(pk -> pk.equalsIgnoreCase(col.getName()));
+                // withPrimaryKey folds UNIQUE into the PK flag, so a composite PK keeps it as an explicit key
+                if (isPk && primaryKeyColumns.size() > 1 && col.isUnique() && !col.isPrimaryKey()) {
+                    uniqueConstraints.add(new Statement.CreateTableStmt.UniqueKey(
+                            "__uq_" + col.getName().toLowerCase(), List.of(col.getName())));
+                }
                 updated.add(isPk ? col.withPrimaryKey(true) : col);
             }
             columns = updated;
         }
 
-        return new Statement.CreateTableStmt(tableName, ifNotExists, columns, primaryKeyColumns, foreignKeys, uniqueConstraints);
+        return new Statement.CreateTableStmt(tableName, ifNotExists, columns, primaryKeyColumns, foreignKeys, uniqueConstraints, checks);
     }
 
     private boolean isTableConstraintStart() {
@@ -196,7 +238,8 @@ public final class SqlParser {
     private void parseTableConstraint(
             List<String> primaryKeyColumns,
             List<ForeignKeyDefinition> foreignKeys,
-            List<List<String>> uniqueConstraints
+            List<Statement.CreateTableStmt.UniqueKey> uniqueConstraints,
+            List<CheckConstraint> checks
     ) {
         String constraintName = null;
         if (matchKeyword("CONSTRAINT")) {
@@ -211,28 +254,31 @@ public final class SqlParser {
                 }
             }
         } else if (matchKeyword("UNIQUE")) {
-            List<String> cols = parseIdentifierListInParens();
-            uniqueConstraints.add(cols);
+            uniqueConstraints.add(new Statement.CreateTableStmt.UniqueKey(constraintName, parseIdentifierListInParens()));
         } else if (matchKeyword("FOREIGN")) {
             expectKeyword("KEY");
             List<String> cols = parseIdentifierListInParens();
             expectKeyword("REFERENCES");
             String refTable = parseObjectName();
             List<String> refCols = check(TokenType.LPAREN) ? parseIdentifierListInParens() : List.of();
-            skipReferentialActions();
+            ForeignKeyDefinition.Action[] actions = parseReferentialActions();
             if (!cols.isEmpty()) {
-                String refCol = refCols.isEmpty() ? "" : refCols.get(0);
-                foreignKeys.add(new ForeignKeyDefinition(constraintName, cols.get(0), refTable, refCol));
+                foreignKeys.add(new ForeignKeyDefinition(constraintName, cols, refTable, refCols, actions[0], actions[1]));
             }
         } else if (matchKeyword("CHECK")) {
-            skipBalancedParens();
+            checks.add(parseCheckClause(constraintName));
         } else {
             throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Unknown table constraint near: " + peek().text());
         }
     }
 
-    private ColumnDefinition parseColumnDefinition(List<String> primaryKeyColumns, List<ForeignKeyDefinition> foreignKeys) {
+    private ColumnDefinition parseColumnDefinition(
+            List<String> primaryKeyColumns,
+            List<ForeignKeyDefinition> foreignKeys,
+            List<CheckConstraint> checks
+    ) {
         String colName = expectIdentifier();
+        String constraintName = null;
         ParsedType parsedType = parseDataType();
         boolean nullable = true;
         boolean primaryKey = false;
@@ -274,20 +320,16 @@ public final class SqlParser {
             } else if (matchKeyword("DEFAULT")) {
                 defaultLiteral = parseDefaultLiteral();
             } else if (matchKeyword("CHECK")) {
-                skipBalancedParens();
+                checks.add(parseCheckClause(constraintName));
+                constraintName = null;
             } else if (matchKeyword("REFERENCES")) {
                 String refTable = parseObjectName();
-                String refCol = "";
-                if (check(TokenType.LPAREN)) {
-                    List<String> refCols = parseIdentifierListInParens();
-                    if (!refCols.isEmpty()) {
-                        refCol = refCols.get(0);
-                    }
-                }
-                skipReferentialActions();
-                foreignKeys.add(new ForeignKeyDefinition(null, colName, refTable, refCol));
+                List<String> refCols = check(TokenType.LPAREN) ? parseIdentifierListInParens() : List.of();
+                ForeignKeyDefinition.Action[] actions = parseReferentialActions();
+                foreignKeys.add(new ForeignKeyDefinition(constraintName, List.of(colName), refTable, refCols, actions[0], actions[1]));
+                constraintName = null;
             } else if (matchKeyword("CONSTRAINT")) {
-                expectIdentifier();
+                constraintName = expectIdentifier();
             } else {
                 break;
             }
@@ -336,19 +378,38 @@ public final class SqlParser {
         throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Invalid DEFAULT value near: " + peek().text());
     }
 
-    private void skipReferentialActions() {
-        while (peek().isKeyword("ON") || peek().isKeyword("DEFERRABLE") || peek().isKeyword("NOT")) {
+    /** @return {onDelete, onUpdate}; an omitted clause is NO ACTION */
+    private ForeignKeyDefinition.Action[] parseReferentialActions() {
+        ForeignKeyDefinition.Action[] actions = {null, null};
+        // NOT belongs to a following NOT NULL unless DEFERRABLE comes next
+        while (peek().isKeyword("ON") || peek().isKeyword("DEFERRABLE")
+                || peek().isKeyword("NOT") && peekAt(1).isKeyword("DEFERRABLE")) {
             if (matchKeyword("ON")) {
-                if (matchKeyword("DELETE") || matchKeyword("UPDATE")) {
-                    if (matchKeyword("NO")) {
-                        expectKeyword("ACTION");
-                    } else if (matchKeyword("SET")) {
-                        if (!matchKeyword("NULL")) {
-                            expectKeyword("DEFAULT");
-                        }
-                    } else if (!matchKeyword("CASCADE")) {
-                        expectKeyword("RESTRICT");
+                int slot;
+                if (matchKeyword("DELETE")) {
+                    slot = 0;
+                } else {
+                    expectKeyword("UPDATE");
+                    slot = 1;
+                }
+                if (actions[slot] != null) {
+                    throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Duplicate ON " + (slot == 0 ? "DELETE" : "UPDATE") + " clause");
+                }
+                if (matchKeyword("NO")) {
+                    expectKeyword("ACTION");
+                    actions[slot] = ForeignKeyDefinition.Action.NO_ACTION;
+                } else if (matchKeyword("CASCADE")) {
+                    actions[slot] = ForeignKeyDefinition.Action.CASCADE;
+                } else if (matchKeyword("SET")) {
+                    if (matchKeyword("NULL")) {
+                        actions[slot] = ForeignKeyDefinition.Action.SET_NULL;
+                    } else {
+                        expectKeyword("DEFAULT");
+                        actions[slot] = ForeignKeyDefinition.Action.SET_DEFAULT;
                     }
+                } else {
+                    expectKeyword("RESTRICT");
+                    actions[slot] = ForeignKeyDefinition.Action.RESTRICT;
                 }
             } else if (matchKeyword("NOT")) {
                 expectKeyword("DEFERRABLE");
@@ -360,6 +421,12 @@ public final class SqlParser {
                 break;
             }
         }
+        for (int i = 0; i < actions.length; i++) {
+            if (actions[i] == null) {
+                actions[i] = ForeignKeyDefinition.Action.NO_ACTION;
+            }
+        }
+        return actions;
     }
 
     private ParsedType parseDataType() {
@@ -372,7 +439,8 @@ public final class SqlParser {
             full = "CHARACTER VARYING";
         }
 
-        int length = 255;
+        // 0 = unbounded; only character types with an explicit (n) are length-checked on assignment
+        int length = 0;
         int precision = 0;
         int scale = 0;
 
@@ -380,19 +448,21 @@ public final class SqlParser {
             if (check(TokenType.LPAREN)) {
                 skipBalancedParens();
             }
-            return new ParsedType(DataType.VARCHAR, false, 255, 0, 0);
+            return new ParsedType(DataType.VARCHAR, false, 0, 0, 0);
         }
 
         if (match(TokenType.LPAREN)) {
             Token firstNum = expect(TokenType.NUMBER);
-            int n1 = Integer.parseInt(firstNum.text());
+            int n1 = intArgument(firstNum);
             if (match(TokenType.COMMA)) {
                 Token secondNum = expect(TokenType.NUMBER);
                 precision = n1;
-                scale = Integer.parseInt(secondNum.text());
+                scale = intArgument(secondNum);
             } else {
-                length = n1;
                 precision = n1;
+                if (isCharacterType(full)) {
+                    length = n1;
+                }
             }
             expect(TokenType.RPAREN);
         }
@@ -406,6 +476,13 @@ public final class SqlParser {
 
         DataType dataType = DataType.fromSqlName(full);
         return new ParsedType(dataType, serial, length, precision, scale);
+    }
+
+    private static boolean isCharacterType(String typeName) {
+        return switch (typeName) {
+            case "VARCHAR", "CHARACTER VARYING", "NVARCHAR", "CHAR", "CHARACTER", "NCHAR" -> true;
+            default -> false;
+        };
     }
 
     private Statement.CreateIndexStmt parseCreateIndex(boolean unique) {
@@ -462,7 +539,13 @@ public final class SqlParser {
 
     private long parseSignedLong() {
         boolean neg = match(TokenType.MINUS);
-        long v = Long.parseLong(expect(TokenType.NUMBER).text());
+        String txt = expect(TokenType.NUMBER).text();
+        long v;
+        try {
+            v = Long.parseLong(txt);
+        } catch (NumberFormatException e) {
+            throw new SeonSqlException(SqlState.NUMERIC_OUT_OF_RANGE, "Sequence value out of range: " + txt, e);
+        }
         return neg ? -v : v;
     }
 
@@ -512,7 +595,7 @@ public final class SqlParser {
         }
         String tableName = parseObjectName();
         if (matchKeyword("ADD")) {
-            if (peek().isKeyword("CONSTRAINT") || peek().isKeyword("FOREIGN") || peek().isKeyword("UNIQUE") || peek().isKeyword("PRIMARY") || peek().isKeyword("CHECK")) {
+            if (isTableConstraintStart()) {
                 String constraintName = null;
                 if (matchKeyword("CONSTRAINT")) {
                     constraintName = expectIdentifier();
@@ -523,64 +606,98 @@ public final class SqlParser {
                     expectKeyword("REFERENCES");
                     String refTable = parseObjectName();
                     List<String> refCols = check(TokenType.LPAREN) ? parseIdentifierListInParens() : List.of();
-                    skipReferentialActions();
-                    String refCol = refCols.isEmpty() ? "" : refCols.get(0);
-                    return new Statement.AlterTableStmt(
-                            tableName,
-                            ifExists,
-                            Statement.AlterTableStmt.AlterAction.ADD_FOREIGN_KEY,
-                            null,
-                            new ForeignKeyDefinition(constraintName, cols.get(0), refTable, refCol),
-                            List.of(),
-                            constraintName,
-                            null
-                    );
+                    ForeignKeyDefinition.Action[] actions = parseReferentialActions();
+                    ForeignKeyDefinition fk = new ForeignKeyDefinition(constraintName, cols, refTable, refCols, actions[0], actions[1]);
+                    return alter(tableName, ifExists, Statement.AlterTableStmt.AlterAction.ADD_FOREIGN_KEY, null, fk, List.of(),
+                            constraintName, null, null, false);
                 }
                 if (matchKeyword("UNIQUE")) {
-                    List<String> cols = parseIdentifierListInParens();
-                    return new Statement.AlterTableStmt(
-                            tableName,
-                            ifExists,
-                            Statement.AlterTableStmt.AlterAction.ADD_UNIQUE,
-                            null,
-                            null,
-                            cols,
-                            constraintName,
-                            null
-                    );
+                    return alter(tableName, ifExists, Statement.AlterTableStmt.AlterAction.ADD_UNIQUE, null, null,
+                            parseIdentifierListInParens(), constraintName, null, null, false);
                 }
-                while (peek().type() != TokenType.EOF && peek().type() != TokenType.SEMICOLON) {
-                    advance();
+                if (matchKeyword("PRIMARY")) {
+                    expectKeyword("KEY");
+                    return alter(tableName, ifExists, Statement.AlterTableStmt.AlterAction.ADD_PRIMARY_KEY, null, null,
+                            parseIdentifierListInParens(), constraintName, null, null, false);
                 }
-                return new Statement.AlterTableStmt(tableName, ifExists, Statement.AlterTableStmt.AlterAction.NOOP, null, null, List.of(), null, null);
+                if (matchKeyword("CHECK")) {
+                    CheckConstraint chk = parseCheckClause(constraintName);
+                    return alter(tableName, ifExists, Statement.AlterTableStmt.AlterAction.ADD_CHECK, null, null, List.of(),
+                            constraintName, null, chk, false);
+                }
+                throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Unsupported ALTER TABLE ADD CONSTRAINT near: " + peek().text());
             }
             matchKeyword("COLUMN");
+            boolean ifNotExists = false;
             if (matchKeyword("IF")) {
                 expectKeyword("NOT");
                 expectKeyword("EXISTS");
+                ifNotExists = true;
             }
-            ColumnDefinition col = parseColumnDefinition(new ArrayList<>(), new ArrayList<>());
-            return new Statement.AlterTableStmt(tableName, ifExists, Statement.AlterTableStmt.AlterAction.ADD_COLUMN, col, null, List.of(), null, null);
+            List<ForeignKeyDefinition> fks = new ArrayList<>();
+            List<CheckConstraint> checks = new ArrayList<>();
+            ColumnDefinition col = parseColumnDefinition(new ArrayList<>(), fks, checks);
+            if (checks.size() > 1) {
+                throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Only one CHECK per added column is supported");
+            }
+            return alter(tableName, ifExists, Statement.AlterTableStmt.AlterAction.ADD_COLUMN, col, fks.isEmpty() ? null : fks.get(0),
+                    List.of(), null, null, checks.isEmpty() ? null : checks.get(0), ifNotExists);
         }
         if (matchKeyword("DROP")) {
-            if (matchKeyword("CONSTRAINT")) {
-                if (matchKeyword("IF")) {
-                    expectKeyword("EXISTS");
-                }
-                String name = expectIdentifier();
-                return new Statement.AlterTableStmt(tableName, ifExists, Statement.AlterTableStmt.AlterAction.DROP_CONSTRAINT, null, null, List.of(), null, name);
+            boolean constraint = matchKeyword("CONSTRAINT");
+            if (!constraint) {
+                matchKeyword("COLUMN");
             }
-            matchKeyword("COLUMN");
+            boolean ifTargetExists = false;
             if (matchKeyword("IF")) {
                 expectKeyword("EXISTS");
+                ifTargetExists = true;
             }
-            String colName = expectIdentifier();
-            return new Statement.AlterTableStmt(tableName, ifExists, Statement.AlterTableStmt.AlterAction.DROP_COLUMN, null, null, List.of(), null, colName);
+            String name = expectIdentifier();
+            matchKeyword("CASCADE");
+            matchKeyword("RESTRICT");
+            Statement.AlterTableStmt.AlterAction action = constraint
+                    ? Statement.AlterTableStmt.AlterAction.DROP_CONSTRAINT
+                    : Statement.AlterTableStmt.AlterAction.DROP_COLUMN;
+            return alter(tableName, ifExists, action, null, null, List.of(), null, name, null, ifTargetExists);
         }
-        while (peek().type() != TokenType.EOF && peek().type() != TokenType.SEMICOLON) {
-            advance();
+        throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unsupported ALTER TABLE form near: " + peek().text());
+    }
+
+    private static Statement.AlterTableStmt alter(
+            String tableName,
+            boolean ifExists,
+            Statement.AlterTableStmt.AlterAction action,
+            ColumnDefinition addedColumn,
+            ForeignKeyDefinition addedForeignKey,
+            List<String> constraintColumns,
+            String constraintName,
+            String droppedName,
+            CheckConstraint addedCheck,
+            boolean ifColumnExists
+    ) {
+        return new Statement.AlterTableStmt(tableName, ifExists, action, addedColumn, addedForeignKey, constraintColumns,
+                constraintName, droppedName, addedCheck, ifColumnExists);
+    }
+
+    /** Parses "(expr)" after CHECK and keeps the original text between the parentheses. */
+    private CheckConstraint parseCheckClause(String constraintName) {
+        Token open = expect(TokenType.LPAREN);
+        int savedParams = paramCounter;
+        parseExpression();
+        Token close = expect(TokenType.RPAREN);
+        paramCounter = savedParams;
+        return new CheckConstraint(constraintName, sql.substring(open.position() + 1, close.position()).trim());
+    }
+
+    /** Parses a stored expression such as CHECK text; the whole input must be one expression. */
+    public static Expr parseStandaloneExpression(String text) {
+        SqlParser parser = new SqlParser(text);
+        Expr expr = parser.parseExpression();
+        if (parser.peek().type() != TokenType.EOF) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Unexpected token: " + parser.peek().text());
         }
-        return new Statement.AlterTableStmt(tableName, ifExists, Statement.AlterTableStmt.AlterAction.NOOP, null, null, List.of(), null, null);
+        return expr;
     }
 
     private Statement.InsertStmt parseInsert() {
@@ -707,7 +824,9 @@ public final class SqlParser {
                 if (!matchKeyword("FIRST")) {
                     expectKeyword("NEXT");
                 }
-                limit = parseExpression();
+                limit = peek().isKeyword("ROW") || peek().isKeyword("ROWS")
+                        ? new Expr.Literal(Value.ofInt(1))
+                        : parseExpression();
                 matchKeyword("ROWS");
                 matchKeyword("ROW");
                 matchKeyword("ONLY");
@@ -820,7 +939,20 @@ public final class SqlParser {
     }
 
     private Expr parseExpression() {
-        return parseOr();
+        descend();
+        try {
+            return parseOr();
+        } finally {
+            depth--;
+        }
+    }
+
+    /** @throws SeonSqlException 54001 past MAX_DEPTH nested parentheses, subqueries, NOT or sign operators */
+    private void descend() {
+        if (++depth > MAX_DEPTH) {
+            depth--;
+            throw new SeonSqlException(SqlState.STATEMENT_TOO_COMPLEX, "Expression nested deeper than " + MAX_DEPTH + " levels");
+        }
     }
 
     private Expr parseOr() {
@@ -843,7 +975,12 @@ public final class SqlParser {
 
     private Expr parseNot() {
         if (matchKeyword("NOT")) {
-            return new Expr.Unary("NOT", parseNot());
+            descend();
+            try {
+                return new Expr.Unary("NOT", parseNot());
+            } finally {
+                depth--;
+            }
         }
         return parseComparison();
     }
@@ -857,12 +994,13 @@ public final class SqlParser {
                 return new Expr.IsNull(left, negated);
             }
             if (matchKeyword("TRUE")) {
-                Expr eq = new Expr.Binary("=", left, new Expr.Literal(Value.ofBoolean(true)));
-                return negated ? new Expr.Unary("NOT", eq) : eq;
+                return new Expr.IsTruth(left, true, negated);
             }
             if (matchKeyword("FALSE")) {
-                Expr eq = new Expr.Binary("=", left, new Expr.Literal(Value.ofBoolean(false)));
-                return negated ? new Expr.Unary("NOT", eq) : eq;
+                return new Expr.IsTruth(left, false, negated);
+            }
+            if (matchKeyword("UNKNOWN")) {
+                return new Expr.IsNull(left, negated);
             }
             throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Expected NULL/TRUE/FALSE after IS");
         }
@@ -945,13 +1083,17 @@ public final class SqlParser {
     }
 
     private Expr parseUnary() {
-        if (match(TokenType.MINUS)) {
-            return new Expr.Unary("-", parseUnary());
+        boolean minus = match(TokenType.MINUS);
+        if (!minus && !match(TokenType.PLUS)) {
+            return parsePrimary();
         }
-        if (match(TokenType.PLUS)) {
-            return parseUnary();
+        descend();
+        try {
+            Expr operand = parseUnary();
+            return minus ? new Expr.Unary("-", operand) : operand;
+        } finally {
+            depth--;
         }
-        return parsePrimary();
     }
 
     private Expr parsePrimary() {
@@ -961,9 +1103,14 @@ public final class SqlParser {
             advance();
             String txt = t.text();
             if (txt.contains(".") || txt.contains("e") || txt.contains("E")) {
-                return new Expr.Literal(Value.ofDecimal(new BigDecimal(txt)));
+                return new Expr.Literal(Value.ofDecimal(decimalLiteral(txt)));
             }
-            long lv = Long.parseLong(txt);
+            long lv;
+            try {
+                lv = Long.parseLong(txt);
+            } catch (NumberFormatException e) {
+                return new Expr.Literal(Value.ofDecimal(decimalLiteral(txt)));
+            }
             if (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) {
                 return new Expr.Literal(Value.ofInt((int) lv));
             }
@@ -981,8 +1128,7 @@ public final class SqlParser {
                 paramCounter++;
                 return new Expr.Parameter(paramCounter);
             }
-            int idx = Integer.parseInt(t.text().substring(1));
-            return new Expr.Parameter(idx);
+            return new Expr.Parameter(paramIndex(t.text()));
         }
 
         if (match(TokenType.LPAREN)) {
@@ -1029,7 +1175,7 @@ public final class SqlParser {
             expectKeyword("AS");
             ParsedType target = parseDataType();
             expect(TokenType.RPAREN);
-            return new Expr.CastExpr(inner, target.type);
+            return new Expr.CastExpr(inner, target.type, target.length, target.precision, target.scale);
         }
 
         if (t.isKeyword("NEXT") && peekAt(1).isKeyword("VALUE") && peekAt(2).isKeyword("FOR")) {

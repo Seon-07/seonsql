@@ -1,40 +1,55 @@
 package com.seonsql.jdbc;
 
 import com.seonsql.engine.QueryResult;
+import com.seonsql.exception.SeonSqlException;
+import com.seonsql.exception.SqlState;
 import com.seonsql.type.DataType;
 import com.seonsql.type.Value;
 
+import java.sql.BatchUpdateException;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
 public class SeonStatement implements Statement {
+    /** One addBatch call; params is empty for addBatch(String). */
+    protected record BatchEntry(String sql, List<Value> params) {
+    }
+
     protected final SeonConnection connection;
-    protected ResultSet currentResultSet;
+    protected SeonResultSet currentResultSet;
     protected int currentUpdateCount = -1;
     protected List<Value> lastGeneratedKeys = Collections.emptyList();
     protected boolean closed = false;
     protected int maxRows = 0;
     protected int fetchSize = 0;
     protected int queryTimeout = 0;
-    private final List<String> batchSqls = new ArrayList<>();
+    protected final List<BatchEntry> batch = new ArrayList<>();
+    private SeonResultSet generatedKeysResultSet;
 
     public SeonStatement(SeonConnection connection) {
         this.connection = connection;
     }
 
     protected void ensureOpen() throws SQLException {
-        if (closed || connection.isClosed()) {
-            throw new SQLException("Statement is closed");
+        if (connection.isClosed()) {
+            throw SeonSqlException.toSQLException("Connection is closed", SqlState.CONNECTION_CLOSED);
+        }
+        if (closed) {
+            throw SeonSqlException.toSQLException("Statement is closed", SqlState.OBJECT_CLOSED);
         }
     }
 
     protected boolean applyResult(QueryResult result) {
+        if (currentResultSet != null) {
+            currentResultSet.close();
+        }
         if (result.isResultSet()) {
             List<Value[]> rows = result.getRows();
             if (maxRows > 0 && rows.size() > maxRows) {
@@ -51,23 +66,31 @@ public class SeonStatement implements Statement {
         return false;
     }
 
+    protected ResultSet runQuery(String sql, List<Value> params) throws SQLException {
+        ensureOpen();
+        applyResult(connection.executeSql(sql, params, SeonConnection.Expect.QUERY));
+        return currentResultSet;
+    }
+
+    protected int runUpdate(String sql, List<Value> params) throws SQLException {
+        ensureOpen();
+        applyResult(connection.executeSql(sql, params, SeonConnection.Expect.UPDATE));
+        return Math.max(0, currentUpdateCount);
+    }
+
+    protected boolean runAny(String sql, List<Value> params) throws SQLException {
+        ensureOpen();
+        return applyResult(connection.executeSql(sql, params, SeonConnection.Expect.ANY));
+    }
+
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
-        ensureOpen();
-        QueryResult result = connection.executeSql(sql, Collections.emptyList());
-        applyResult(result);
-        if (currentResultSet == null) {
-            return new SeonResultSet(this, Collections.emptyList(), Collections.emptyList());
-        }
-        return currentResultSet;
+        return runQuery(sql, Collections.emptyList());
     }
 
     @Override
     public int executeUpdate(String sql) throws SQLException {
-        ensureOpen();
-        QueryResult result = connection.executeSql(sql, Collections.emptyList());
-        applyResult(result);
-        return Math.max(0, currentUpdateCount);
+        return runUpdate(sql, Collections.emptyList());
     }
 
     @Override
@@ -87,9 +110,7 @@ public class SeonStatement implements Statement {
 
     @Override
     public boolean execute(String sql) throws SQLException {
-        ensureOpen();
-        QueryResult result = connection.executeSql(sql, Collections.emptyList());
-        return applyResult(result);
+        return runAny(sql, Collections.emptyList());
     }
 
     @Override
@@ -109,8 +130,20 @@ public class SeonStatement implements Statement {
 
     @Override
     public void close() {
+        if (closed) {
+            return;
+        }
         closed = true;
-        currentResultSet = null;
+        if (currentResultSet != null) {
+            currentResultSet.close();
+            currentResultSet = null;
+        }
+        if (generatedKeysResultSet != null) {
+            generatedKeysResultSet.close();
+            generatedKeysResultSet = null;
+        }
+        batch.clear();
+        connection.untrack(this);
     }
 
     @Override
@@ -164,24 +197,30 @@ public class SeonStatement implements Statement {
     }
 
     @Override
-    public ResultSet getResultSet() {
+    public ResultSet getResultSet() throws SQLException {
+        ensureOpen();
         return currentResultSet;
     }
 
     @Override
-    public int getUpdateCount() {
+    public int getUpdateCount() throws SQLException {
+        ensureOpen();
         return currentUpdateCount;
     }
 
     @Override
-    public boolean getMoreResults() {
+    public boolean getMoreResults() throws SQLException {
+        ensureOpen();
+        if (currentResultSet != null) {
+            currentResultSet.close();
+        }
         currentResultSet = null;
         currentUpdateCount = -1;
         return false;
     }
 
     @Override
-    public boolean getMoreResults(int current) {
+    public boolean getMoreResults(int current) throws SQLException {
         return getMoreResults();
     }
 
@@ -217,22 +256,39 @@ public class SeonStatement implements Statement {
     @Override
     public void addBatch(String sql) throws SQLException {
         ensureOpen();
-        batchSqls.add(sql);
+        batch.add(new BatchEntry(sql, Collections.emptyList()));
     }
 
     @Override
-    public void clearBatch() {
-        batchSqls.clear();
+    public void clearBatch() throws SQLException {
+        ensureOpen();
+        batch.clear();
     }
 
+    /**
+     * Runs entries in addBatch order and always empties the batch.
+     * @throws BatchUpdateException at the first failure, carrying the counts of the entries that succeeded
+     */
     @Override
     public int[] executeBatch() throws SQLException {
         ensureOpen();
-        int[] counts = new int[batchSqls.size()];
-        for (int i = 0; i < batchSqls.size(); i++) {
-            counts[i] = executeUpdate(batchSqls.get(i));
+        List<BatchEntry> entries = new ArrayList<>(batch);
+        batch.clear();
+        int[] counts = new int[entries.size()];
+        List<Value> generatedKeys = new ArrayList<>();
+        for (int i = 0; i < entries.size(); i++) {
+            BatchEntry entry = entries.get(i);
+            QueryResult result;
+            try {
+                result = connection.executeSql(entry.sql(), entry.params(), SeonConnection.Expect.UPDATE);
+            } catch (SQLException e) {
+                throw new BatchUpdateException(e.getMessage(), e.getSQLState(), e.getErrorCode(), Arrays.copyOf(counts, i), e);
+            }
+            applyResult(result);
+            counts[i] = Math.max(0, result.getUpdateCount());
+            generatedKeys.addAll(result.getGeneratedKeys());
         }
-        batchSqls.clear();
+        this.lastGeneratedKeys = generatedKeys;
         return counts;
     }
 
@@ -242,7 +298,8 @@ public class SeonStatement implements Statement {
     }
 
     @Override
-    public ResultSet getGeneratedKeys() {
+    public ResultSet getGeneratedKeys() throws SQLException {
+        ensureOpen();
         List<QueryResult.ResultColumn> cols = List.of(
                 new QueryResult.ResultColumn("", "GENERATED_KEY", "GENERATED_KEY", DataType.BIGINT, false)
         );
@@ -250,7 +307,11 @@ public class SeonStatement implements Statement {
         for (Value v : lastGeneratedKeys) {
             rows.add(new Value[]{v});
         }
-        return new SeonResultSet(this, cols, rows);
+        if (generatedKeysResultSet != null) {
+            generatedKeysResultSet.close();
+        }
+        generatedKeysResultSet = new SeonResultSet(this, cols, rows);
+        return generatedKeysResultSet;
     }
 
     @Override

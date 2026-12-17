@@ -5,6 +5,8 @@ import com.seonsql.exception.SqlState;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URL;
+import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,6 +16,7 @@ import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.time.LocalDate;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Properties;
 
@@ -26,6 +29,7 @@ public final class LicenseVerifier {
     public static final String ENV_KEY_FILE = "SEONSQL_KEY_FILE";
 
     private static volatile PublicKey cachedDefaultPublicKey;
+    private static volatile PublicKey testPublicKey;
 
     private LicenseVerifier() {
     }
@@ -73,22 +77,18 @@ public final class LicenseVerifier {
         return payload;
     }
 
+    /**
+     * Explicit sources first: URL {@code ;key=}, property {@code key}, system property, environment.
+     * @implNote the password counts only when it starts with SEON1, so a pool default such as "sa" is ignored
+     */
     public static String resolveKey(Properties jdbcProps, Map<String, String> urlOptions) {
-        if (urlOptions != null) {
-            String urlKey = urlOptions.get("key");
-            if (urlKey != null && !urlKey.isBlank()) {
-                return urlKey.trim();
-            }
+        String urlKey = urlOptions == null ? null : urlOptions.get("key");
+        if (urlKey != null && !urlKey.isBlank()) {
+            return urlKey.trim();
         }
-        if (jdbcProps != null) {
-            String propKey = jdbcProps.getProperty("key");
-            if (propKey != null && !propKey.isBlank()) {
-                return propKey.trim();
-            }
-            String pwd = jdbcProps.getProperty("password");
-            if (pwd != null && !pwd.isBlank()) {
-                return pwd.trim();
-            }
+        String propKey = jdbcProps == null ? null : jdbcProps.getProperty("key");
+        if (propKey != null && !propKey.isBlank()) {
+            return propKey.trim();
         }
         String sysKey = System.getProperty(SYS_PROP_KEY);
         if (sysKey != null && !sysKey.isBlank()) {
@@ -106,22 +106,24 @@ public final class LicenseVerifier {
         if (envKeyFile != null && !envKeyFile.isBlank()) {
             return readKeyFile(envKeyFile);
         }
+        String pwd = jdbcProps == null ? null : jdbcProps.getProperty("password");
+        if (pwd != null && pwd.trim().startsWith(PREFIX)) {
+            return pwd.trim();
+        }
         return null;
     }
 
     public static PublicKey loadDefaultPublicKey() {
+        PublicKey override = testPublicKey;
+        if (override != null) {
+            return override;
+        }
         PublicKey key = cachedDefaultPublicKey;
         if (key != null) {
             return key;
         }
-        try (InputStream is = LicenseVerifier.class.getResourceAsStream(PUBLIC_KEY_RESOURCE)) {
-            if (is == null) {
-                throw new SeonSqlException(SqlState.INVALID_AUTHORIZATION, "Embedded public key not found");
-            }
-            String b64 = new String(is.readAllBytes(), StandardCharsets.UTF_8).replaceAll("\\s+", "");
-            byte[] encoded = Base64.getDecoder().decode(b64);
-            KeyFactory kf = KeyFactory.getInstance("Ed25519");
-            PublicKey loaded = kf.generatePublic(new X509EncodedKeySpec(encoded));
+        try {
+            PublicKey loaded = decodePublicKey(readOwnPublicKey());
             cachedDefaultPublicKey = loaded;
             return loaded;
         } catch (SeonSqlException e) {
@@ -131,11 +133,74 @@ public final class LicenseVerifier {
         }
     }
 
+    /** Test seam; null restores the embedded key. The package is sealed in the jar so other jars cannot call it. */
+    static void useTestPublicKey(PublicKey key) {
+        testPublicKey = key;
+    }
+
+    static byte[] readOwnPublicKey() throws IOException {
+        ClassLoader loader = LicenseVerifier.class.getClassLoader();
+        return readOwnPublicKey(LicenseVerifier.class.getResource("LicenseVerifier.class"),
+                loader == null ? ClassLoader.getSystemClassLoader() : loader);
+    }
+
+    /**
+     * Reads only the key whose URL shares this class's base (same jar or directory).
+     * @implNote compares URL text, so nested jars work; dev output dirs (Gradle, IntelliJ) add their resources dir
+     */
+    static byte[] readOwnPublicKey(URL classUrl, ClassLoader loader) throws IOException {
+        String entryName = PUBLIC_KEY_RESOURCE.substring(1);
+        String classForm = classUrl == null ? "" : classUrl.toExternalForm();
+        String classEntry = LicenseVerifier.class.getName().replace('.', '/') + ".class";
+        if (!classForm.endsWith(classEntry)) {
+            throw new SeonSqlException(SqlState.INVALID_AUTHORIZATION, "Embedded public key not found");
+        }
+        String base = classForm.substring(0, classForm.length() - classEntry.length());
+        String ownKey = base + entryName;
+        String devKey = null;
+        if ("file".equals(classUrl.getProtocol()) && base.endsWith("/classes/java/main/")) {
+            devKey = base.substring(0, base.length() - "classes/java/main/".length()) + "resources/main/" + entryName;
+        } else if ("file".equals(classUrl.getProtocol()) && base.endsWith("/out/production/classes/")) {
+            devKey = base.substring(0, base.length() - "classes/".length()) + "resources/" + entryName;
+        }
+        URL fallback = null;
+        for (URL candidate : Collections.list(loader.getResources(entryName))) {
+            String form = candidate.toExternalForm();
+            if (form.equals(ownKey)) {
+                return readUrl(candidate);
+            }
+            if (form.equals(devKey)) {
+                fallback = candidate;
+            }
+        }
+        if (fallback == null) {
+            throw new SeonSqlException(SqlState.INVALID_AUTHORIZATION, "Embedded public key not found");
+        }
+        return readUrl(fallback);
+    }
+
+    private static byte[] readUrl(URL url) throws IOException {
+        URLConnection connection = url.openConnection();
+        // an uncached jar connection closes its JarFile with the stream
+        connection.setUseCaches(false);
+        try (InputStream is = connection.getInputStream()) {
+            return is.readAllBytes();
+        }
+    }
+
+    /** @param encoded Base64 X.509 text as written by LicenseIssuer keygen */
+    static PublicKey decodePublicKey(byte[] encoded) throws Exception {
+        String b64 = new String(encoded, StandardCharsets.UTF_8).replaceAll("\\s+", "");
+        return KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(b64)));
+    }
+
+    /** @throws SeonSqlException 28000 naming only the failure type; the path and cause stay out of logs */
     private static String readKeyFile(String pathStr) {
         try {
             return Files.readString(Path.of(pathStr), StandardCharsets.UTF_8).trim();
-        } catch (IOException e) {
-            throw new SeonSqlException(SqlState.INVALID_AUTHORIZATION, "Failed to read license key file: " + pathStr, e);
+        } catch (IOException | RuntimeException e) {
+            throw new SeonSqlException(SqlState.INVALID_AUTHORIZATION,
+                    "Failed to read license key file (" + e.getClass().getSimpleName() + ")");
         }
     }
 

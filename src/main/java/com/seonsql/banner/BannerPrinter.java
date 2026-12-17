@@ -6,7 +6,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class BannerPrinter {
-    private static final String BANNER_RESOURCE = "/banner.txt";
+    // not /banner.txt: Spring Boot would print a root banner.txt as the application banner
+    private static final String BANNER_RESOURCE = "/META-INF/seonsql/banner.txt";
     private static final String ANSI_BRIGHT_GREEN = "\u001B[92m";
     private static final String ANSI_DEFAULT = "\u001B[0m";
     private static final AtomicBoolean PRINTED = new AtomicBoolean(false);
