@@ -109,7 +109,9 @@ public final class BufferPoolManager {
     public void restorePage(int pageId, byte[] image) {
         BufferFrame frame = fetchPage(pageId);
         try {
-            System.arraycopy(image, 0, frame.getData(), 0, DiskManager.PAGE_SIZE);
+            synchronized (frame) {
+                System.arraycopy(image, 0, frame.getData(), 0, DiskManager.PAGE_SIZE);
+            }
         } finally {
             unpinPage(pageId, true);
         }
@@ -134,7 +136,11 @@ public final class BufferPoolManager {
                 if (l != null) {
                     l.beforePageFlush(frame.getPageId());
                 }
-                diskManager.writePage(frame.getPageId(), frame.getData());
+                byte[] snapshot;
+                synchronized (frame) {
+                    snapshot = frame.getData().clone();
+                }
+                diskManager.writePage(frame.getPageId(), snapshot);
                 written.add(frame);
             }
         }
@@ -183,7 +189,11 @@ public final class BufferPoolManager {
             if (l != null) {
                 l.beforePageFlush(frame.getPageId());
             }
-            diskManager.writePage(frame.getPageId(), frame.getData());
+            byte[] snapshot;
+            synchronized (frame) {
+                snapshot = frame.getData().clone();
+            }
+            diskManager.writePage(frame.getPageId(), snapshot);
             frame.setDirty(false);
         }
     }

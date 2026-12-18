@@ -69,20 +69,20 @@ public final class SeonDriver implements Driver {
                         : ServerConfig.resolve(info, parsed.options, defaultName);
                 LicensePayload license = LicenseVerifier.verifyDefault(LicenseVerifier.resolveKey(info, parsed.options));
                 String initLocation = parsed.options.get("init");
-                SeonDatabase db = initLocation == null
-                        ? DatabaseRegistry.getOrOpen(parsed.canonicalKey, parsed.basePath)
-                        : DatabaseRegistry.getOrOpen(parsed.canonicalKey, parsed.basePath, initLocation,
-                                opened -> InitScript.apply(opened, initLocation, url));
-                if (isServerOn && !SeonServer.join(server, parsed.canonicalKey, license)) {
-                    try {
+                try {
+                    SeonDatabase db = initLocation == null
+                            ? DatabaseRegistry.getOrOpen(parsed.canonicalKey, parsed.basePath)
+                            : DatabaseRegistry.getOrOpen(parsed.canonicalKey, parsed.basePath, initLocation,
+                                    opened -> InitScript.apply(opened, initLocation, url));
+                    if (isServerOn && !SeonServer.join(server, parsed.canonicalKey, license)) {
                         SeonServer.expose(isServed ? ServerConfig.resolve(info, parsed.options, defaultName) : server,
                                 parsed.canonicalKey, parsed.basePath, license);
-                    } catch (RuntimeException | Error e) {
-                        DatabaseRegistry.abandon(parsed.canonicalKey, e);
-                        throw e;
                     }
+                    return new SeonConnection(db, url, isH2Mode(parsed.options));
+                } catch (RuntimeException | Error e) {
+                    DatabaseRegistry.abandon(parsed.canonicalKey, e);
+                    throw e;
                 }
-                return new SeonConnection(db, url, isH2Mode(parsed.options));
             });
         } catch (RuntimeException e) {
             throw SeonSqlException.toSQLException(e);
@@ -106,12 +106,12 @@ public final class SeonDriver implements Driver {
 
     @Override
     public int getMajorVersion() {
-        return 1;
+        return 2;
     }
 
     @Override
     public int getMinorVersion() {
-        return 2;
+        return 0;
     }
 
     @Override

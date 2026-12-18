@@ -2,6 +2,7 @@ package com.seonsql.engine;
 
 import com.seonsql.type.Value;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 
@@ -31,6 +32,14 @@ public interface SqlSession {
 
     /** No-op without an open transaction. */
     void rollback() throws SQLException;
+
+    /** Sets the isolation level for subsequent transactions (READ_COMMITTED or REPEATABLE_READ). */
+    default void setTransactionIsolation(int level) throws SQLException {
+    }
+
+    default int getTransactionIsolation() {
+        return Connection.TRANSACTION_READ_COMMITTED;
+    }
 
     /** @param args see {@link CatalogQueries.Kind}; null elements are allowed */
     QueryResult metadata(CatalogQueries.Kind kind, List<String> args) throws SQLException;

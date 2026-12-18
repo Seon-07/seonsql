@@ -28,4 +28,11 @@ public final class SequenceMetadata {
         nextValue += incrementBy;
         return val;
     }
+
+    /** Advances nextValue monotonically in the direction of incrementBy (used by WAL recovery). */
+    public synchronized void advanceTo(long targetNextValue) {
+        if (incrementBy > 0 ? targetNextValue > nextValue : targetNextValue < nextValue) {
+            nextValue = targetNextValue;
+        }
+    }
 }

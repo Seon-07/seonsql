@@ -191,7 +191,7 @@ class TransactionRollbackTest {
     }
 
     @Test
-    @DisplayName("Pages changed by the first statement of a transaction keep one before-image shared by the transaction and statement scopes")
+    @DisplayName("Pages changed by the first DDL statement of a transaction keep one before-image shared by the transaction and statement scopes")
     void transactionAndStatementScopesShareOneBeforeImage() {
         // given
         autocommit(db, "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(200))");
@@ -202,14 +202,14 @@ class TransactionRollbackTest {
         db.beginStatement(tx);
 
         // when
-        exec(db, tx, "UPDATE t SET v = 'changed'");
+        exec(db, tx, "ALTER TABLE t ADD COLUMN extra INT DEFAULT 1");
         Map<Integer, byte[]> txImages = new HashMap<>(tx.getTxScope().getPageImages());
         Map<Integer, byte[]> statementImages = new HashMap<>(tx.getStatementScope().getPageImages());
         db.endStatement(tx, true);
         db.rollback(tx);
 
         // then
-        assertTrue(txImages.size() > 1, "precondition: the UPDATE changes several pages");
+        assertTrue(txImages.size() > 1, "precondition: the ALTER TABLE changes several pages");
         assertEquals(txImages.keySet(), statementImages.keySet());
         for (Map.Entry<Integer, byte[]> image : txImages.entrySet()) {
             assertSame(image.getValue(), statementImages.get(image.getKey()), "page " + image.getKey());

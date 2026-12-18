@@ -184,17 +184,18 @@ class JdbcComplianceTest {
     }
 
     @Test
-    @DisplayName("CR5-5 isolation is READ_COMMITTED; RU is raised to it, RR, SERIALIZABLE and NONE are 0A000; metadata agrees")
+    @DisplayName("CR5-5 isolation supports READ_COMMITTED and REPEATABLE_READ; RU is raised to RC, SERIALIZABLE and NONE are 0A000; metadata agrees")
     void isolationLevels() throws SQLException {
         DatabaseMetaData md = conn.getMetaData();
         assertEquals(Connection.TRANSACTION_READ_COMMITTED, conn.getTransactionIsolation());
         assertEquals(Connection.TRANSACTION_READ_COMMITTED, md.getDefaultTransactionIsolation());
         conn.setTransactionIsolation(Connection.TRANSACTION_READ_UNCOMMITTED);
         assertEquals(Connection.TRANSACTION_READ_COMMITTED, conn.getTransactionIsolation());
+        conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+        assertEquals(Connection.TRANSACTION_REPEATABLE_READ, conn.getTransactionIsolation());
         conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         assertEquals(Connection.TRANSACTION_READ_COMMITTED, conn.getTransactionIsolation());
-        for (int level : new int[]{Connection.TRANSACTION_REPEATABLE_READ, Connection.TRANSACTION_SERIALIZABLE,
-                Connection.TRANSACTION_NONE}) {
+        for (int level : new int[]{Connection.TRANSACTION_SERIALIZABLE, Connection.TRANSACTION_NONE}) {
             SQLException ex = assertThrows(SQLException.class, () -> conn.setTransactionIsolation(level));
             assertInstanceOf(SQLFeatureNotSupportedException.class, ex);
             assertEquals("0A000", ex.getSQLState());
@@ -205,7 +206,9 @@ class JdbcComplianceTest {
 
         for (int level : new int[]{Connection.TRANSACTION_NONE, Connection.TRANSACTION_READ_UNCOMMITTED,
                 Connection.TRANSACTION_READ_COMMITTED, Connection.TRANSACTION_REPEATABLE_READ, Connection.TRANSACTION_SERIALIZABLE}) {
-            boolean accepted = level == Connection.TRANSACTION_READ_UNCOMMITTED || level == Connection.TRANSACTION_READ_COMMITTED;
+            boolean accepted = level == Connection.TRANSACTION_READ_UNCOMMITTED
+                    || level == Connection.TRANSACTION_READ_COMMITTED
+                    || level == Connection.TRANSACTION_REPEATABLE_READ;
             assertEquals(accepted, md.supportsTransactionIsolationLevel(level), "level " + level);
         }
     }
@@ -225,7 +228,7 @@ class JdbcComplianceTest {
             try (Statement w = writer.createStatement(); Statement r = reader.createStatement()) {
                 w.executeUpdate("UPDATE lk SET v = 'new' WHERE id = 1");
 
-                SQLException timeout = assertThrows(SQLException.class, () -> r.executeQuery("SELECT v FROM lk"));
+                SQLException timeout = assertThrows(SQLException.class, () -> r.executeQuery("SELECT v FROM lk FOR UPDATE"));
 
                 assertEquals("55P03", timeout.getSQLState());
                 assertInstanceOf(SQLTransientException.class, timeout);

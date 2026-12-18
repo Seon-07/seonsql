@@ -30,17 +30,17 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public String getDatabaseProductVersion() {
-        return connection.isH2CompatMode() ? "2.2.224" : "1.2.0";
+        return connection.isH2CompatMode() ? "2.2.224" : "2.0.0";
     }
 
     @Override
     public int getDatabaseMajorVersion() {
-        return connection.isH2CompatMode() ? 2 : 1;
+        return 2;
     }
 
     @Override
     public int getDatabaseMinorVersion() {
-        return connection.isH2CompatMode() ? 2 : 2;
+        return connection.isH2CompatMode() ? 2 : 0;
     }
 
     @Override
@@ -50,17 +50,17 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public String getDriverVersion() {
-        return "1.2.0";
+        return "2.0.0";
     }
 
     @Override
     public int getDriverMajorVersion() {
-        return 1;
+        return 2;
     }
 
     @Override
     public int getDriverMinorVersion() {
-        return 2;
+        return 0;
     }
 
     @Override
@@ -745,7 +745,9 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
     @Override
     public boolean supportsTransactionIsolationLevel(int level) {
         // READ_UNCOMMITTED is accepted and raised to READ_COMMITTED, see SeonConnection.setTransactionIsolation
-        return level == Connection.TRANSACTION_READ_UNCOMMITTED || level == Connection.TRANSACTION_READ_COMMITTED;
+        return level == Connection.TRANSACTION_READ_UNCOMMITTED
+                || level == Connection.TRANSACTION_READ_COMMITTED
+                || level == Connection.TRANSACTION_REPEATABLE_READ;
     }
 
     @Override

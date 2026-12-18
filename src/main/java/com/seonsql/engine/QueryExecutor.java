@@ -14,6 +14,8 @@ import com.seonsql.sql.ast.Expr;
 import com.seonsql.sql.ast.Statement;
 import com.seonsql.storage.RecordId;
 import com.seonsql.storage.TableHeap;
+import com.seonsql.tx.LockManager.RowLockMode;
+import com.seonsql.tx.Snapshot;
 import com.seonsql.tx.Transaction;
 import com.seonsql.type.ColumnAssignment;
 import com.seonsql.type.DataType;
@@ -221,6 +223,19 @@ public final class QueryExecutor {
                 requireUniqueTarget(resolved, refTable, target, pk, keys);
             } else if (db.getCatalog().hasTable(refTable)) {
                 requireReferencedKey(resolved, db.getCatalog().getTable(refTable));
+            } else {
+                // parent does not exist yet: still enforce single-column FK rules now so composite FKs never slip in
+                if (!resolved.getReferencedColumns().isEmpty()
+                        && resolved.getReferencedColumns().size() != resolved.getColumnNames().size()) {
+                    throw new SeonSqlException(SqlState.INVALID_FOREIGN_KEY,
+                            "Number of referencing and referenced columns disagree for a foreign key to " + refTable);
+                }
+                if (resolved.getColumnNames().size() > 1 || resolved.getReferencedColumns().size() > 1) {
+                    throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE,
+                            "Composite foreign keys are not supported: " + refTable + " ("
+                                    + String.join(", ", resolved.getReferencedColumns().isEmpty()
+                                            ? resolved.getColumnNames() : resolved.getReferencedColumns()) + ")");
+                }
             }
             resolvedFks.add(resolved);
         }
@@ -241,6 +256,20 @@ public final class QueryExecutor {
                 List.of(),
                 0L
         );
+        // validate any forward-referenced foreign keys from tables created before this parent
+        for (TableMetadata existing : db.getCatalog().getAllTables()) {
+            for (ForeignKeyDefinition incoming : existing.getForeignKeys()) {
+                if (incoming.getReferencedTable().equalsIgnoreCase(meta.getTableName())) {
+                    String targetCol = incoming.getReferencedColumn();
+                    if (targetCol == null || targetCol.isEmpty()) {
+                        targetCol = meta.getPrimaryKeyColumns().isEmpty()
+                                ? meta.getColumns().get(0).getName()
+                                : meta.getPrimaryKeyColumns().get(0);
+                    }
+                    requireReferencedKey(incoming.withReferencedColumn(targetCol), meta);
+                }
+            }
+        }
         db.beforeCatalogChange(tx, meta.getTableName());
         db.getCatalog().registerTable(meta);
         db.registerTableRuntime(meta);
@@ -295,9 +324,9 @@ public final class QueryExecutor {
         db.beforeCatalogChange(tx, meta.getTableName());
         switch (stmt.action()) {
             case ADD_COLUMN -> addColumn(meta, stmt, tx);
-            case DROP_COLUMN -> dropColumn(meta, stmt);
-            case ALTER_COLUMN_TYPE -> alterColumnType(meta, stmt.addedColumn());
-            case ADD_FOREIGN_KEY -> addForeignKey(meta, stmt.addedForeignKey());
+            case DROP_COLUMN -> dropColumn(meta, stmt, tx);
+            case ALTER_COLUMN_TYPE -> alterColumnType(meta, stmt.addedColumn(), tx);
+            case ADD_FOREIGN_KEY -> addForeignKey(meta, stmt.addedForeignKey(), tx);
             case ADD_UNIQUE -> {
                 for (String col : stmt.constraintColumns()) {
                     meta.getColumn(col);
@@ -313,7 +342,7 @@ public final class QueryExecutor {
                     throw new SeonSqlException(SqlState.DUPLICATE_OBJECT, "Constraint already exists: " + idxName);
                 }
                 IndexDefinition def = new IndexDefinition(idxName, meta.getTableName(), stmt.constraintColumns(), true);
-                BPlusTree tree = db.buildIndex(meta, def);
+                BPlusTree tree = db.buildIndex(meta, def, tx.activeSnapshot());
                 meta.addIndex(def);
                 db.getIndexesForTable(meta.getTableName()).put(idxName.toLowerCase(), tree);
             }
@@ -325,7 +354,7 @@ public final class QueryExecutor {
                 for (String col : stmt.constraintColumns()) {
                     pkCols.add(meta.getColumn(col).getName());
                 }
-                for (TableHeap.HeapRow hr : db.getTableHeap(meta.getTableName()).scanAll()) {
+                for (TableHeap.HeapRow hr : db.scanVisible(meta, tx.activeSnapshot())) {
                     Value[] values = RowCodec.decode(hr.data(), meta.getColumns());
                     for (String col : pkCols) {
                         if (values[meta.getColumnIndex(col)].isNull()) {
@@ -333,7 +362,7 @@ public final class QueryExecutor {
                         }
                     }
                 }
-                BPlusTree tree = db.buildIndex(meta, new IndexDefinition("__pk", meta.getTableName(), pkCols, true));
+                BPlusTree tree = db.buildIndex(meta, new IndexDefinition("__pk", meta.getTableName(), pkCols, true), tx.activeSnapshot());
                 Map<String, BPlusTree> trees = db.getIndexesForTable(meta.getTableName());
                 for (String col : pkCols) {
                     String uqName = "__uq_" + col.toLowerCase();
@@ -480,7 +509,7 @@ public final class QueryExecutor {
         }
         Value defaultValue = resolveDefaultValue(col);
         TableHeap heap = db.getTableHeap(meta.getTableName());
-        List<TableHeap.HeapRow> rows = heap.scanAll();
+        List<TableHeap.HeapRow> rows = db.scanVisible(meta, tx.activeSnapshot());
         if (!rows.isEmpty() && !col.isNullable() && defaultValue.isNull()) {
             throw new SeonSqlException(SqlState.NOT_NULL_VIOLATION,
                     "Column " + col.getName() + " is NOT NULL without a DEFAULT but the table has rows");
@@ -508,7 +537,7 @@ public final class QueryExecutor {
             meta.addCheck(chk);
         }
         if (stmt.addedForeignKey() != null) {
-            addForeignKey(meta, stmt.addedForeignKey());
+            addForeignKey(meta, stmt.addedForeignKey(), tx);
         }
     }
 
@@ -516,7 +545,7 @@ public final class QueryExecutor {
      * Only a VARCHAR length can change; types with the same storage (uuid, enum, text) count as VARCHAR.
      * @throws SeonSqlException 0A000 another stored type or precision, 22001 an existing value is too long
      */
-    private void alterColumnType(TableMetadata meta, ColumnDefinition requested) {
+    private void alterColumnType(TableMetadata meta, ColumnDefinition requested, Transaction tx) {
         ColumnDefinition old = meta.getColumn(requested.getName());
         boolean isSamePrecision = old.getPrecision() == requested.getPrecision() && old.getScale() == requested.getScale();
         if (old.getType() != requested.getType() || (old.getType() == DataType.DECIMAL && !isSamePrecision)) {
@@ -527,7 +556,7 @@ public final class QueryExecutor {
         int max = requested.getLength();
         if (max > 0 && (old.getLength() == 0 || max < old.getLength())) {
             int idx = meta.getColumnIndex(old.getName());
-            for (TableHeap.HeapRow hr : db.getTableHeap(meta.getTableName()).scanAll()) {
+            for (TableHeap.HeapRow hr : db.scanVisible(meta, tx.activeSnapshot())) {
                 Value v = RowCodec.decode(hr.data(), meta.getColumns())[idx];
                 if (!v.isNull() && v.asString().codePointCount(0, v.asString().length()) > max) {
                     throw new SeonSqlException(SqlState.VALUE_TOO_LONG,
@@ -539,7 +568,7 @@ public final class QueryExecutor {
                 old.isAutoIncrement(), old.isUnique(), old.getDefaultLiteral(), max, requested.getPrecision(), requested.getScale()));
     }
 
-    private void dropColumn(TableMetadata meta, Statement.AlterTableStmt stmt) {
+    private void dropColumn(TableMetadata meta, Statement.AlterTableStmt stmt, Transaction tx) {
         String name = stmt.droppedName();
         int dropIdx = meta.getColumnIndex(name);
         if (dropIdx < 0) {
@@ -579,7 +608,7 @@ public final class QueryExecutor {
             throw new SeonSqlException(SqlState.INVALID_TABLE_DEFINITION, "Cannot drop the only column of table " + table);
         }
         TableHeap heap = db.getTableHeap(table);
-        List<TableHeap.HeapRow> rows = heap.scanAll();
+        List<TableHeap.HeapRow> rows = db.scanVisible(meta, tx.activeSnapshot());
         List<Value[]> decoded = new ArrayList<>(rows.size());
         for (TableHeap.HeapRow hr : rows) {
             decoded.add(RowCodec.decode(hr.data(), meta.getColumns()));
@@ -595,7 +624,7 @@ public final class QueryExecutor {
         db.rebuildIndexesForTable(meta);
     }
 
-    private void addForeignKey(TableMetadata meta, ForeignKeyDefinition fk) {
+    private void addForeignKey(TableMetadata meta, ForeignKeyDefinition fk, Transaction tx) {
         if (!db.getCatalog().hasTable(fk.getReferencedTable())) {
             throw new SeonSqlException(SqlState.TABLE_NOT_FOUND, "Referenced table not found: " + fk.getReferencedTable());
         }
@@ -609,11 +638,10 @@ public final class QueryExecutor {
             }
         }
         int childIdx = meta.getColumnIndex(fk.getColumnName());
-        // the parent is read without a table lock: as the single writer no one else can change it meanwhile
         DataType parentType = parent.getColumns().get(parentIdx).getType();
-        for (TableHeap.HeapRow hr : db.getTableHeap(meta.getTableName()).scanAll()) {
+        for (TableHeap.HeapRow hr : db.scanVisible(meta, tx.activeSnapshot())) {
             Value v = RowCodec.decode(hr.data(), meta.getColumns())[childIdx];
-            if (!v.isNull() && !existsValueInTable(parent, resolved.getReferencedColumn(), parentIdx, Value.coerce(v, parentType))) {
+            if (!v.isNull() && !existsValueInTable(parent, resolved.getReferencedColumn(), parentIdx, Value.coerce(v, parentType), tx, false)) {
                 throw new SeonSqlException(SqlState.FOREIGN_KEY_VIOLATION,
                         "Foreign key violation on " + meta.getTableName() + "." + fk.getColumnName() + " = " + v);
             }
@@ -625,7 +653,7 @@ public final class QueryExecutor {
         RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
         layout.addTable(meta.getTableName(), null, meta.getColumns());
         ExprEvaluator evaluator = new ExprEvaluator(this, tx, List.of());
-        for (TableHeap.HeapRow hr : db.getTableHeap(meta.getTableName()).scanAll()) {
+        for (TableHeap.HeapRow hr : db.scanVisible(meta, tx.activeSnapshot())) {
             validateChecks(meta, List.of(chk), new RowContext(layout, RowCodec.decode(hr.data(), meta.getColumns())), evaluator);
         }
     }
@@ -658,7 +686,7 @@ public final class QueryExecutor {
         }
         IndexDefinition idxDef = new IndexDefinition(stmt.indexName(), meta.getTableName(), stmt.columns(), stmt.unique());
         db.beforeCatalogChange(tx, meta.getTableName());
-        BPlusTree tree = db.buildIndex(meta, idxDef);
+        BPlusTree tree = db.buildIndex(meta, idxDef, tx.activeSnapshot());
         meta.addIndex(idxDef);
         db.getIndexesForTable(meta.getTableName()).put(idxDef.getName().toLowerCase(), tree);
         return QueryResult.ofUpdate(0);
@@ -697,9 +725,9 @@ public final class QueryExecutor {
     }
 
     private QueryResult executeInsert(Statement.InsertStmt stmt, Transaction tx, List<Value> params) {
-        db.acquireWriteLock(tx, stmt.tableName());
+        db.ensureDmlWriter(tx);
+        db.acquireStatementReadLock(tx, stmt.tableName());
         TableMetadata meta = db.getCatalog().getTable(stmt.tableName());
-        TableHeap heap = db.getTableHeap(meta.getTableName());
         List<ColumnDefinition> tableCols = meta.getColumns();
         ExprEvaluator evaluator = new ExprEvaluator(this, tx, params);
 
@@ -748,7 +776,9 @@ public final class QueryExecutor {
                 ColumnDefinition col = tableCols.get(i);
                 if (!provided[i] || (col.isAutoIncrement() && (rowValues[i] == null || rowValues[i].isNull()))) {
                     if (col.isAutoIncrement()) {
+                        long prev = meta.getAutoIncrementCounter();
                         long nextId = meta.nextAutoIncrement();
+                        db.recordAutoIncrementAdvance(tx, meta, prev, meta.getAutoIncrementCounter());
                         Value idVal = col.getType() == DataType.INT ? Value.ofInt(toIntIdentity(nextId)) : Value.ofBigInt(nextId);
                         rowValues[i] = idVal;
                         generatedKeys.add(idVal);
@@ -758,7 +788,12 @@ public final class QueryExecutor {
                         rowValues[i] = Value.ofNull(col.getType());
                     }
                 } else if (col.isAutoIncrement() && !rowValues[i].isNull()) {
-                    meta.advanceAutoIncrement(rowValues[i].asLong());
+                    long prev = meta.getAutoIncrementCounter();
+                    long explicit = rowValues[i].asLong();
+                    meta.advanceAutoIncrement(explicit);
+                    if (meta.getAutoIncrementCounter() != prev) {
+                        db.recordAutoIncrementAdvance(tx, meta, prev, meta.getAutoIncrementCounter());
+                    }
                     generatedKeys.add(rowValues[i]);
                 }
 
@@ -768,16 +803,15 @@ public final class QueryExecutor {
             }
 
             validateChecks(meta, meta.getChecks(), new RowContext(checkLayout, rowValues), evaluator);
-            validateForeignKeys(meta, rowValues, null, FkScope.OTHER_TABLES);
+            validateForeignKeys(meta, rowValues, null, FkScope.OTHER_TABLES, tx);
 
-            RecordId rid = heap.insert(RowCodec.encode(rowValues, tableCols));
-            db.insertIntoIndexes(meta, rowValues, rid);
+            db.insertRow(tx, meta, rowValues);
             inserted.add(rowValues);
             insertedCount++;
         }
         // a row may reference itself or a later row of the same statement
         for (Value[] row : inserted) {
-            validateForeignKeys(meta, row, null, FkScope.SELF);
+            validateForeignKeys(meta, row, null, FkScope.SELF, tx);
         }
 
         return QueryResult.ofUpdate(insertedCount, generatedKeys);
@@ -787,11 +821,11 @@ public final class QueryExecutor {
     }
 
     /**
-     * Write-locks the target table and every table its ON DELETE / ON UPDATE actions can change, in sorted order.
-     * @implNote the closure is read under the writer permit, so the catalog cannot change before the locks are held
+     * Acquires shared table locks on the target table and every table its ON DELETE / ON UPDATE actions can touch,
+     * keeping DDL out while allowing concurrent DML writers to operate under row-level locks.
      */
-    private void acquireDmlWriteLocks(Transaction tx, String tableName, boolean isDelete) {
-        db.ensureWriter(tx);
+    private void acquireDmlSharedTableLocks(Transaction tx, String tableName, boolean isDelete) {
+        db.ensureDmlWriter(tx);
         Set<String> lockOrder = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         lockOrder.add(tableName);
         if (db.getCatalog().hasTable(tableName)) {
@@ -813,14 +847,13 @@ public final class QueryExecutor {
             }
         }
         for (String table : lockOrder) {
-            db.acquireWriteLock(tx, table);
+            db.acquireStatementReadLock(tx, table);
         }
     }
 
     private QueryResult executeUpdate(Statement.UpdateStmt stmt, Transaction tx, List<Value> params) {
-        acquireDmlWriteLocks(tx, stmt.tableName(), false);
+        acquireDmlSharedTableLocks(tx, stmt.tableName(), false);
         TableMetadata meta = db.getCatalog().getTable(stmt.tableName());
-        TableHeap heap = db.getTableHeap(meta.getTableName());
         List<ColumnDefinition> cols = meta.getColumns();
         ExprEvaluator evaluator = new ExprEvaluator(this, tx, params);
 
@@ -830,16 +863,28 @@ public final class QueryExecutor {
         RowContext.SchemaLayout checkLayout = new RowContext.SchemaLayout();
         checkLayout.addTable(meta.getTableName(), null, cols);
 
-        List<LocatedRow> candidates = fetchCandidates(meta, heap, layout, stmt.where(), evaluator);
-        int updatedCount = 0;
-        ReferentialWork refs = new ReferentialWork(tx, evaluator);
-
+        List<LocatedRow> candidates = fetchCandidates(meta, tx, layout, stmt.where(), evaluator);
+        // Phase 1: evaluate WHERE against the pre-statement snapshot, acquire row locks (following RC update chains / RR conflict check),
+        // and evaluate all SET expressions before any mutation is applied
+        List<PendingUpdate> planned = new ArrayList<>();
+        Set<RecordId> lockedTips = new HashSet<>();
         for (LocatedRow lr : candidates) {
             RowContext ctx = new RowContext(layout, lr.values);
             if (stmt.where() != null && !evaluator.evalBoolean(stmt.where(), ctx)) {
                 continue;
             }
-            Value[] newValues = Arrays.copyOf(lr.values, lr.values.length);
+            SeonDatabase.LockedRow locked = db.lockAndResolveForWrite(tx, meta, lr.rid);
+            if (locked == null || !lockedTips.add(locked.rid())) {
+                continue;
+            }
+            Value[] currentValues = locked.rid().equals(lr.rid)
+                    ? lr.values
+                    : RowCodec.decode(locked.rowBytes(), cols);
+            RowContext evalCtx = new RowContext(layout, currentValues);
+            if (!locked.rid().equals(lr.rid) && stmt.where() != null && !evaluator.evalBoolean(stmt.where(), evalCtx)) {
+                continue;
+            }
+            Value[] newValues = Arrays.copyOf(currentValues, currentValues.length);
             for (Statement.SetClause sc : stmt.assignments()) {
                 int colIdx = meta.getColumnIndex(sc.columnName());
                 if (colIdx < 0) {
@@ -848,19 +893,25 @@ public final class QueryExecutor {
                 ColumnDefinition col = cols.get(colIdx);
                 Value v = sc.value() instanceof Expr.DefaultExpr
                         ? resolveDefaultValue(col)
-                        : ColumnAssignment.assign(evaluator.eval(sc.value(), ctx), col);
+                        : ColumnAssignment.assign(evaluator.eval(sc.value(), evalCtx), col);
                 if (!col.isNullable() && v.isNull()) {
                     throw new SeonSqlException(SqlState.NOT_NULL_VIOLATION, "NULL not allowed for column: " + col.getName());
                 }
                 newValues[colIdx] = v;
             }
+            planned.add(new PendingUpdate(new LocatedRow(locked.rid(), locked.rowBytes(), currentValues), newValues));
+        }
 
+        // Phase 2: apply all validated updates and referential actions
+        int updatedCount = 0;
+        ReferentialWork refs = new ReferentialWork(tx, evaluator);
+        for (PendingUpdate pu : planned) {
+            LocatedRow lr = pu.row();
+            Value[] newValues = pu.newValues();
             validateChecks(meta, meta.getChecks(), new RowContext(checkLayout, newValues), evaluator);
-            validateForeignKeys(meta, newValues, lr.values, FkScope.OTHER_TABLES);
+            validateForeignKeys(meta, newValues, lr.values, FkScope.OTHER_TABLES, tx);
 
-            db.deleteFromIndexes(meta, lr.values, lr.rid);
-            RecordId newRid = heap.update(lr.rid, RowCodec.encode(newValues, cols));
-            db.insertIntoIndexes(meta, newValues, newRid);
+            RecordId newRid = db.updateRow(tx, meta, lr.rid, lr.rawBytes, newValues);
             refs.checkSelfReferenceAtEnd(meta, newRid, lr.values, newValues);
             refs.updated(meta, lr.values, newValues, newRid);
             updatedCount++;
@@ -871,26 +922,42 @@ public final class QueryExecutor {
     }
 
     private QueryResult executeDelete(Statement.DeleteStmt stmt, Transaction tx, List<Value> params) {
-        acquireDmlWriteLocks(tx, stmt.tableName(), true);
+        acquireDmlSharedTableLocks(tx, stmt.tableName(), true);
         TableMetadata meta = db.getCatalog().getTable(stmt.tableName());
-        TableHeap heap = db.getTableHeap(meta.getTableName());
         List<ColumnDefinition> cols = meta.getColumns();
         ExprEvaluator evaluator = new ExprEvaluator(this, tx, params);
 
         RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
         layout.addTable(meta.getTableName(), stmt.alias(), cols);
 
-        List<LocatedRow> candidates = fetchCandidates(meta, heap, layout, stmt.where(), evaluator);
-        int deletedCount = 0;
-        ReferentialWork refs = new ReferentialWork(tx, evaluator);
-
+        List<LocatedRow> candidates = fetchCandidates(meta, tx, layout, stmt.where(), evaluator);
+        // Phase 1: evaluate WHERE against the pre-statement snapshot and acquire row locks
+        List<LocatedRow> matched = new ArrayList<>();
+        Set<RecordId> lockedTips = new HashSet<>();
         for (LocatedRow lr : candidates) {
             RowContext ctx = new RowContext(layout, lr.values);
             if (stmt.where() != null && !evaluator.evalBoolean(stmt.where(), ctx)) {
                 continue;
             }
-            db.deleteFromIndexes(meta, lr.values, lr.rid);
-            heap.delete(lr.rid);
+            SeonDatabase.LockedRow locked = db.lockAndResolveForWrite(tx, meta, lr.rid);
+            if (locked == null || !lockedTips.add(locked.rid())) {
+                continue;
+            }
+            Value[] currentValues = locked.rid().equals(lr.rid)
+                    ? lr.values
+                    : RowCodec.decode(locked.rowBytes(), cols);
+            if (!locked.rid().equals(lr.rid) && stmt.where() != null
+                    && !evaluator.evalBoolean(stmt.where(), new RowContext(layout, currentValues))) {
+                continue;
+            }
+            matched.add(new LocatedRow(locked.rid(), locked.rowBytes(), currentValues));
+        }
+
+        // Phase 2: apply deletions and referential actions
+        int deletedCount = 0;
+        ReferentialWork refs = new ReferentialWork(tx, evaluator);
+        for (LocatedRow lr : matched) {
+            db.deleteRow(tx, meta, lr.rid, lr.rawBytes);
             refs.deleted(meta, lr.values, lr.rid);
             deletedCount++;
         }
@@ -983,19 +1050,19 @@ public final class QueryExecutor {
             for (Map<RecordId, List<RowChange>> tableSelfChecks : selfChecks.values()) {
                 for (List<RowChange> changes : tableSelfChecks.values()) {
                     for (RowChange c : changes) {
-                        validateForeignKeys(c.table(), c.newRow(), c.oldRow(), FkScope.SELF);
+                        validateForeignKeys(c.table(), c.newRow(), c.oldRow(), FkScope.SELF, tx);
                     }
                 }
             }
             Map<IncomingKey, Predicate<Value>> lookups = new HashMap<>();
             for (PendingCheck pc : checks) {
                 IncomingKey in = pc.in();
-                if (!lookups.computeIfAbsent(in, QueryExecutor.this::childKeyLookup).test(Value.coerce(pc.key(), in.childType()))) {
+                if (!lookups.computeIfAbsent(in, k -> childKeyLookup(k, tx)).test(Value.coerce(pc.key(), in.childType()))) {
                     continue;
                 }
                 String parentCol = pc.parent().getColumns().get(in.parentIdx()).getName();
                 if (!pc.isStrict()
-                        && existsValueInTable(pc.parent(), parentCol, in.parentIdx(), pc.key())) {
+                        && existsValueInTable(pc.parent(), parentCol, in.parentIdx(), pc.key(), tx, false)) {
                     continue;
                 }
                 throw new SeonSqlException(SqlState.FOREIGN_KEY_VIOLATION, pc.isDelete()
@@ -1023,7 +1090,7 @@ public final class QueryExecutor {
                 if (!in.isParentUnique()) {
                     if (parentKeys == null) {
                         parentKeys = new HashSet<>();
-                        for (TableHeap.HeapRow hr : db.getTableHeap(parent.getTableName()).scanAll()) {
+                        for (TableHeap.HeapRow hr : db.scanVisible(parent, tx.activeSnapshot())) {
                             Value v = RowCodec.decode(hr.data(), parent.getColumns())[in.parentIdx()];
                             if (!v.isNull()) {
                                 parentKeys.add(v);
@@ -1050,28 +1117,44 @@ public final class QueryExecutor {
                 return;
             }
             TableMetadata child = in.child();
-            db.acquireWriteLock(tx, child.getTableName());
-            TableHeap heap = db.getTableHeap(child.getTableName());
+            db.acquireStatementReadLock(tx, child.getTableName());
             List<ColumnDefinition> cols = child.getColumns();
             ColumnDefinition col = cols.get(in.childIdx());
             Map<RecordId, Set<Integer>> childCells = rewritten.computeIfAbsent(child.getTableName().toLowerCase(), k -> new HashMap<>());
-            for (TableHeap.HeapRow hr : heap.scanAll()) {
+            List<TableHeap.HeapRow> childRows;
+            Snapshot freshChildSnap = db.getTransactionManager().takeSnapshot(tx.getTxId());
+            try {
+                childRows = db.scanVisible(child, freshChildSnap);
+            } finally {
+                db.getTransactionManager().releaseSnapshot(freshChildSnap);
+            }
+            for (TableHeap.HeapRow hr : childRows) {
                 Value[] row = RowCodec.decode(hr.data(), cols);
                 Value key = row[in.childIdx()];
                 boolean isDelete = deletedKeys.contains(key);
                 if (key.isNull() || (!isDelete && !movedKeys.containsKey(key))) {
                     continue;
                 }
-                ForeignKeyDefinition.Action action = isDelete ? in.onDelete() : in.onUpdate();
-                if (isDelete && action == ForeignKeyDefinition.Action.CASCADE) {
-                    db.deleteFromIndexes(child, row, hr.rid());
-                    heap.delete(hr.rid());
-                    deleted(child, row, hr.rid());
+                SeonDatabase.LockedRow lockedChild = db.lockAndResolveForWrite(tx, child, hr.rid());
+                if (lockedChild == null) {
                     continue;
                 }
-                Set<Integer> cells = childCells.remove(hr.rid());
+                row = RowCodec.decode(lockedChild.rowBytes(), cols);
+                key = row[in.childIdx()];
+                isDelete = deletedKeys.contains(key);
+                if (key.isNull() || (!isDelete && !movedKeys.containsKey(key))) {
+                    continue;
+                }
+                RecordId childRid = lockedChild.rid();
+                ForeignKeyDefinition.Action action = isDelete ? in.onDelete() : in.onUpdate();
+                if (isDelete && action == ForeignKeyDefinition.Action.CASCADE) {
+                    db.deleteRow(tx, child, childRid, lockedChild.rowBytes());
+                    deleted(child, row, childRid);
+                    continue;
+                }
+                Set<Integer> cells = childCells.remove(childRid);
                 if (cells != null && cells.contains(in.childIdx())) {
-                    childCells.put(hr.rid(), cells);
+                    childCells.put(childRid, cells);
                     // a cell is rewritten once per statement, so the reference it kept must resolve at statement end
                     checks.add(new PendingCheck(parent, in, key, isDelete, false));
                     continue;
@@ -1087,16 +1170,14 @@ public final class QueryExecutor {
                             + " (ON " + (isDelete ? "DELETE " : "UPDATE ") + action.name().replace('_', ' ') + ")");
                 }
                 validateChecks(child, child.getChecks(), new RowContext(checkLayout(child), newRow), evaluator);
-                validateForeignKeys(child, newRow, row, FkScope.OTHER_TABLES);
+                validateForeignKeys(child, newRow, row, FkScope.OTHER_TABLES, tx);
                 if (!newRow[in.childIdx()].isNull() && newRow[in.childIdx()].compareTo(key) == 0) {
                     // SET DEFAULT kept the removed key, so the reference must still resolve at statement end
                     checks.add(new PendingCheck(parent, in, key, isDelete, false));
                 }
-                db.deleteFromIndexes(child, row, hr.rid());
-                RecordId newRid = heap.update(hr.rid(), RowCodec.encode(newRow, cols));
-                db.insertIntoIndexes(child, newRow, newRid);
+                RecordId newRid = db.updateRow(tx, child, childRid, lockedChild.rowBytes(), newRow);
                 Map<RecordId, List<RowChange>> tableSelfChecks = selfChecks.get(child.getTableName().toLowerCase());
-                List<RowChange> earlierChecks = tableSelfChecks == null ? null : tableSelfChecks.remove(hr.rid());
+                List<RowChange> earlierChecks = tableSelfChecks == null ? null : tableSelfChecks.remove(childRid);
                 if (earlierChecks != null) {
                     tableSelfChecks.put(newRid, earlierChecks);
                 }
@@ -1120,18 +1201,24 @@ public final class QueryExecutor {
     }
 
     /** @return membership test for the child FK column; an unindexed child is scanned once per statement */
-    private Predicate<Value> childKeyLookup(IncomingKey in) {
+    private Predicate<Value> childKeyLookup(IncomingKey in, Transaction tx) {
+        db.acquireStatementReadLock(tx, in.child().getTableName());
         boolean indexed = db.collectEffectiveIndexes(in.child()).stream()
                 .anyMatch(d -> d.getColumns().size() == 1 && d.getColumns().get(0).equalsIgnoreCase(in.childColumn()));
         if (indexed) {
-            return v -> existsValueInTable(in.child(), in.childColumn(), in.childIdx(), v);
+            return v -> existsValueInTable(in.child(), in.childColumn(), in.childIdx(), v, tx, false);
         }
         Set<Value> values = new HashSet<>();
-        for (TableHeap.HeapRow hr : db.getTableHeap(in.child().getTableName()).scanAll()) {
-            Value v = RowCodec.decode(hr.data(), in.child().getColumns())[in.childIdx()];
-            if (!v.isNull()) {
-                values.add(v);
+        Snapshot freshSnap = db.getTransactionManager().takeSnapshot(tx.getTxId());
+        try {
+            for (TableHeap.HeapRow hr : db.scanVisible(in.child(), freshSnap)) {
+                Value v = RowCodec.decode(hr.data(), in.child().getColumns())[in.childIdx()];
+                if (!v.isNull()) {
+                    values.add(v);
+                }
             }
+        } finally {
+            db.getTransactionManager().releaseSnapshot(freshSnap);
         }
         return values::contains;
     }
@@ -1154,8 +1241,7 @@ public final class QueryExecutor {
             boolean isExistsOnly
     ) {
         if (tx != null && !tx.isWriter() && needsWriter(stmt)) {
-            // waiting for the writer permit while holding table read locks could deadlock with the active writer
-            db.ensureWriter(tx);
+            db.ensureDmlWriter(tx);
         }
         ExprEvaluator evaluator = new ExprEvaluator(this, tx, params, boundary, subqueryCache);
 
@@ -1185,39 +1271,15 @@ public final class QueryExecutor {
             tableNamesToLock.add(jc.table().tableName());
         }
 
-        if (stmt.forUpdate()) {
-            for (String tn : tableNamesToLock) {
-                db.acquireWriteLock(tx, tn);
-            }
-        } else {
-            for (String tn : tableNamesToLock) {
-                db.acquireStatementReadLock(tx, tn);
-            }
+        // MVCC: both plain SELECT and SELECT FOR UPDATE take shared table locks (keeping DDL out);
+        // SELECT FOR UPDATE acquires row-level EXCLUSIVE locks on the matching rows below.
+        for (String tn : tableNamesToLock) {
+            db.acquireStatementReadLock(tx, tn);
         }
 
         TableMetadata baseMeta = db.getCatalog().getTable(stmt.from().tableName());
-        TableHeap baseHeap = db.getTableHeap(baseMeta.getTableName());
         RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
         layout.addTable(baseMeta.getTableName(), stmt.from().alias(), baseMeta.getColumns());
-
-        List<Value[]> workingRows;
-        if (stmt.joins().isEmpty()) {
-            List<LocatedRow> candidates = fetchCandidates(baseMeta, baseHeap, layout, stmt.where(), evaluator);
-            workingRows = new ArrayList<>(candidates.size());
-            for (LocatedRow lr : candidates) {
-                workingRows.add(lr.values);
-            }
-        } else {
-            List<TableHeap.HeapRow> baseScan = baseHeap.scanAll();
-            db.recordFullScan();
-            workingRows = new ArrayList<>(baseScan.size());
-            for (TableHeap.HeapRow hr : baseScan) {
-                workingRows.add(RowCodec.decode(hr.data(), baseMeta.getColumns()));
-            }
-            for (Statement.JoinClause jc : stmt.joins()) {
-                workingRows = executeJoin(layout, workingRows, jc, evaluator);
-            }
-        }
 
         boolean hasAggregate = !stmt.groupBy().isEmpty()
                 || stmt.having() != null
@@ -1225,12 +1287,61 @@ public final class QueryExecutor {
         // DISTINCT and ORDER BY never empty a non-empty result; aggregates, LIMIT and OFFSET can
         boolean isFirstMatchEnough = isExistsOnly && !hasAggregate && stmt.limit() == null && stmt.offset() == null;
         List<RowContext> filtered = new ArrayList<>();
-        for (Value[] rowVals : workingRows) {
-            RowContext ctx = new RowContext(layout, rowVals, boundary);
-            if (stmt.where() == null || evaluator.evalBoolean(stmt.where(), ctx)) {
+
+        if (stmt.joins().isEmpty()) {
+            List<LocatedRow> candidates = fetchCandidates(baseMeta, tx, layout, stmt.where(), evaluator);
+            Set<RecordId> lockedTips = stmt.forUpdate() ? new HashSet<>() : null;
+            for (LocatedRow lr : candidates) {
+                RowContext ctx = new RowContext(layout, lr.values, boundary);
+                if (stmt.where() != null && !evaluator.evalBoolean(stmt.where(), ctx)) {
+                    continue;
+                }
+                if (stmt.forUpdate()) {
+                    SeonDatabase.LockedRow locked = db.lockAndResolveForWrite(tx, baseMeta, lr.rid);
+                    if (locked == null || !lockedTips.add(locked.rid())) {
+                        continue;
+                    }
+                    Value[] latestVals = locked.rid().equals(lr.rid)
+                            ? lr.values
+                            : RowCodec.decode(locked.rowBytes(), baseMeta.getColumns());
+                    ctx = new RowContext(layout, latestVals, boundary);
+                    if (!locked.rid().equals(lr.rid) && stmt.where() != null && !evaluator.evalBoolean(stmt.where(), ctx)) {
+                        continue;
+                    }
+                }
                 filtered.add(ctx);
                 if (isFirstMatchEnough) {
                     break;
+                }
+            }
+        } else {
+            Snapshot snap = tx.activeSnapshot();
+            List<TableHeap.HeapRow> baseScan = db.scanVisible(baseMeta, snap);
+            db.recordFullScan();
+            List<Value[]> workingRows = new ArrayList<>(baseScan.size());
+            List<RecordId> baseRids = stmt.forUpdate() ? new ArrayList<>(baseScan.size()) : null;
+            for (TableHeap.HeapRow hr : baseScan) {
+                if (stmt.forUpdate()) {
+                    SeonDatabase.LockedRow locked = db.lockAndResolveForWrite(tx, baseMeta, hr.rid());
+                    if (locked == null) {
+                        continue;
+                    }
+                    workingRows.add(RowCodec.decode(locked.rowBytes(), baseMeta.getColumns()));
+                    baseRids.add(locked.rid());
+                } else {
+                    workingRows.add(RowCodec.decode(hr.data(), baseMeta.getColumns()));
+                }
+            }
+            for (Statement.JoinClause jc : stmt.joins()) {
+                workingRows = executeJoin(layout, workingRows, jc, evaluator, tx, stmt.forUpdate());
+            }
+            for (Value[] rowVals : workingRows) {
+                RowContext ctx = new RowContext(layout, rowVals, boundary);
+                if (stmt.where() == null || evaluator.evalBoolean(stmt.where(), ctx)) {
+                    filtered.add(ctx);
+                    if (isFirstMatchEnough) {
+                        break;
+                    }
                 }
             }
         }
@@ -1314,19 +1425,27 @@ public final class QueryExecutor {
             RowContext.SchemaLayout layout,
             List<Value[]> leftRows,
             Statement.JoinClause jc,
-            ExprEvaluator evaluator
+            ExprEvaluator evaluator,
+            Transaction tx,
+            boolean forUpdate
     ) {
         TableMetadata rightMeta = db.getCatalog().getTable(jc.table().tableName());
-        TableHeap rightHeap = db.getTableHeap(rightMeta.getTableName());
         List<ColumnDefinition> rightCols = rightMeta.getColumns();
         int leftWidth = layout.size();
         layout.addTable(rightMeta.getTableName(), jc.table().alias(), rightCols);
         int rightWidth = rightCols.size();
 
-        List<TableHeap.HeapRow> rightScan = rightHeap.scanAll();
+        List<TableHeap.HeapRow> rightScan = db.scanVisible(rightMeta, tx.activeSnapshot());
         List<Value[]> rightRows = new ArrayList<>(rightScan.size());
         for (TableHeap.HeapRow hr : rightScan) {
-            rightRows.add(RowCodec.decode(hr.data(), rightCols));
+            if (forUpdate) {
+                SeonDatabase.LockedRow locked = db.lockAndResolveForWrite(tx, rightMeta, hr.rid());
+                if (locked != null) {
+                    rightRows.add(RowCodec.decode(locked.rowBytes(), rightCols));
+                }
+            } else {
+                rightRows.add(RowCodec.decode(hr.data(), rightCols));
+            }
         }
 
         EquiJoinKeys equi = extractEquiJoinKeys(jc.onCondition(), layout, leftWidth);
@@ -1696,11 +1815,12 @@ public final class QueryExecutor {
     /** @param layout the single-table layout WHERE is evaluated against; decides which column refs are local */
     private List<LocatedRow> fetchCandidates(
             TableMetadata meta,
-            TableHeap heap,
+            Transaction tx,
             RowContext.SchemaLayout layout,
             Expr where,
             ExprEvaluator evaluator
     ) {
+        Snapshot snap = tx.activeSnapshot();
         if (where != null) {
             List<RecordId> indexRids = tryIndexLookup(meta, layout, where, evaluator);
             if (indexRids != null) {
@@ -1708,7 +1828,7 @@ public final class QueryExecutor {
                 List<LocatedRow> rows = new ArrayList<>(indexRids.size());
                 Set<RecordId> uniqueRids = new LinkedHashSet<>(indexRids);
                 for (RecordId rid : uniqueRids) {
-                    byte[] raw = heap.read(rid);
+                    byte[] raw = db.readVisible(meta, rid, snap);
                     if (raw != null) {
                         rows.add(new LocatedRow(rid, raw, RowCodec.decode(raw, meta.getColumns())));
                     }
@@ -1717,7 +1837,7 @@ public final class QueryExecutor {
             }
         }
         db.recordFullScan();
-        List<TableHeap.HeapRow> scan = heap.scanAll();
+        List<TableHeap.HeapRow> scan = db.scanVisible(meta, snap);
         List<LocatedRow> rows = new ArrayList<>(scan.size());
         for (TableHeap.HeapRow hr : scan) {
             rows.add(new LocatedRow(hr.rid(), hr.data(), RowCodec.decode(hr.data(), meta.getColumns())));
@@ -1965,7 +2085,7 @@ public final class QueryExecutor {
     }
 
     /** @param oldValues the row before an UPDATE (an unchanged FK value is not re-checked), null for INSERT */
-    private void validateForeignKeys(TableMetadata meta, Value[] rowValues, Value[] oldValues, FkScope scope) {
+    private void validateForeignKeys(TableMetadata meta, Value[] rowValues, Value[] oldValues, FkScope scope, Transaction tx) {
         for (ForeignKeyDefinition fk : meta.getForeignKeys()) {
             boolean selfRef = fk.getReferencedTable().equalsIgnoreCase(meta.getTableName());
             if (selfRef ? scope == FkScope.OTHER_TABLES : scope == FkScope.SELF) {
@@ -1986,6 +2106,7 @@ public final class QueryExecutor {
                 continue;
             }
             TableMetadata refMeta = db.getCatalog().getTable(fk.getReferencedTable());
+            db.acquireStatementReadLock(tx, refMeta.getTableName());
             String refColName = fk.getReferencedColumn();
             if (refColName == null || refColName.isEmpty()) {
                 refColName = refMeta.getPrimaryKeyColumns().isEmpty()
@@ -1997,7 +2118,7 @@ public final class QueryExecutor {
                 continue;
             }
             Value coercedRefVal = Value.coerce(fkVal, refMeta.getColumns().get(refColIdx).getType());
-            boolean found = existsValueInTable(refMeta, refColName, refColIdx, coercedRefVal);
+            boolean found = existsValueInTable(refMeta, refColName, refColIdx, coercedRefVal, tx, !selfRef);
             if (!found) {
                 throw new SeonSqlException(
                         SqlState.FOREIGN_KEY_VIOLATION,
@@ -2037,24 +2158,57 @@ public final class QueryExecutor {
         return result;
     }
 
-    private boolean existsValueInTable(TableMetadata meta, String colName, int colIdx, Value val) {
-        Map<String, BPlusTree> indexes = db.getIndexesForTable(meta.getTableName());
-        for (IndexDefinition def : db.collectEffectiveIndexes(meta)) {
-            if (def.getColumns().size() == 1 && def.getColumns().get(0).equalsIgnoreCase(colName)) {
-                BPlusTree tree = indexes.get(def.getName().toLowerCase());
-                if (tree != null) {
-                    return tree.containsKey(new IndexKey(val));
+    private boolean existsValueInTable(TableMetadata meta, String colName, int colIdx, Value val, Transaction tx, boolean lockShared) {
+        // Use a fresh latest snapshot so FK checks observe rows committed while waiting for row locks
+        Snapshot snap = db.getTransactionManager().takeSnapshot(tx.getTxId());
+        try {
+            Map<String, BPlusTree> indexes = db.getIndexesForTable(meta.getTableName());
+            for (IndexDefinition def : db.collectEffectiveIndexes(meta)) {
+                if (def.getColumns().size() == 1 && def.getColumns().get(0).equalsIgnoreCase(colName)) {
+                    BPlusTree tree = indexes.get(def.getName().toLowerCase());
+                    if (tree != null) {
+                        for (RecordId rid : tree.get(new IndexKey(val))) {
+                            byte[] raw = db.readVisible(meta, rid, snap);
+                            if (raw == null) {
+                                continue;
+                            }
+                            Value[] row = RowCodec.decode(raw, meta.getColumns());
+                            if (row[colIdx].isNull() || row[colIdx].compareTo(val) != 0) {
+                                continue;
+                            }
+                            if (lockShared) {
+                                db.acquireRowLock(tx, meta.getTableName(), rid, RowLockMode.SHARED);
+                                // Re-check latest committed state after acquiring SHARED row lock so concurrent parent DELETE cannot race
+                                var latest = db.getVersionStore().resolveLatestCommittedOrSelf(
+                                        meta.getTableName(), rid, tx.getTxId(), db.getTransactionManager());
+                                if (latest != null && latest.deleted()) {
+                                    continue;
+                                }
+                            }
+                            return true;
+                        }
+                        return false;
+                    }
                 }
             }
-        }
-        TableHeap heap = db.getTableHeap(meta.getTableName());
-        for (TableHeap.HeapRow hr : heap.scanAll()) {
-            Value[] row = RowCodec.decode(hr.data(), meta.getColumns());
-            if (!row[colIdx].isNull() && row[colIdx].compareTo(val) == 0) {
-                return true;
+            for (TableHeap.HeapRow hr : db.scanVisible(meta, snap)) {
+                Value[] row = RowCodec.decode(hr.data(), meta.getColumns());
+                if (!row[colIdx].isNull() && row[colIdx].compareTo(val) == 0) {
+                    if (lockShared) {
+                        db.acquireRowLock(tx, meta.getTableName(), hr.rid(), RowLockMode.SHARED);
+                        var latest = db.getVersionStore().resolveLatestCommittedOrSelf(
+                                meta.getTableName(), hr.rid(), tx.getTxId(), db.getTransactionManager());
+                        if (latest != null && latest.deleted()) {
+                            continue;
+                        }
+                    }
+                    return true;
+                }
             }
+            return false;
+        } finally {
+            db.getTransactionManager().releaseSnapshot(snap);
         }
-        return false;
     }
 
     private static int toIntIdentity(long nextId) {
@@ -2186,6 +2340,9 @@ public final class QueryExecutor {
     }
 
     private record LocatedRow(RecordId rid, byte[] rawBytes, Value[] values) {
+    }
+
+    private record PendingUpdate(LocatedRow row, Value[] newValues) {
     }
 
     private record EquiJoinKeys(int leftIndex, int rightIndex) {

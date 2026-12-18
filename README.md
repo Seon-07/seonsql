@@ -6,7 +6,7 @@ Java 21 기반 초경량 내장형 RDBMS 및 Embedded JDBC 드라이버.
 - **Embedded JDBC (`jdbc:seonsql:...`)**: 별도 DB 서버 설치 없이 애플리케이션 내부에서 바로 실행
 - **원격 접속 (`jdbc:seonsql:tcp://...`)**: 앱이 연 DB 를 TCP 로 열어 DataGrip 같은 도구에서 조회 (기본 꺼짐)
 - **JPA (Hibernate 7 / Spring Data JPA) 호환**: `@Entity`, `@GeneratedValue(IDENTITY)`, 연관관계, JPQL, `@Transactional` 지원
-- **안정적인 스토리지 엔진**: 4KB 슬롯 페이지(Compaction·오버플로우), Clock 버퍼풀, B+Tree 인덱스, WAL 크래시 복구
+- **안정적인 스토리지 엔진**: 4KB 슬롯 페이지(Compaction·오버플로우), Clock 버퍼풀, B+Tree 인덱스, MVCC 스냅샷 격리 + 행 단위 락 + 데드락 탐지, 논리 WAL / Group Commit 크래시 복구
 
 ## 요구 사항
 
@@ -29,7 +29,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.seonsql:seonsql:1.2.0'
+    implementation 'com.seonsql:seonsql:2.0.0'
 }
 ```
 
@@ -181,9 +181,9 @@ Hibernate 를 원격으로 붙일 때는 URL 끝에 `;mode=h2` 를 붙입니다.
 아래 순서는 DataGrip 화면에서 직접 확인한 것이 아닙니다. 메뉴 이름은 버전마다 다를 수 있으니 입력할 값 위주로 참고하세요.
 
 1. 앱을 `;server=true` 로 실행합니다.
-2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-1.2.0.jar` 를 넣은 뒤 클래스를 `com.seonsql.jdbc.SeonDriver` 로 고릅니다.
+2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-2.0.0.jar` 를 넣은 뒤 클래스를 `com.seonsql.jdbc.SeonDriver` 로 고릅니다.
 3. 그 드라이버로 데이터 소스를 만들고 위 표의 URL 과 서버 비밀번호를 넣습니다. `;mode=h2` 는 붙이지 않습니다(제품 이름이 H2 로 보임).
-4. 트랜잭션 모드는 **Auto** 를 권장합니다. 쓰기는 DB 전체에서 하나뿐이라, 수동 모드에서 커밋하지 않은 쓰기가 앱의 쓰기를 막습니다.
+4. 트랜잭션 모드는 **Auto** 를 권장합니다. 수동 모드에서 커밋하지 않은 쓰기 트랜잭션은 자신이 수정한 행의 락을 쥐고 남습니다.
 
 ### 원격 접속의 한계
 
@@ -256,11 +256,18 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 
 ## 동시성과 트랜잭션
 
-- **쓰기는 DB 전체에서 한 번에 하나**입니다. 쓰기 트랜잭션(INSERT/UPDATE/DELETE/DDL/`SELECT ... FOR UPDATE`)이 열려 있으면 다른 연결의 쓰기는 테이블이 달라도 기다립니다.
-- 기다림은 기본 10초이며, 넘으면 `SQLTransientException`(SQLState `55P03`)이 납니다. 실패한 문장만 원복되고 트랜잭션은 열린 채 남으므로 호출자가 커밋 또는 롤백을 정해야 합니다. `-Dseonsql.lockTimeoutMs=<밀리초>` 로 바꿀 수 있습니다.
-- 읽기는 쓰기 중이 아닌 테이블이면 바로 진행됩니다.
-- 실제 격리 수준은 `READ_COMMITTED` 입니다(읽기 락은 문장이 끝나면 풀림). `READ_UNCOMMITTED` 요청은 `READ_COMMITTED` 로 올려 적용하고, `REPEATABLE_READ` / `SERIALIZABLE` / `NONE` 요청은 `SQLFeatureNotSupportedException` 입니다.
-- 시퀀스(`NEXT VALUE FOR`, `nextval`)와 IDENTITY 값은 **롤백해도 되돌아가지 않습니다**(Hibernate pooled 최적화기의 ID 중복 방지). 비정상 종료 뒤에는 커밋되지 않은 트랜잭션에 나갔던 값이 다시 나올 수 있습니다.
+- **MVCC (비차단 읽기)**: 일반 `SELECT` 는 쓰기 트랜잭션에 막히지 않고 일관된 커밋 스냅샷을 즉시 읽습니다. 커밋되지 않은 변경(Dirty Read)은 절대 보이지 않습니다.
+- **행 단위 S/X 잠금 (`Row-Level Locking`)**: 서로 다른 테이블은 물론 **같은 테이블·같은 4KB 페이지의 서로 다른 행**도 동시에 `INSERT` / `UPDATE` / `DELETE` 할 수 있습니다. 같은 행을 수정하거나 `SELECT ... FOR UPDATE` 로 잠글 때만 해당 행의 락을 기다립니다.
+  - 외래키 자식 행 `INSERT` 는 부모 행에 공유(`SHARED`) 락을 잡아 동시 부모 `DELETE` 로 인한 고아 행을 방지합니다.
+  - DDL(`CREATE` / `ALTER` / `DROP`)과 체크포인트만 DB 배타 배리어를 사용합니다.
+- **데드락 즉시 탐지 (`40P01`)**: Wait-For Graph 사이클 탐지기가 2자/다자/S→X 승격 교착 상태를 즉시 감지해 `SQLTransactionRollbackException`(SQLState `40P01`)으로 한쪽을 중단시켜 락 타임아웃까지 기다리지 않습니다.
+- **락 대기 초과 (`55P03`)**: 기본 10초(`-Dseonsql.lockTimeoutMs=<밀리초>`)를 넘으면 `SQLTransientException`(SQLState `55P03`)이 납니다. 실패한 문장만 원복되고 트랜잭션은 열린 채 남습니다.
+- **격리 수준**:
+  - `READ_COMMITTED` (기본값): 문장별 MVCC 스냅샷. 동시 커밋된 행을 수정할 때는 최신 커밋 버전에 대해 `WHERE` 조건을 재평가(EvalPlanQual)해 Lost Update 를 방지합니다.
+  - `REPEATABLE_READ`: 트랜잭션 시작 스냅샷을 커밋까지 고정(Non-Repeatable Read / Phantom 차단). 스냅샷 이후 다른 트랜잭션이 커밋한 행을 수정하려 하면 `SQLTransactionRollbackException`(SQLState `40001`)이 발생합니다. 원격 TCP 연결에서도 동일하게 동작합니다.
+  - `READ_UNCOMMITTED` 요청은 `READ_COMMITTED` 로 올려 적용하고, `SERIALIZABLE` / `NONE` 요청은 `SQLFeatureNotSupportedException`(`0A000`)입니다.
+- **시퀀스 & IDENTITY**: 시퀀스(`NEXT VALUE FOR`, `nextval`)와 IDENTITY 값은 롤백해도 되돌아가지 않으며, 단독 `NEXT VALUE FOR` 도 WAL(`SEQUENCE_ADVANCE`)에 즉시 기록되어 비정상 종료 뒤에도 번호가 되감기지 않습니다.
+- **WAL Group Commit & MVCC GC**: 동시 커밋 트랜잭션들은 하나의 `fsync` 를 공유(Group Commit)하며, 어떤 활성 스냅샷도 참조하지 않는 과거 버전은 2단계 Epoch 기반 MVCC GC 가 안전하게 회수합니다.
 - Savepoint 는 지원하지 않습니다. autocommit 상태의 배치는 항목마다 커밋되므로, 배치를 한꺼번에 반영하려면 트랜잭션 안에서 실행하세요.
 
 ## 데이터 검사 규칙
@@ -298,7 +305,7 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 - Hibernate 에서 중복 키는 `ConstraintViolationException`(SQLState `23505`)이지만 `getKind()` 는 `OTHER` 이고, 락 대기 초과(`55P03`)는 `GenericJDBCException` 으로 나옵니다. SQLState 로 구분하세요.
 - 복합 외래키(`FOREIGN KEY (a, b)`)는 `0A000` 으로 거부합니다.
 - 두 테이블이 서로를 `ON UPDATE CASCADE` 로 참조하면 `23503` 이 날 수 있습니다. 연쇄 동작의 자식 행 탐색은 인덱스를 쓰지 않습니다.
-- 다중 행을 돌려주는 스칼라 서브쿼리는 첫 행을 씁니다(`21000` 미발생). `UPDATE` / `DELETE` 안의 서브쿼리는 문장 시작 시점의 스냅샷이 아닙니다.
+- 다중 행을 돌려주는 스칼라 서브쿼리는 첫 행을 씁니다(`21000` 미발생). `UPDATE` / `DELETE` 안의 자기 참조 서브쿼리는 2단계 실행으로 문장 시작 스냅샷 기준으로 평가됩니다.
 - 오버플로 페이지 체인은 회수되지 않고, B+Tree 인덱스는 메모리에만 있어 열 때 다시 만듭니다.
 
 ## 스토리지 엔진 구조
@@ -308,5 +315,6 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 | **Storage** | 4KB `SlottedPage`, 슬롯 재사용 & 자동 Compaction, 4KB 초과 레코드용 `OverflowPage` 체인 |
 | **Buffer Pool** | Clock 페이지 교체 알고리즘 기반 버퍼풀 |
 | **Index** | `BPlusTree` 기반 PK / Unique / 보조 인덱스 (단건·범위·`IN` 탐색 가속) |
-| **Durability** | CRC32 체크섬 WAL + `fsync` 커밋 + 비정상 종료 시 자동 복구, 페이지 원본 기반 롤백 |
+| **Concurrency** | Out-of-place MVCC (`MvccVersionStore`, `Snapshot`), 행 단위 S/X 락 + Wait-For Graph 데드락 탐지 (`40P01`), 2단계 Epoch MVCC GC |
+| **Durability** | CRC32 체크섬 논리/물리 WAL + WAL Group Commit (`fsync`) + 비정상 종료 시 4-Pass 자동 복구 |
 | **Catalog** | 임시 파일 `fsync` 후 원자적 교체 + 폴더 `fsync` (형식 v2) |

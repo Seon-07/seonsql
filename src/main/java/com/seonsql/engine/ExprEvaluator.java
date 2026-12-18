@@ -777,7 +777,7 @@ public final class ExprEvaluator {
                 yield isFormat ? Value.ofVarchar(DateFunctions.format(at, args.get(1).asString()))
                         : Value.ofTimestamp(Timestamp.valueOf(DateFunctions.truncate(args.get(0).asString(), at)));
             }
-            case "VERSION" -> Value.ofVarchar("SeonSQL 1.2.0");
+            case "VERSION" -> Value.ofVarchar("SeonSQL 2.0.0");
             default -> throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unknown function: " + name);
         };
     }

@@ -39,6 +39,8 @@ public enum SqlState {
     INVALID_AUTHORIZATION("28000", "Invalid or missing license key"),
     INVALID_PASSWORD("28P01", "Invalid password"),
     INVALID_TRANSACTION_STATE("25000", "Invalid transaction state"),
+    SERIALIZATION_FAILURE("40001", "Could not serialize access due to concurrent update"),
+    DEADLOCK_DETECTED("40P01", "Deadlock detected"),
     LOCK_TIMEOUT("55P03", "Lock wait timeout"),
     OBJECT_NOT_IN_PREREQUISITE_STATE("55000", "Object not in prerequisite state"),
     DATABASE_IN_USE("55006", "Database is in use"),

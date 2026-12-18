@@ -105,6 +105,10 @@ public final class TableMetadata {
         }
     }
 
+    public synchronized void removePageId(int pageId) {
+        pageIds.remove(Integer.valueOf(pageId));
+    }
+
     public List<ForeignKeyDefinition> getForeignKeys() {
         return foreignKeys;
     }
@@ -202,6 +206,13 @@ public final class TableMetadata {
     public synchronized void advanceAutoIncrement(long value) {
         if (value > autoIncrementCounter) {
             autoIncrementCounter = value;
+        }
+    }
+
+    /** Restores autoIncrementCounter only if no later transaction has advanced it further. */
+    public synchronized void rollbackAutoIncrementIfMatches(long expectedCurrent, long previous) {
+        if (autoIncrementCounter == expectedCurrent) {
+            autoIncrementCounter = previous;
         }
     }
 }

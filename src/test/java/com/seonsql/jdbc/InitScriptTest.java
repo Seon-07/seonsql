@@ -313,7 +313,7 @@ class InitScriptTest {
         Path copy = write("copy.sql", classpathV1());
         try (Connection writer = connect(plainUrl); Statement st = writer.createStatement()) {
             writer.setAutoCommit(false);
-            st.executeUpdate("UPDATE " + HISTORY + " SET script = script");
+            st.execute("ALTER TABLE " + HISTORY + " ADD COLUMN tmp_lock INT");
             FutureTask<Void> other = startBlocked(() -> connectAndClose(plainUrl + ";init=file:" + copy),
                     LockManager.class, "acquire");
 

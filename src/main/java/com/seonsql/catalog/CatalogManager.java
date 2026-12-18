@@ -103,12 +103,28 @@ public final class CatalogManager {
         }
     }
 
+    public record SequenceAdvance(long value, long newNextValue, long incrementBy) {
+    }
+
     public synchronized long nextSequenceValue(String name) {
+        return advanceSequence(name).value();
+    }
+
+    public synchronized SequenceAdvance advanceSequence(String name) {
         SequenceMetadata seq = sequences.get(name.toLowerCase());
         if (seq == null) {
             throw new SeonSqlException(SqlState.TABLE_NOT_FOUND, "Sequence not found: " + name);
         }
-        return seq.nextVal();
+        long val = seq.nextVal();
+        return new SequenceAdvance(val, seq.currentNextValue(), seq.getIncrementBy());
+    }
+
+    /** Replays a WAL SEQUENCE_ADVANCE record if the sequence still exists with the same increment direction. */
+    public synchronized void replaySequenceAdvance(String name, long newNextValue, long incrementBy) {
+        SequenceMetadata seq = sequences.get(name.toLowerCase());
+        if (seq != null && seq.getIncrementBy() == incrementBy) {
+            seq.advanceTo(newNextValue);
+        }
     }
 
     public synchronized boolean hasSequence(String name) {

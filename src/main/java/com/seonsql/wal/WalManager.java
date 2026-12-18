@@ -22,9 +22,11 @@ public final class WalManager implements AutoCloseable {
     private final Path walPath;
     private final RandomAccessFile file;
     private final FileChannel channel;
+    private final Object appendLock = new Object();
+    private final Object syncLock = new Object();
     private final AtomicLong lsnCounter = new AtomicLong(0);
-    private long writtenSize;
-    private long syncedSize;
+    private volatile long writtenSize;
+    private volatile long syncedSize;
     private volatile boolean broken;
 
     public WalManager(Path walPath) {
@@ -60,86 +62,123 @@ public final class WalManager implements AutoCloseable {
 
     /**
      * Appends one record; a partially written frame is cut off again so later records stay readable.
+     * Supports group commit: appendLock and syncLock are separated so concurrent commits share one fsync.
      * @throws SeonSqlException DATABASE_POISONED when the file could not be repaired or forced
      */
-    public synchronized long append(long txId, WalRecordType type, int pageId, byte[] payload, boolean sync) {
-        long lsn = lsnCounter.incrementAndGet();
-        if (channel == null) {
-            return lsn;
-        }
-        if (broken) {
-            throw brokenError(null);
-        }
-        byte[] data = payload == null ? new byte[0] : payload;
-        int bodyLen = FIXED_BODY_HEADER + data.length;
-        ByteBuffer body = ByteBuffer.allocate(bodyLen);
-        body.putLong(lsn);
-        body.putLong(txId);
-        body.put(type.getCode());
-        body.putInt(pageId);
-        body.put(data);
-        byte[] bodyBytes = body.array();
+    public long append(long txId, WalRecordType type, int pageId, byte[] payload, boolean sync) {
+        return appendInternal(txId, type, pageId, payload, sync, null);
+    }
 
-        CRC32 crc = new CRC32();
-        crc.update(bodyBytes);
-        long checksum = crc.getValue();
+    /** Appends one record without syncing and returns the WAL end offset covering this record. */
+    public long appendNoSyncAndGetPos(long txId, WalRecordType type, int pageId, byte[] payload) {
+        long[] endPos = new long[1];
+        appendInternal(txId, type, pageId, payload, false, endPos);
+        return endPos[0];
+    }
 
-        byte[] frame = ByteBuffer.allocate(4 + bodyLen + 8).putInt(bodyLen).put(bodyBytes).putLong(checksum).array();
-
-        Fault fault = FAULT_FOR_TEST.get();
-        if (fault == null || fault.type() != type || !FAULT_FOR_TEST.compareAndSet(fault, null)) {
-            fault = null;
-        }
-        boolean tornWrite = fault != null && fault.kind() != FaultKind.FORCE_FAILURE;
-        try {
-            file.seek(writtenSize);
-            file.write(frame, 0, tornWrite ? frame.length / 2 : frame.length);
-            if (tornWrite) {
-                throw new IOException("Injected torn WAL write");
-            }
-            writtenSize += frame.length;
-        } catch (IOException e) {
-            try {
-                if (fault != null && fault.kind() == FaultKind.TORN_WRITE_UNREPAIRABLE) {
-                    throw new IOException("Injected WAL repair failure");
+    private long appendInternal(long txId, WalRecordType type, int pageId, byte[] payload, boolean sync, long[] outEndPos) {
+        long lsn;
+        long recordEndPos;
+        boolean injectedForceFailure;
+        synchronized (appendLock) {
+            lsn = lsnCounter.incrementAndGet();
+            if (channel == null) {
+                if (outEndPos != null) {
+                    outEndPos[0] = 0L;
                 }
-                file.setLength(writtenSize);
-            } catch (IOException repairFailure) {
-                broken = true;
-                e.addSuppressed(repairFailure);
-                throw brokenError(e);
+                return lsn;
             }
-            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to write WAL record", e);
+            if (broken) {
+                throw brokenError(null);
+            }
+            byte[] data = payload == null ? new byte[0] : payload;
+            int bodyLen = FIXED_BODY_HEADER + data.length;
+            ByteBuffer body = ByteBuffer.allocate(bodyLen);
+            body.putLong(lsn);
+            body.putLong(txId);
+            body.put(type.getCode());
+            body.putInt(pageId);
+            body.put(data);
+            byte[] bodyBytes = body.array();
+
+            CRC32 crc = new CRC32();
+            crc.update(bodyBytes);
+            long checksum = crc.getValue();
+
+            byte[] frame = ByteBuffer.allocate(4 + bodyLen + 8).putInt(bodyLen).put(bodyBytes).putLong(checksum).array();
+
+            Fault fault = FAULT_FOR_TEST.get();
+            if (fault == null || fault.type() != type || !FAULT_FOR_TEST.compareAndSet(fault, null)) {
+                fault = null;
+            }
+            boolean tornWrite = fault != null && fault.kind() != FaultKind.FORCE_FAILURE;
+            injectedForceFailure = fault != null && fault.kind() == FaultKind.FORCE_FAILURE;
+            try {
+                file.seek(writtenSize);
+                file.write(frame, 0, tornWrite ? frame.length / 2 : frame.length);
+                if (tornWrite) {
+                    throw new IOException("Injected torn WAL write");
+                }
+                writtenSize += frame.length;
+                recordEndPos = writtenSize;
+            } catch (IOException e) {
+                try {
+                    if (fault != null && fault.kind() == FaultKind.TORN_WRITE_UNREPAIRABLE) {
+                        throw new IOException("Injected WAL repair failure");
+                    }
+                    file.setLength(writtenSize);
+                } catch (IOException repairFailure) {
+                    broken = true;
+                    e.addSuppressed(repairFailure);
+                    throw brokenError(e);
+                }
+                throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to write WAL record", e);
+            }
+        }
+        if (outEndPos != null) {
+            outEndPos[0] = recordEndPos;
         }
         if (sync) {
-            force(fault != null && fault.kind() == FaultKind.FORCE_FAILURE);
+            syncToInternal(recordEndPos, injectedForceFailure);
         }
         return lsn;
     }
 
     /** Forces appended but not yet durable records to disk; no-op when everything is already synced. */
-    public synchronized void sync() {
+    public void sync() {
         syncTo(writtenSize);
     }
 
-    /** Makes the WAL durable at least up to the given size; no-op when that prefix is already synced. */
-    public synchronized void syncTo(long size) {
-        if (channel == null || size <= syncedSize) {
-            return;
-        }
-        if (broken) {
-            throw brokenError(null);
-        }
-        force(false);
+    /** Makes the WAL durable at least up to the given size; concurrent callers share one fsync (group commit). */
+    public void syncTo(long size) {
+        syncToInternal(size, false);
     }
 
-    private void force(boolean injectedFailure) {
+    private void syncToInternal(long size, boolean injectedFailure) {
+        if (channel == null) {
+            return;
+        }
+        synchronized (syncLock) {
+            if (broken) {
+                throw brokenError(null);
+            }
+            if (!injectedFailure && size <= syncedSize) {
+                return;
+            }
+            long target = writtenSize;
+            force(injectedFailure, target);
+        }
+    }
+
+    private void force(boolean injectedFailure, long targetSyncedSize) {
         try {
             if (injectedFailure) {
                 throw new IOException("Injected WAL force failure");
             }
             fsync();
-            syncedSize = writtenSize;
+            if (targetSyncedSize > syncedSize) {
+                syncedSize = targetSyncedSize;
+            }
         } catch (IOException e) {
             // after a failed fsync the kernel may have dropped the dirty pages, so a later fsync proves nothing
             broken = true;
@@ -151,20 +190,24 @@ public final class WalManager implements AutoCloseable {
         return new SeonSqlException(SqlState.DATABASE_POISONED, "WAL " + walPath + " failed an I/O operation; reopen required", cause);
     }
 
-    public synchronized long size() {
+    public long size() {
         return writtenSize;
     }
 
     /** Drops every byte appended after the last force, as a power loss would. */
-    public synchronized void truncateToSyncedForTest() {
-        if (channel == null || !channel.isOpen()) {
-            return;
-        }
-        try {
-            file.setLength(syncedSize);
-            writtenSize = syncedSize;
-        } catch (IOException e) {
-            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to truncate WAL", e);
+    public void truncateToSyncedForTest() {
+        synchronized (appendLock) {
+            synchronized (syncLock) {
+                if (channel == null || !channel.isOpen()) {
+                    return;
+                }
+                try {
+                    file.setLength(syncedSize);
+                    writtenSize = syncedSize;
+                } catch (IOException e) {
+                    throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to truncate WAL", e);
+                }
+            }
         }
     }
 
@@ -177,7 +220,15 @@ public final class WalManager implements AutoCloseable {
         FAULT_FOR_TEST.set(null);
     }
 
-    public synchronized List<WalRecord> readRecordsSinceLastCheckpoint() {
+    public List<WalRecord> readRecordsSinceLastCheckpoint() {
+        synchronized (appendLock) {
+            synchronized (syncLock) {
+                return readRecordsSinceLastCheckpointLocked();
+            }
+        }
+    }
+
+    private List<WalRecord> readRecordsSinceLastCheckpointLocked() {
         List<WalRecord> all = new ArrayList<>();
         if (channel == null) {
             return all;
@@ -243,22 +294,26 @@ public final class WalManager implements AutoCloseable {
         }
     }
 
-    public synchronized void truncate() {
-        if (channel == null) {
-            return;
-        }
-        if (broken) {
-            throw brokenError(null);
-        }
-        try {
-            file.setLength(0);
-            fsync();
-            writtenSize = 0;
-            syncedSize = 0;
-        } catch (IOException e) {
-            // file length and the tracked sizes no longer agree, so the next append could leave a hole
-            broken = true;
-            throw brokenError(e);
+    public void truncate() {
+        synchronized (appendLock) {
+            synchronized (syncLock) {
+                if (channel == null) {
+                    return;
+                }
+                if (broken) {
+                    throw brokenError(null);
+                }
+                try {
+                    file.setLength(0);
+                    fsync();
+                    writtenSize = 0;
+                    syncedSize = 0;
+                } catch (IOException e) {
+                    // file length and the tracked sizes no longer agree, so the next append could leave a hole
+                    broken = true;
+                    throw brokenError(e);
+                }
+            }
         }
     }
 
@@ -289,20 +344,24 @@ public final class WalManager implements AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
-        if (channel == null) {
-            return;
-        }
-        try {
-            if (channel.isOpen()) {
-                if (!broken) {
-                    fsync();
+    public void close() {
+        synchronized (appendLock) {
+            synchronized (syncLock) {
+                if (channel == null) {
+                    return;
                 }
-                channel.close();
+                try {
+                    if (channel.isOpen()) {
+                        if (!broken) {
+                            fsync();
+                        }
+                        channel.close();
+                    }
+                    file.close();
+                } catch (IOException e) {
+                    throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to close WAL", e);
+                }
             }
-            file.close();
-        } catch (IOException e) {
-            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to close WAL", e);
         }
     }
 

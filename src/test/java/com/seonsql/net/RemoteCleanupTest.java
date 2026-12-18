@@ -116,8 +116,9 @@ class RemoteCleanupTest {
 
                 // when
                 long start = System.nanoTime();
-                st.executeUpdate("INSERT INTO t VALUES (2)");
+                st.execute("CREATE TABLE t2 (id INT)");
                 long waitedMs = elapsedMs(start);
+                st.executeUpdate("INSERT INTO t VALUES (2)");
 
                 // then
                 assertTrue(waitedMs < 5_000, "waited " + waitedMs + " ms");
@@ -163,7 +164,7 @@ class RemoteCleanupTest {
             holder.setAutoCommit(false);
             holder.createStatement().execute("INSERT INTO t VALUES (2)");
             CompletableFuture<SQLException> waiting = CompletableFuture.supplyAsync(() -> assertThrows(SQLException.class,
-                    () -> waiter.createStatement().execute("INSERT INTO t VALUES (3)")));
+                    () -> waiter.createStatement().execute("CREATE TABLE other (id INT)")));
             while (Thread.getAllStackTraces().values().stream().flatMap(Arrays::stream)
                     .noneMatch(frame -> "acquireWriterPermit".equals(frame.getMethodName()))) {
                 Thread.sleep(10);
@@ -182,8 +183,12 @@ class RemoteCleanupTest {
         }
         assertEquals(0, Files.size(dir.resolve("closing.wal")));
         try (Connection again = TestDb.connect(url)) {
-            // the waiting autocommit statement got the writer lock once the holder was rolled back
-            assertEquals("1 3", ids(again));
+            // the waiting autocommit statement got the exclusive barrier once the holder was rolled back
+            assertEquals("1", ids(again));
+            try (Statement st = again.createStatement(); ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM other")) {
+                assertTrue(rs.next());
+                assertEquals(0, rs.getInt(1));
+            }
         }
     }
 }

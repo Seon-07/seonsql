@@ -7,6 +7,7 @@ import com.seonsql.storage.RecordId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Predicate;
 
 public final class BPlusTree {
     private static final int DEFAULT_ORDER = 64;
@@ -54,7 +55,7 @@ public final class BPlusTree {
     }
 
     public synchronized void insert(IndexKey key, RecordId rid) {
-        SplitResult split = insertInternal(root, key, rid);
+        SplitResult split = insertInternal(root, key, rid, true, false);
         if (split != null) {
             InternalNode newRoot = new InternalNode();
             newRoot.keys.add(split.promotedKey);
@@ -62,6 +63,38 @@ public final class BPlusTree {
             newRoot.children.add(split.rightNode);
             root = newRoot;
         }
+    }
+
+    /** Inserts (key, rid) without uniqueness rejection (used for MVCC non-unique indexes or after MVCC uniqueness checks). */
+    public synchronized void insertUnchecked(IndexKey key, RecordId rid) {
+        SplitResult split = insertInternal(root, key, rid, false, true);
+        if (split != null) {
+            InternalNode newRoot = new InternalNode();
+            newRoot.keys.add(split.promotedKey);
+            newRoot.children.add(root);
+            newRoot.children.add(split.rightNode);
+            root = newRoot;
+        }
+    }
+
+    /**
+     * Atomically checks for any conflicting RID in the unique key bucket and inserts (key, rid) only when none exists.
+     * @return null if inserted, or the first conflicting RecordId found in the bucket (leaving the tree unchanged)
+     */
+    public synchronized RecordId insertUniqueChecking(IndexKey key, RecordId rid, Predicate<RecordId> isConflict) {
+        if (unique && !key.hasNull()) {
+            LeafNode leaf = findLeaf(key);
+            int idx = Collections.binarySearch(leaf.keys, key);
+            if (idx >= 0) {
+                for (RecordId existing : leaf.values.get(idx)) {
+                    if (!existing.equals(rid) && isConflict.test(existing)) {
+                        return existing;
+                    }
+                }
+            }
+        }
+        insertUnchecked(key, rid);
+        return null;
     }
 
     public synchronized boolean delete(IndexKey key, RecordId rid) {
@@ -142,16 +175,21 @@ public final class BPlusTree {
         return lo;
     }
 
-    private SplitResult insertInternal(Node node, IndexKey key, RecordId rid) {
+    private SplitResult insertInternal(Node node, IndexKey key, RecordId rid, boolean enforceUnique, boolean prepend) {
         if (node instanceof LeafNode leaf) {
             int idx = Collections.binarySearch(leaf.keys, key);
             if (idx >= 0) {
                 List<RecordId> bucket = leaf.values.get(idx);
-                if (unique && !key.hasNull() && !bucket.isEmpty()) {
+                if (enforceUnique && unique && !key.hasNull() && !bucket.isEmpty()) {
                     throw new SeonSqlException(SqlState.UNIQUE_VIOLATION, "Duplicate key value: " + key);
                 }
                 if (!bucket.contains(rid)) {
-                    bucket.add(rid);
+                    if (prepend) {
+                        // newest RID first so live versions are probed ahead of older MVCC versions awaiting GC
+                        bucket.add(0, rid);
+                    } else {
+                        bucket.add(rid);
+                    }
                     entryCount++;
                 }
                 return null;
@@ -170,7 +208,7 @@ public final class BPlusTree {
 
         InternalNode internal = (InternalNode) node;
         int childIdx = findChildIndex(internal.keys, key);
-        SplitResult childSplit = insertInternal(internal.children.get(childIdx), key, rid);
+        SplitResult childSplit = insertInternal(internal.children.get(childIdx), key, rid, enforceUnique, prepend);
         if (childSplit == null) {
             return null;
         }

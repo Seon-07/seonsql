@@ -463,7 +463,7 @@ class RemoteDriverTest {
         // when
         long start = System.nanoTime();
         SQLException lost = assertThrows(SQLNonTransientConnectionException.class,
-                () -> run(remote, "INSERT INTO t VALUES (2)"));
+                () -> run(remote, "CREATE TABLE other (id INT)"));
         long elapsedMs = (System.nanoTime() - start) / 1_000_000;
         // the late answer of the INSERT must not be taken for the answer of a later call
         embedded.rollback();
@@ -485,7 +485,7 @@ class RemoteDriverTest {
         embedded.setAutoCommit(false);
         run(embedded, "INSERT INTO t VALUES (1)");
         CompletableFuture<SQLException> blocked = CompletableFuture.supplyAsync(() ->
-                assertThrows(SQLException.class, () -> run(remote, "INSERT INTO t VALUES (2)")));
+                assertThrows(SQLException.class, () -> run(remote, "CREATE TABLE other (id INT)")));
         Thread.sleep(300);
 
         // when
@@ -512,7 +512,7 @@ class RemoteDriverTest {
         embedded.setAutoCommit(false);
         run(embedded, "INSERT INTO t VALUES (1)");
         CompletableFuture<SQLException> blocked = CompletableFuture.supplyAsync(() ->
-                assertThrows(SQLException.class, () -> run(remote, "INSERT INTO t VALUES (2)")));
+                assertThrows(SQLException.class, () -> run(remote, "CREATE TABLE other (id INT)")));
         while (Thread.getAllStackTraces().values().stream().flatMap(Arrays::stream)
                 .noneMatch(frame -> "acquireWriterPermit".equals(frame.getMethodName()))) {
             Thread.sleep(10);

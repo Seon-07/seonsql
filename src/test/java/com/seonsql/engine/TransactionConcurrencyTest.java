@@ -49,7 +49,7 @@ class TransactionConcurrencyTest {
     }
 
     @Test
-    @DisplayName("A reader of the written table waits, a reader of another table does not, and a commit from another thread releases it")
+    @DisplayName("Plain SELECT reads the MVCC snapshot without waiting, while FOR UPDATE waits until a commit from another thread releases the row lock")
     void readerWaitsForWriterCommittedFromAnotherThread() throws Exception {
         // given
         SeonDatabase db = open(null, 5000);
@@ -62,46 +62,53 @@ class TransactionConcurrencyTest {
 
         // when
         List<String> otherTable = pool.submit(() -> rows(db, "SELECT v FROM t2")).get(1, TimeUnit.SECONDS);
-        AtomicReference<Thread> readerThread = new AtomicReference<>();
-        Future<List<String>> blockedReader = pool.submit(() -> {
-            readerThread.set(Thread.currentThread());
-            return rows(db, "SELECT v FROM t1 WHERE id = 1");
+        List<String> snapshotRead = pool.submit(() -> rows(db, "SELECT v FROM t1 WHERE id = 1")).get(1, TimeUnit.SECONDS);
+        AtomicReference<Thread> lockerThread = new AtomicReference<>();
+        Future<List<String>> blockedLocker = pool.submit(() -> {
+            lockerThread.set(Thread.currentThread());
+            return rows(db, "SELECT v FROM t1 WHERE id = 1 FOR UPDATE");
         });
-        awaitBlocked(readerThread);
-        boolean readerFinishedEarly = blockedReader.isDone();
+        awaitBlocked(lockerThread);
+        boolean lockerFinishedEarly = blockedLocker.isDone();
         db.commit(writer);
 
         // then
         assertEquals(List.of("20"), otherTable);
-        assertFalse(readerFinishedEarly, "reader must wait while the writer holds t1");
-        assertEquals(List.of("11"), blockedReader.get(5, TimeUnit.SECONDS));
+        assertEquals(List.of("10"), snapshotRead);
+        assertFalse(lockerFinishedEarly, "FOR UPDATE must wait while the writer holds the row lock");
+        assertEquals(List.of("11"), blockedLocker.get(5, TimeUnit.SECONDS));
     }
 
     @Test
-    @DisplayName("A second writer on a different table fails with LOCK_TIMEOUT while the first writer is active")
+    @DisplayName("Concurrent writers on different tables proceed without blocking, while a conflicting row lock fails with LOCK_TIMEOUT")
     void secondWriterGetsLockTimeout() throws Exception {
         // given
         SeonDatabase db = open(null, 300);
         autocommit(db, "CREATE TABLE t1 (id INT PRIMARY KEY, v INT)");
         autocommit(db, "CREATE TABLE t2 (id INT PRIMARY KEY, v INT)");
+        autocommit(db, "INSERT INTO t1 (id, v) VALUES (1, 1)");
         Transaction first = db.beginTransaction();
-        exec(db, first, "INSERT INTO t1 (id, v) VALUES (1, 1)");
+        exec(db, first, "UPDATE t1 SET v = 10 WHERE id = 1");
 
         // when
-        Future<QueryResult> second = pool.submit(() -> autocommit(db, "INSERT INTO t2 (id, v) VALUES (1, 2)"));
-        ExecutionException failure = assertThrows(ExecutionException.class, () -> second.get(5, TimeUnit.SECONDS));
+        int otherTableCount = pool.submit(() -> autocommit(db, "INSERT INTO t2 (id, v) VALUES (1, 2)").getUpdateCount())
+                .get(5, TimeUnit.SECONDS);
+        Future<QueryResult> conflicting = pool.submit(() -> autocommit(db, "UPDATE t1 SET v = 20 WHERE id = 1"));
+        ExecutionException failure = assertThrows(ExecutionException.class, () -> conflicting.get(5, TimeUnit.SECONDS));
         db.commit(first);
 
         // then
+        assertEquals(1, otherTableCount);
         SeonSqlException cause = assertInstanceOf(SeonSqlException.class, failure.getCause());
         assertEquals(SqlState.LOCK_TIMEOUT, cause.getSqlState());
         assertEquals("55P03", cause.toSQLException().getSQLState());
-        assertEquals(1, autocommit(db, "INSERT INTO t2 (id, v) VALUES (1, 2)").getUpdateCount());
-        assertEquals(List.of("1:1"), rows(db, "SELECT id, v FROM t1"));
+        assertEquals(1, autocommit(db, "UPDATE t1 SET v = 20 WHERE id = 1").getUpdateCount());
+        assertEquals(List.of("1:20"), rows(db, "SELECT id, v FROM t1"));
+        assertEquals(List.of("1:2"), rows(db, "SELECT id, v FROM t2"));
     }
 
     @Test
-    @DisplayName("A reader blocked by an active writer fails with LOCK_TIMEOUT and reads the committed value afterwards")
+    @DisplayName("Plain SELECT sees the pre-image without blocking, while SELECT FOR UPDATE times out with LOCK_TIMEOUT and reads the committed value afterwards")
     void readerTimesOutWhileWriterHoldsTable() throws Exception {
         // given
         SeonDatabase db = open(null, 300);
@@ -111,7 +118,8 @@ class TransactionConcurrencyTest {
         exec(db, writer, "UPDATE t SET v = 2 WHERE id = 1");
 
         // when
-        Future<List<String>> reader = pool.submit(() -> rows(db, "SELECT v FROM t"));
+        assertEquals(List.of("1"), pool.submit(() -> rows(db, "SELECT v FROM t")).get(1, TimeUnit.SECONDS));
+        Future<List<String>> reader = pool.submit(() -> rows(db, "SELECT v FROM t FOR UPDATE"));
         ExecutionException failure = assertThrows(ExecutionException.class, () -> reader.get(5, TimeUnit.SECONDS));
         db.commit(writer);
 
@@ -148,7 +156,7 @@ class TransactionConcurrencyTest {
         SeonDatabase db = open(dir.resolve("db"), 5000);
         autocommit(db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
         autocommit(db, "INSERT INTO t (id, v) VALUES (1, 1)");
-        LockHandle heldRead = db.getLockManager().acquireRead("t");
+        LockHandle heldWrite = db.getLockManager().acquireWrite("t");
         AtomicReference<Thread> writerThread = new AtomicReference<>();
         Future<String> interruptedWrite = pool.submit(() -> {
             writerThread.set(Thread.currentThread());
@@ -164,7 +172,7 @@ class TransactionConcurrencyTest {
         // when
         writerThread.get().interrupt();
         String outcome = interruptedWrite.get(5, TimeUnit.SECONDS);
-        heldRead.release();
+        heldWrite.release();
         int inserted = autocommit(db, "INSERT INTO t (id, v) VALUES (3, 3)").getUpdateCount();
         db.simulateCrashForTest();
         SeonDatabase reopened = open(dir.resolve("db"), 5000);
@@ -275,18 +283,18 @@ class TransactionConcurrencyTest {
     }
 
     @Test
-    @DisplayName("A reader that gets the table lock from a poisoned writer fails with DATABASE_POISONED instead of reading its uncommitted rows")
+    @DisplayName("A waiter that gets the row lock from a poisoned writer fails with DATABASE_POISONED instead of reading its uncommitted rows")
     void readerBehindPoisonedWriterDoesNotSeeUncommittedRows() throws Exception {
         // given
         SeonDatabase db = open(null, 5000);
         autocommit(db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
         autocommit(db, "INSERT INTO t (id, v) VALUES (1, 1)");
         Transaction writer = db.beginTransaction();
-        exec(db, writer, "INSERT INTO t (id, v) VALUES (2, 2)");
+        exec(db, writer, "UPDATE t SET v = 2 WHERE id = 1");
         AtomicReference<Thread> readerThread = new AtomicReference<>();
         Future<List<String>> reader = pool.submit(() -> {
             readerThread.set(Thread.currentThread());
-            return rows(db, "SELECT id FROM t ORDER BY id");
+            return rows(db, "SELECT id FROM t ORDER BY id FOR UPDATE");
         });
         awaitBlocked(readerThread);
         SeonDatabase.crashHookForTest(point -> {

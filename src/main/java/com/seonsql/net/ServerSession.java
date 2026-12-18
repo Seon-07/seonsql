@@ -278,6 +278,8 @@ final class ServerSession {
                 }
                 case WireProtocol.SET_AUTOCOMMIT ->
                         session.setAutoCommit(WireProtocol.decode(payload, ValueCodec::readBoolean));
+                case WireProtocol.SET_ISOLATION ->
+                        session.setTransactionIsolation(WireProtocol.decode(payload, ByteBuffer::getInt));
                 case WireProtocol.COMMIT -> session.commit();
                 case WireProtocol.ROLLBACK -> session.rollback();
                 case WireProtocol.CLOSE -> session.close();

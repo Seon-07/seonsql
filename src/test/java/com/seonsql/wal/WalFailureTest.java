@@ -156,7 +156,7 @@ class WalFailureTest {
     }
 
     @Test
-    @DisplayName("A PAGE_BEFORE that breaks the WAL leaves its page unchanged, and no dirty page is written while the database is poisoned")
+    @DisplayName("A ROW_INSERT that breaks the WAL leaves its page unchanged, and no dirty page is written while the database is poisoned")
     void brokenPageBeforeLeavesPageUnchangedAndUnflushed() {
         // given
         SeonDatabase db = open();
@@ -164,7 +164,7 @@ class WalFailureTest {
         run(db, "INSERT INTO t (id) VALUES (1)");
         int pageId = db.getCatalog().getTable("t").pageIdAt(0);
         Transaction tx = db.beginTransaction();
-        WalManager.injectFaultForTest(WalRecordType.PAGE_BEFORE, WalManager.FaultKind.TORN_WRITE_UNREPAIRABLE);
+        WalManager.injectFaultForTest(WalRecordType.ROW_INSERT, WalManager.FaultKind.TORN_WRITE_UNREPAIRABLE);
 
         // when
         SeonSqlException insert = assertThrows(SeonSqlException.class,

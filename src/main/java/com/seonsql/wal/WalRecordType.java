@@ -7,7 +7,14 @@ public enum WalRecordType {
     CATALOG_SNAPSHOT(4),
     COMMIT(5),
     ROLLBACK(6),
-    CHECKPOINT(7);
+    CHECKPOINT(7),
+    SEQUENCE_ADVANCE(8),
+    PAGE_INIT(9),
+    ROW_INSERT(10),
+    ROW_UPDATE(11),
+    ROW_DELETE(12),
+    TABLE_ADD_PAGE(13),
+    AUTO_INC_ADVANCE(14);
 
     private final byte code;
 

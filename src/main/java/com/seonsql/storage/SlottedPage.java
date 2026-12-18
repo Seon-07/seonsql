@@ -154,6 +154,61 @@ public final class SlottedPage {
         return -1;
     }
 
+    /** @return the slot index that the next insert would assign on this page, without modifying the page */
+    public int peekNextSlotId() {
+        int reusable = findReusableSlot();
+        return reusable != -1 ? reusable : getSlotCount();
+    }
+
+    /** Places an inline record at an exact slot index (used by logical WAL recovery and undo). */
+    public boolean putInlineAtSlot(int slotId, byte[] record) {
+        return putPayloadAtSlot(slotId, record, record.length);
+    }
+
+    /** Places an overflow pointer at an exact slot index (used by logical WAL recovery and undo). */
+    public boolean putOverflowPointerAtSlot(int slotId, int firstOverflowPageId, int totalLength) {
+        byte[] ptr = new byte[OVERFLOW_POINTER_SIZE];
+        ByteBuffer pbuf = ByteBuffer.wrap(ptr);
+        pbuf.putInt(firstOverflowPageId);
+        pbuf.putInt(totalLength);
+        return putPayloadAtSlot(slotId, ptr, OVERFLOW_MARKER);
+    }
+
+    private boolean putPayloadAtSlot(int slotId, byte[] payload, int storedLengthField) {
+        if (slotId < 0) {
+            return false;
+        }
+        int oldSlotCount = getSlotCount();
+        int newSlotCount = Math.max(oldSlotCount, slotId + 1);
+        int extraSlotBytes = (newSlotCount - oldSlotCount) * SLOT_SIZE;
+        int oldLen = slotId < oldSlotCount ? getSlotLength(slotId) : 0;
+        int actualOldLen = oldLen == OVERFLOW_MARKER ? OVERFLOW_POINTER_SIZE : Math.max(0, oldLen);
+
+        int liveWithoutThis = getTotalLivePayloadBytes() - actualOldLen;
+        int available = DiskManager.PAGE_SIZE - (HEADER_SIZE + newSlotCount * SLOT_SIZE) - liveWithoutThis;
+        if (available < payload.length) {
+            return false;
+        }
+        if (slotId < oldSlotCount && oldLen != 0) {
+            setSlot(slotId, 0, 0);
+        }
+        if (getContiguousFreeSpace() < payload.length + extraSlotBytes) {
+            compact();
+        }
+        if (newSlotCount > oldSlotCount) {
+            for (int i = oldSlotCount; i < newSlotCount; i++) {
+                setSlot(i, 0, 0);
+            }
+            setSlotCount(newSlotCount);
+            setFreeStart(HEADER_SIZE + newSlotCount * SLOT_SIZE);
+        }
+        int freeEnd = getFreeEnd() - payload.length;
+        System.arraycopy(payload, 0, data, freeEnd, payload.length);
+        setFreeEnd(freeEnd);
+        setSlot(slotId, freeEnd, storedLengthField);
+        return true;
+    }
+
     private int insertPayload(byte[] payload, int storedLengthField) {
         if (!canInsert(payload.length)) {
             return -1;

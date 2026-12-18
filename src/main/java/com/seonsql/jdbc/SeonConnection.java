@@ -263,18 +263,22 @@ public final class SeonConnection implements Connection {
     }
 
     /**
-     * The engine runs READ_COMMITTED (read locks end with the statement); READ_UNCOMMITTED is raised to it.
-     * @throws SQLException 0A000 for REPEATABLE_READ, SERIALIZABLE and NONE, HY024 for an unknown level
+     * Supports READ_COMMITTED (default, MVCC per-statement snapshots) and REPEATABLE_READ (MVCC per-transaction
+     * snapshot isolation); READ_UNCOMMITTED is raised to READ_COMMITTED.
+     * @throws SQLException 0A000 for SERIALIZABLE and NONE, HY024 for an unknown level
      */
     @Override
-    public void setTransactionIsolation(int level) throws SQLException {
+    public synchronized void setTransactionIsolation(int level) throws SQLException {
         ensureOpen();
         switch (level) {
-            case Connection.TRANSACTION_READ_UNCOMMITTED, Connection.TRANSACTION_READ_COMMITTED -> {
-            }
-            case Connection.TRANSACTION_REPEATABLE_READ, Connection.TRANSACTION_SERIALIZABLE ->
+            case Connection.TRANSACTION_READ_UNCOMMITTED, Connection.TRANSACTION_READ_COMMITTED ->
+                    session.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            case Connection.TRANSACTION_REPEATABLE_READ ->
+                    session.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            case Connection.TRANSACTION_SERIALIZABLE ->
                     throw SeonSqlException.toSQLException(
-                            "Only READ_COMMITTED isolation is available", SqlState.UNSUPPORTED_FEATURE);
+                            "SERIALIZABLE isolation is not supported; use READ_COMMITTED or REPEATABLE_READ",
+                            SqlState.UNSUPPORTED_FEATURE);
             case Connection.TRANSACTION_NONE -> throw SeonSqlException.toSQLException(
                     "Transactions cannot be disabled", SqlState.UNSUPPORTED_FEATURE);
             default -> throw SeonSqlException.toSQLException(
@@ -283,9 +287,9 @@ public final class SeonConnection implements Connection {
     }
 
     @Override
-    public int getTransactionIsolation() throws SQLException {
+    public synchronized int getTransactionIsolation() throws SQLException {
         ensureOpen();
-        return Connection.TRANSACTION_READ_COMMITTED;
+        return session.getTransactionIsolation();
     }
 
     @Override

@@ -29,6 +29,7 @@ final class WireProtocol {
     static final byte METADATA = 0x14;
     static final byte PING = 0x15;
     static final byte CLOSE = 0x16;
+    static final byte SET_ISOLATION = 0x17;
 
     static final byte CHALLENGE = (byte) 0x81;
     static final byte AUTH_OK = (byte) 0x82;

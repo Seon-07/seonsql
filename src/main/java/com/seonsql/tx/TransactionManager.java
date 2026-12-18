@@ -1,0 +1,106 @@
+package com.seonsql.tx;
+
+import java.util.HashSet;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+
+/**
+ * Tracks active transactions, committed transaction ids, and active MVCC snapshot horizons.
+ */
+public final class TransactionManager {
+    private final Object lock = new Object();
+    private long nextTxId = 1L;
+    private final TreeSet<Long> activeTxIds = new TreeSet<>();
+    private final TreeMap<Long, Integer> snapshotXmins = new TreeMap<>();
+    private final Set<Long> committedTxIds = new HashSet<>();
+    /** Every txId < prunedHorizon whose version node still exists is guaranteed committed. */
+    private volatile long prunedHorizon = 1L;
+
+    public long begin() {
+        synchronized (lock) {
+            long txId = nextTxId++;
+            activeTxIds.add(txId);
+            return txId;
+        }
+    }
+
+    public Snapshot takeSnapshot(long selfTxId) {
+        synchronized (lock) {
+            long xmax = nextTxId;
+            long xmin = activeTxIds.isEmpty() ? xmax : activeTxIds.first();
+            Set<Long> inFlight = activeTxIds.isEmpty() ? Set.of() : Set.copyOf(activeTxIds);
+            snapshotXmins.merge(xmin, 1, Integer::sum);
+            return new Snapshot(selfTxId, xmin, xmax, inFlight, this);
+        }
+    }
+
+    public void releaseSnapshot(Snapshot snapshot) {
+        if (snapshot == null) {
+            return;
+        }
+        synchronized (lock) {
+            snapshotXmins.computeIfPresent(snapshot.xmin(), (k, count) -> count <= 1 ? null : count - 1);
+        }
+    }
+
+    public void markCommitted(long txId) {
+        synchronized (lock) {
+            committedTxIds.add(txId);
+            activeTxIds.remove(txId);
+        }
+    }
+
+    public void markAborted(long txId) {
+        synchronized (lock) {
+            activeTxIds.remove(txId);
+        }
+    }
+
+    public boolean isCommitted(long txId) {
+        if (txId == 0L || txId < prunedHorizon) {
+            return true;
+        }
+        synchronized (lock) {
+            return txId < prunedHorizon || committedTxIds.contains(txId);
+        }
+    }
+
+    public boolean isActive(long txId) {
+        synchronized (lock) {
+            return activeTxIds.contains(txId);
+        }
+    }
+
+    /** @return the next transaction id that will be assigned (strictly greater than every currently active txId) */
+    public long currentNextTxId() {
+        synchronized (lock) {
+            return nextTxId;
+        }
+    }
+
+    /** @return lowest txId that might still be needed by any active transaction or snapshot */
+    public long safeGcHorizon() {
+        synchronized (lock) {
+            long horizon = nextTxId;
+            if (!activeTxIds.isEmpty()) {
+                horizon = Math.min(horizon, activeTxIds.first());
+            }
+            if (!snapshotXmins.isEmpty()) {
+                horizon = Math.min(horizon, snapshotXmins.firstKey());
+            }
+            return horizon;
+        }
+    }
+
+    /** Drops committed markers strictly below horizon; safe once GC has cleaned versions below horizon. */
+    public void pruneCommittedBefore(long horizon) {
+        synchronized (lock) {
+            if (horizon <= prunedHorizon) {
+                return;
+            }
+            committedTxIds.removeIf(id -> id < horizon);
+            prunedHorizon = horizon;
+        }
+    }
+}

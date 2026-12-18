@@ -8,6 +8,7 @@ import com.seonsql.sql.ast.Statement;
 import com.seonsql.tx.Transaction;
 import com.seonsql.type.Value;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Collections;
 import java.util.List;
@@ -18,6 +19,7 @@ public final class EmbeddedSession implements SqlSession {
     private final SeonDatabase database;
     private final QueryExecutor queryExecutor;
     private boolean autoCommit = true;
+    private int transactionIsolation = Connection.TRANSACTION_READ_COMMITTED;
     private Transaction activeTx;
     private boolean explicitBegin = false;
 
@@ -30,9 +32,14 @@ public final class EmbeddedSession implements SqlSession {
         return database;
     }
 
-    /** @return true while the open transaction keeps every other writer of the database waiting */
+    /** @return true while the open transaction holds any writer permit (DML or exclusive DDL) */
     public boolean holdsWriter() {
         return activeTx != null && activeTx.isActive() && activeTx.isWriter();
+    }
+
+    /** @return true while the open transaction holds the exclusive DDL barrier */
+    public boolean holdsExclusiveWriter() {
+        return activeTx != null && activeTx.isActive() && activeTx.isExclusiveWriter();
     }
 
     @Override
@@ -56,7 +63,7 @@ public final class EmbeddedSession implements SqlSession {
                 switch (txStmt.action()) {
                     case BEGIN -> {
                         if (activeTx == null || !activeTx.isActive()) {
-                            activeTx = database.beginTransaction();
+                            activeTx = database.beginTransaction(transactionIsolation);
                         }
                         explicitBegin = true;
                     }
@@ -85,7 +92,7 @@ public final class EmbeddedSession implements SqlSession {
             }
 
             if (autoCommit && !explicitBegin) {
-                Transaction tx = database.beginTransaction();
+                Transaction tx = database.beginTransaction(transactionIsolation);
                 try {
                     QueryResult res = runStatement(parsed, tx, params);
                     database.commit(tx);
@@ -100,7 +107,7 @@ public final class EmbeddedSession implements SqlSession {
                 }
             } else {
                 if (activeTx == null || !activeTx.isActive()) {
-                    activeTx = database.beginTransaction();
+                    activeTx = database.beginTransaction(transactionIsolation);
                 }
                 return runStatement(parsed, activeTx, params);
             }
@@ -171,11 +178,21 @@ public final class EmbeddedSession implements SqlSession {
     }
 
     @Override
+    public void setTransactionIsolation(int level) throws SQLException {
+        this.transactionIsolation = level;
+    }
+
+    @Override
+    public int getTransactionIsolation() {
+        return transactionIsolation;
+    }
+
+    @Override
     public QueryResult metadata(CatalogQueries.Kind kind, List<String> args) throws SQLException {
         try {
             database.checkOpen();
-            // only this session can change the live catalog while it holds the writer permit
-            Map<String, TableMetadata> tables = holdsWriter()
+            // only an exclusive DDL writer can change the live catalog before commit
+            Map<String, TableMetadata> tables = holdsExclusiveWriter()
                     ? database.getCatalog().copyTables()
                     : database.committedTables();
             return CatalogQueries.run(database, tables, kind, args);

@@ -13,6 +13,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
@@ -45,6 +46,7 @@ public final class RemoteSession implements SqlSession {
     // isValid may come from a pool thread while the connection runs a statement
     private final ReentrantLock requestLock = new ReentrantLock();
     private boolean autoCommit = true;
+    private int transactionIsolation = Connection.TRANSACTION_READ_COMMITTED;
     private volatile int networkTimeoutMs;
     private volatile boolean disconnected;
     private volatile boolean closing;
@@ -295,6 +297,19 @@ public final class RemoteSession implements SqlSession {
     @Override
     public void rollback() throws SQLException {
         request(WireProtocol.ROLLBACK, NO_PAYLOAD, networkTimeoutMs);
+    }
+
+    @Override
+    public void setTransactionIsolation(int level) throws SQLException {
+        if (this.transactionIsolation != level) {
+            request(WireProtocol.SET_ISOLATION, out -> out.writeInt(level), networkTimeoutMs);
+            this.transactionIsolation = level;
+        }
+    }
+
+    @Override
+    public int getTransactionIsolation() {
+        return transactionIsolation;
     }
 
     @Override
