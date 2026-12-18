@@ -14,6 +14,7 @@ import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -760,7 +761,23 @@ public final class ExprEvaluator {
                 }
                 yield a;
             }
-            case "VERSION" -> Value.ofVarchar("SeonSQL 1.1.0");
+            case "DATE_TRUNC", "TO_CHAR" -> {
+                if (args.size() != 2) {
+                    throw new SeonSqlException(SqlState.SYNTAX_ERROR, name + " takes 2 arguments, not " + args.size());
+                }
+                if (args.stream().anyMatch(Value::isNull)) {
+                    yield Value.NULL;
+                }
+                boolean isFormat = "TO_CHAR".equals(name);
+                Value date = args.get(isFormat ? 0 : 1);
+                if (date.getType().isNumeric()) {
+                    throw new SeonSqlException(SqlState.DATA_TYPE_MISMATCH, name + " needs a date or timestamp, not a number");
+                }
+                LocalDateTime at = date.asTimestamp().toLocalDateTime();
+                yield isFormat ? Value.ofVarchar(DateFunctions.format(at, args.get(1).asString()))
+                        : Value.ofTimestamp(Timestamp.valueOf(DateFunctions.truncate(args.get(0).asString(), at)));
+            }
+            case "VERSION" -> Value.ofVarchar("SeonSQL 1.2.0");
             default -> throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unknown function: " + name);
         };
     }
@@ -779,6 +796,11 @@ public final class ExprEvaluator {
             pat = compileLike(pattern, escape);
             likeCache.put(key, pat);
         }
+        return matchesCompiled(text, pat, caseInsensitive);
+    }
+
+    /** @param pat from {@link #compileLike} */
+    static boolean matchesCompiled(String text, int[] pat, boolean caseInsensitive) {
         int[] s = text.codePoints().toArray();
         int t = 0;
         int p = 0;
@@ -810,7 +832,7 @@ public final class ExprEvaluator {
     }
 
     /** @return code points, with LIKE_ANY_ONE for _ and LIKE_ANY_MANY for a run of % */
-    private static int[] compileLike(String pattern, Character escape) {
+    static int[] compileLike(String pattern, Character escape) {
         int[] cps = pattern.codePoints().toArray();
         int[] out = new int[cps.length];
         int n = 0;

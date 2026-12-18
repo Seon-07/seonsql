@@ -73,6 +73,18 @@ public final class CatalogManager {
         return new ArrayList<>(tables.values());
     }
 
+    /**
+     * Detached copies of all table definitions by lower-case name, without their page ids.
+     * @implNote safe only while no other thread can change the schema: at open or under the writer permit
+     */
+    public synchronized Map<String, TableMetadata> copyTables() {
+        Map<String, TableMetadata> copies = new LinkedHashMap<>();
+        tables.forEach((key, table) -> copies.put(key, new TableMetadata(table.getTableName(), table.getColumns(),
+                table.getPrimaryKeyColumns(), table.getForeignKeys(), table.getIndexes(), table.getChecks(), List.of(),
+                table.getAutoIncrementCounter())));
+        return Collections.unmodifiableMap(copies);
+    }
+
     public synchronized void createSequence(String name, long startWith, long incrementBy, boolean ifNotExists) {
         String key = name.toLowerCase();
         if (sequences.containsKey(key)) {

@@ -1,13 +1,12 @@
 package com.seonsql.jdbc;
 
-import com.seonsql.engine.QueryExecutor;
+import com.seonsql.engine.CatalogQueries;
+import com.seonsql.engine.EmbeddedSession;
 import com.seonsql.engine.QueryResult;
 import com.seonsql.engine.SeonDatabase;
+import com.seonsql.engine.SqlSession;
 import com.seonsql.exception.SeonSqlException;
 import com.seonsql.exception.SqlState;
-import com.seonsql.sql.SqlParser;
-import com.seonsql.sql.ast.Statement;
-import com.seonsql.tx.Transaction;
 import com.seonsql.type.Value;
 
 import java.sql.Array;
@@ -35,33 +34,31 @@ import java.util.WeakHashMap;
 import java.util.concurrent.Executor;
 
 public final class SeonConnection implements Connection {
-    /** Result shape a JDBC execute method accepts; checked before the statement runs. */
-    enum Expect {
-        ANY, QUERY, UPDATE
-    }
-
-    private final SeonDatabase database;
-    private final QueryExecutor queryExecutor;
+    private final SqlSession session;
     private final String url;
     private final boolean h2CompatMode;
     private final Set<SeonStatement> openStatements = Collections.newSetFromMap(new WeakHashMap<>());
-    private boolean autoCommit = true;
     private boolean readOnly = false;
     private volatile boolean closed = false;
     private boolean released = false;
     private int holdability = ResultSet.HOLD_CURSORS_OVER_COMMIT;
-    private Transaction activeTx;
-    private boolean explicitBegin = false;
 
     public SeonConnection(SeonDatabase database, String url, boolean h2CompatMode) {
-        this.database = database;
-        this.queryExecutor = new QueryExecutor(database);
+        this(new EmbeddedSession(database), url, h2CompatMode);
+    }
+
+    SeonConnection(SqlSession session, String url, boolean h2CompatMode) {
+        this.session = session;
         this.url = SeonDriver.redactUrl(url);
         this.h2CompatMode = h2CompatMode;
     }
 
+    /** @throws SeonSqlException UNSUPPORTED_FEATURE when the database runs in another JVM */
     public SeonDatabase getDatabase() {
-        return database;
+        if (session instanceof EmbeddedSession embedded) {
+            return embedded.getDatabase();
+        }
+        throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "A remote connection has no local database object");
     }
 
     public String getUrl() {
@@ -72,87 +69,19 @@ public final class SeonConnection implements Connection {
         return h2CompatMode;
     }
 
-    synchronized QueryResult executeSql(String sql, List<Value> params, Expect expect) throws SQLException {
+    synchronized QueryResult executeSql(String sql, List<Value> params, SqlSession.Expect expect, int maxRows)
+            throws SQLException {
         ensureOpen();
-        try {
-            Statement parsed = SqlParser.parse(sql);
-            boolean producesRows = parsed instanceof Statement.SelectStmt;
-            // SET/SHOW through executeQuery returned an empty result before the type check; tools still rely on it
-            if (expect == Expect.QUERY && parsed instanceof Statement.NoOpStmt) {
-                return QueryResult.ofResultSet(List.of(), List.of());
-            }
-            if (expect == Expect.QUERY && !producesRows) {
-                throw SeonSqlException.toSQLException("executeQuery requires a statement that returns a result set",
-                        SqlState.WRONG_STATEMENT_TYPE);
-            }
-            if (expect == Expect.UPDATE && producesRows) {
-                throw SeonSqlException.toSQLException("executeUpdate and executeBatch do not accept a query",
-                        SqlState.WRONG_STATEMENT_TYPE);
-            }
-            if (parsed instanceof Statement.TransactionStmt txStmt) {
-                switch (txStmt.action()) {
-                    case BEGIN -> {
-                        if (activeTx == null || !activeTx.isActive()) {
-                            activeTx = database.beginTransaction();
-                        }
-                        explicitBegin = true;
-                    }
-                    case COMMIT -> {
-                        try {
-                            if (activeTx != null && activeTx.isActive()) {
-                                database.commit(activeTx);
-                            }
-                        } finally {
-                            activeTx = null;
-                            explicitBegin = false;
-                        }
-                    }
-                    case ROLLBACK -> {
-                        try {
-                            if (activeTx != null && activeTx.isActive()) {
-                                database.rollback(activeTx);
-                            }
-                        } finally {
-                            activeTx = null;
-                            explicitBegin = false;
-                        }
-                    }
-                }
-                return QueryResult.ofUpdate(0);
-            }
-
-            if (autoCommit && !explicitBegin) {
-                Transaction tx = database.beginTransaction();
-                try {
-                    QueryResult res = runStatement(parsed, tx, params);
-                    database.commit(tx);
-                    return res;
-                } catch (Throwable t) {
-                    try {
-                        database.rollback(tx);
-                    } catch (RuntimeException rollbackFailure) {
-                        t.addSuppressed(rollbackFailure);
-                    }
-                    throw t;
-                }
-            } else {
-                if (activeTx == null || !activeTx.isActive()) {
-                    activeTx = database.beginTransaction();
-                }
-                return runStatement(parsed, activeTx, params);
-            }
-        } catch (RuntimeException e) {
-            throw SeonSqlException.toSQLException(e);
-        }
+        return session.execute(sql, params, expect, maxRows);
     }
 
-    /** Deep expression trees (long flat operator chains) overflow in evaluation; commit-time Errors still propagate. */
-    private QueryResult runStatement(Statement parsed, Transaction tx, List<Value> params) {
-        try {
-            return queryExecutor.execute(parsed, tx, params == null ? Collections.emptyList() : params);
-        } catch (StackOverflowError e) {
-            throw new SeonSqlException(SqlState.STATEMENT_TOO_COMPLEX, "Statement too deeply nested", e);
-        }
+    synchronized QueryResult metadata(CatalogQueries.Kind kind, List<String> args) throws SQLException {
+        ensureOpen();
+        return session.metadata(kind, args);
+    }
+
+    boolean isInMemory() {
+        return session.isInMemory();
     }
 
     void ensureOpen() throws SQLException {
@@ -240,63 +169,34 @@ public final class SeonConnection implements Connection {
     @Override
     public synchronized void setAutoCommit(boolean autoCommit) throws SQLException {
         ensureOpen();
-        if (this.autoCommit != autoCommit) {
-            if (autoCommit && activeTx != null && activeTx.isActive()) {
-                try {
-                    database.commit(activeTx);
-                } catch (RuntimeException e) {
-                    throw SeonSqlException.toSQLException(e);
-                } finally {
-                    activeTx = null;
-                    explicitBegin = false;
-                }
-            }
-            this.autoCommit = autoCommit;
-        }
+        session.setAutoCommit(autoCommit);
     }
 
     @Override
     public synchronized boolean getAutoCommit() throws SQLException {
         ensureOpen();
-        return autoCommit;
+        return session.isAutoCommit();
     }
 
     @Override
     public synchronized void commit() throws SQLException {
         ensureOpen();
-        // autocommit: no-op instead of SQLException, matching H2 and earlier SeonSQL releases
-        if (activeTx != null && activeTx.isActive()) {
-            try {
-                database.commit(activeTx);
-            } catch (RuntimeException e) {
-                throw SeonSqlException.toSQLException(e);
-            } finally {
-                activeTx = null;
-                explicitBegin = false;
-            }
-        }
+        session.commit();
     }
 
     @Override
     public synchronized void rollback() throws SQLException {
         ensureOpen();
-        // autocommit: no-op instead of SQLException, matching H2 and earlier SeonSQL releases
-        if (activeTx != null && activeTx.isActive()) {
-            try {
-                database.rollback(activeTx);
-            } catch (RuntimeException e) {
-                throw SeonSqlException.toSQLException(e);
-            } finally {
-                activeTx = null;
-                explicitBegin = false;
-            }
-        }
+        session.rollback();
     }
 
     /** Closes open statements and their result sets and rolls back; the database stays open until JVM shutdown. */
     @Override
     public void close() throws SQLException {
-        closed = true;
+        if (!closed) {
+            closed = true;
+            session.beginClose();
+        }
         releaseResources();
     }
 
@@ -311,15 +211,19 @@ public final class SeonConnection implements Connection {
             for (SeonStatement statement : List.copyOf(openStatements)) {
                 statement.close();
             }
-            if (activeTx != null && activeTx.isActive() && !database.isClosed()) {
-                database.rollback(activeTx);
-            }
         } catch (RuntimeException e) {
             failure = SeonSqlException.toSQLException(e);
         } finally {
             openStatements.clear();
-            activeTx = null;
-            explicitBegin = false;
+        }
+        try {
+            session.close();
+        } catch (SQLException e) {
+            if (failure == null) {
+                failure = e;
+            } else {
+                failure.addSuppressed(e);
+            }
         }
         if (failure != null) {
             throw failure;
@@ -452,13 +356,12 @@ public final class SeonConnection implements Connection {
         throw new SQLFeatureNotSupportedException();
     }
 
-    /** A poisoned database reports false so a pool evicts the connection and the next one reopens it. */
     @Override
     public boolean isValid(int timeout) throws SQLException {
         if (timeout < 0) {
             throw SeonSqlException.toSQLException("timeout must not be negative: " + timeout, SqlState.INVALID_ARGUMENT);
         }
-        return !closed && !database.isClosed() && !database.isPoisoned();
+        return !closed && session.isValid(timeout);
     }
 
     @Override
@@ -508,6 +411,7 @@ public final class SeonConnection implements Connection {
             return;
         }
         closed = true;
+        session.abort();
         try {
             executor.execute(() -> {
                 try {
@@ -524,11 +428,12 @@ public final class SeonConnection implements Connection {
 
     @Override
     public void setNetworkTimeout(Executor executor, int milliseconds) {
+        session.setNetworkTimeout(milliseconds);
     }
 
     @Override
     public int getNetworkTimeout() {
-        return 0;
+        return session.getNetworkTimeout();
     }
 
     @Override

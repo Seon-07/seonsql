@@ -4,7 +4,8 @@ Java 21 기반 초경량 내장형 RDBMS 및 Embedded JDBC 드라이버.
 
 - **런타임 의존성 0개**: 순수 Java 21 + JDK 표준 `java.sql`만으로 동작
 - **Embedded JDBC (`jdbc:seonsql:...`)**: 별도 DB 서버 설치 없이 애플리케이션 내부에서 바로 실행
-- **JPA (Hibernate 6 / Spring Data JPA) 호환**: `@Entity`, `@GeneratedValue(IDENTITY)`, 연관관계, JPQL, `@Transactional` 지원
+- **원격 접속 (`jdbc:seonsql:tcp://...`)**: 앱이 연 DB 를 TCP 로 열어 DataGrip 같은 도구에서 조회 (기본 꺼짐)
+- **JPA (Hibernate 7 / Spring Data JPA) 호환**: `@Entity`, `@GeneratedValue(IDENTITY)`, 연관관계, JPQL, `@Transactional` 지원
 - **안정적인 스토리지 엔진**: 4KB 슬롯 페이지(Compaction·오버플로우), Clock 버퍼풀, B+Tree 인덱스, WAL 크래시 복구
 
 ## 요구 사항
@@ -28,9 +29,11 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.seonsql:seonsql:1.1.0'
+    implementation 'com.seonsql:seonsql:1.2.0'
 }
 ```
+
+폴더가 아니라 jar 로 의존하세요. Spring devtools 를 쓰는 앱이 SeonSQL 을 IDE 모듈이나 클래스 폴더로 참조하면, 재시작할 때 드라이버가 새 클래스로더에 다시 올라갑니다. 그러면 이전 인스턴스가 파일 잠금과 포트를 쥔 채 남아 `55006` 이나 `08001` 로 열리지 않습니다.
 
 ### 2. Spring Boot + JPA 설정
 
@@ -59,6 +62,31 @@ spring:
       ddl-auto: create
 ```
 
+#### UUID 키와 `ddl-auto`
+
+자동 테스트는 Hibernate ORM 7.4.5.Final 로 돌립니다(`./gradlew hibernateTest`). SeonSQL 은 `uuid` 컬럼을 `VARCHAR` 로 저장하고 메타데이터에도 `VARCHAR` 로 알립니다. 그래서 UUID 필드가 있는 엔티티는 `ddl-auto` 에 따라 다음과 같이 동작합니다.
+
+| `ddl-auto` | Hibernate 기본 UUID 매핑 | `preferred_uuid_jdbc_type: VARCHAR` |
+| :--- | :--- | :--- |
+| `create` | 동작 | 동작 |
+| `update` | 동작. 단, 기동할 때마다 UUID 컬럼마다 `ALTER COLUMN ... SET DATA TYPE uuid` 가 나감(값은 그대로) | 동작 |
+| `validate` | **기동 실패** (`found [varchar], but expecting [uuid]`) | 동작 |
+
+UUID 키를 쓰는 앱은 아래처럼 설정하세요. 저장되는 값의 형태가 같아서 이미 만든 DB 에도 그대로 켤 수 있습니다.
+
+```yaml
+spring:
+  datasource:
+    driver-class-name: com.seonsql.jdbc.SeonDriver
+    url: jdbc:seonsql:file:./data/appdb;mode=h2
+    password: ${SEONSQL_KEY}
+  jpa:
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate.type.preferred_uuid_jdbc_type: VARCHAR
+```
+
 ### 3. JDBC 직접 연결
 
 ```java
@@ -77,7 +105,8 @@ try (Connection conn = DriverManager.getConnection(url, "seon", System.getenv("S
 | :--- | :--- | :--- |
 | **인메모리** | `jdbc:seonsql:mem:mydb` | 메모리 전용 (테스트·임시 데이터용) |
 | **파일 영속** | `jdbc:seonsql:file:./data/mydb` | 로컬 파일(`.db`, `.cat`, `.wal`)에 영구 저장 |
-| **Hibernate 자동 감지** | `jdbc:seonsql:file:./data/mydb;mode=h2` | 별도 Dialect 지정 없이 Hibernate 6 자동 연동 |
+| **Hibernate 자동 감지** | `jdbc:seonsql:file:./data/mydb;mode=h2` | 별도 Dialect 지정 없이 Hibernate 7 자동 연동 |
+| **원격 접속** | `jdbc:seonsql:tcp://127.0.0.1:17432/mydb` | 다른 프로세스가 연 DB 에 접속 ([원격 접속](#원격-접속-tcp)) |
 | **스키마 초기 스크립트** | `jdbc:seonsql:file:./data/mydb;init=classpath:db/V1_init.sql` | 빈 DB 를 처음 열 때 스크립트로 스키마를 만들고, 이후 스크립트 변경을 checksum 으로 막음 ([스키마 초기 스크립트](#스키마-초기-스크립트)) |
 
 ## 라이선스 키 설정
@@ -93,6 +122,86 @@ SeonSQL은 발급받은 라이선스 키(`SEON1...`)를 설정해야 연결할 �
 - URL에 넣은 `;key=` 값은 `Connection.getMetaData().getURL()`, 로그, 예외 메시지에서 지워집니다.
 - 라이선스 공개키는 드라이버 jar 자신에 들어 있는 것만 읽습니다. 다른 jar에 같은 이름의 키를 넣어도 무시됩니다.
 
+## 원격 접속 (TCP)
+
+DB 파일은 앱(JVM) 하나만 엽니다. 다른 프로세스에서 보려면 그 앱 안에서 TCP 서버를 켜고 원격 URL 로 접속합니다.
+
+### 서버 켜기
+
+URL 에 `;server=true` 를 붙이고 서버 비밀번호를 환경변수로 줍니다. 서버는 DB 를 여는 첫 연결 때 시작합니다.
+
+```yaml
+spring:
+  datasource:
+    driver-class-name: com.seonsql.jdbc.SeonDriver
+    url: jdbc:seonsql:file:./data/appdb;mode=h2;server=true
+    password: ${SEONSQL_KEY}
+```
+
+```bash
+export SEONSQL_SERVER_PASSWORD='...'   # 12자 이상
+```
+
+| URL 옵션 | 기본값 | 설명 |
+| :--- | :--- | :--- |
+| `server` | `false` | `true` 면 TCP 서버를 켬 |
+| `serverPort` | `17432` | `0` 이면 빈 포트 |
+| `serverHost` | loopback | 다른 주소를 주면 경고 로그가 남음 |
+| `serverName` | DB 파일 이름 또는 `mem:` 이름 | 원격 URL 의 마지막 이름 |
+| `serverIdleTxTimeoutMs` | `300000` | 쓰기 트랜잭션을 연 원격 세션이 이 시간 동안 요청이 없으면 롤백. `0` 이면 끔 |
+| `serverIdleTimeoutMs` | `1800000` | 그 밖의 원격 세션이 이 시간 동안 요청이 없으면 연결을 끊음. `0` 이면 끔 |
+
+- 모든 옵션은 `-Dseonsql.<옵션>` 으로도 줄 수 있고, URL 이 먼저입니다.
+- 비밀번호는 URL `;serverPassword=`, 연결 속성 `serverPassword`, `-Dseonsql.serverPassword`, `-Dseonsql.serverPasswordFile`, 환경변수 `SEONSQL_SERVER_PASSWORD`, `SEONSQL_SERVER_PASSWORD_FILE` 순서로 찾습니다. 환경변수를 권장합니다. URL 에 쓰면 비밀번호 안의 `;` 뒤가 잘리고, 잘린 나머지가 `getURL()` 에 남습니다.
+- 비밀번호는 12자 이상이어야 합니다. 짧으면 `28000` 입니다.
+- 서버는 JVM 당 하나입니다. 서버를 시작하지 못하면(비밀번호 없음 `28000`, 포트 사용 중 `08001` 등) 앱의 DB 연결도 실패합니다. 이때 그 연결이 새로 연 DB 는 다시 닫고, 이미 열려 있던 DB 는 그대로 둡니다.
+- 이미 서버로 열린 DB 에 새로 연결할 때는 환경변수, 파일, `-D` 의 설정을 다시 읽지 않습니다. 비밀번호 파일이 지워져도 앱 연결은 계속되고, 비밀번호를 바꾸려면 앱을 재시작해야 합니다. 실행 중인 서버와 다른 값을 URL 에 직접 쓰면 `55000` 입니다.
+- `-Dseonsql.server=true` 는 그 JVM 이 여는 모든 DB 에 적용됩니다. 파일 이름이 같은 DB 가 둘이면 두 번째가 `55000` 으로 거부되니 URL 에 `;serverName=` 을 따로 주세요.
+- 인증된 연결은 16개까지이며, 넘으면 `08004` 입니다.
+- 로그인을 마치지 않은 연결은 8개까지 둡니다. 더 들어오면 가장 오래 기다린 연결을 끊고 새 연결을 받습니다.
+- 틀린 비밀번호에는 1초 뒤에 답하고, 서버 전체에서 1초에 8건까지만 검사합니다. 무차별 대입이 있는 동안에는 정상 로그인도 그만큼 늦어질 수 있습니다.
+- 로그인 실패는 접속한 주소만 담아 `WARNING` 으로 남기며, 1분에 한 번으로 묶습니다.
+- 응답을 읽지 않는 접속은 끊습니다. 한 조각에 60초(`-Dseonsql.serverWriteTimeoutMs`), 응답 전체에 10분(`-Dseonsql.serverAnswerTimeoutMs`)까지 기다립니다.
+
+### 접속
+
+| 항목 | 값 |
+| :--- | :--- |
+| URL | `jdbc:seonsql:tcp://127.0.0.1:17432/appdb` |
+| 드라이버 클래스 | `com.seonsql.jdbc.SeonDriver` |
+| 사용자 | 아무 값 (검사하지 않음) |
+| 비밀번호 | 서버 비밀번호. 라이선스 키는 필요 없음 |
+
+Hibernate 를 원격으로 붙일 때는 URL 끝에 `;mode=h2` 를 붙입니다.
+
+접속과 로그인은 기본 10초까지 기다립니다. `SeonDataSource.setLoginTimeout(초)` 로 바꿀 수 있고, `0` 이면 `DriverManager.setLoginTimeout` 의 값을 따릅니다.
+
+### DataGrip
+
+아래 순서는 DataGrip 화면에서 직접 확인한 것이 아닙니다. 메뉴 이름은 버전마다 다를 수 있으니 입력할 값 위주로 참고하세요.
+
+1. 앱을 `;server=true` 로 실행합니다.
+2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-1.2.0.jar` 를 넣은 뒤 클래스를 `com.seonsql.jdbc.SeonDriver` 로 고릅니다.
+3. 그 드라이버로 데이터 소스를 만들고 위 표의 URL 과 서버 비밀번호를 넣습니다. `;mode=h2` 는 붙이지 않습니다(제품 이름이 H2 로 보임).
+4. 트랜잭션 모드는 **Auto** 를 권장합니다. 쓰기는 DB 전체에서 하나뿐이라, 수동 모드에서 커밋하지 않은 쓰기가 앱의 쓰기를 막습니다.
+
+### 원격 접속의 한계
+
+- **TLS 가 없습니다.** SQL 과 데이터가 평문으로 오갑니다. 다른 컴퓨터에서는 서버를 loopback 에 둔 채 SSH 터널을 쓰세요: `ssh -L 17432:127.0.0.1:17432 user@host`
+- **양쪽 모두 새 jar** 가 필요합니다. 이전 버전 드라이버는 `tcp://` 를 모릅니다.
+- **유휴 롤백은 요청이 없는 시간**만 셉니다. 도구가 주기적으로 확인 쿼리를 보내면 작동하지 않으므로, 커밋을 잊은 트랜잭션은 계속 남을 수 있습니다.
+- **`08006`** 은 연결이 끊겨 마지막 문장의 결과를 모른다는 뜻입니다. autocommit 이면 이미 반영됐을 수 있으니 다시 실행하기 전에 확인하세요.
+- **끊어도 실행될 수 있습니다.** 쓰기 락을 기다리던 문장은 접속이 끊긴 뒤에도 차례가 오면 실행되고, autocommit 이면 커밋됩니다. 원격 연결의 `close()` 는 실행 중인 문장을 기다리지 않고 연결을 끊습니다.
+- **큰 조회는 `LIMIT`** 을 쓰세요. 결과 전체를 앱의 힙에 만든 뒤 보내므로, 큰 테이블을 통째로 조회하면 앱이 메모리 부족에 빠질 수 있습니다.
+- **손상 의심 뒤의 재오픈**: DB 가 `58030` 상태가 된 뒤 원격 로그인이 먼저 오면 그 로그인이 DB 를 다시 엽니다. 이때 `init` 스크립트 검사는 하지 않고, 앱이 다음에 연결할 때 합니다. 이전 원격 연결은 `08006` 으로 끊기니 다시 접속하세요.
+
+## 파일 잠금
+
+- 파일 DB 를 열면 `<DB 경로>.lock` 을 잡습니다. 다른 프로세스가 같은 DB 를 열면 `55006` 으로 거부합니다.
+- `.lock` 파일은 DB 를 닫아도 남습니다. **지우지 마세요.** 앱이 `kill -9` 로 죽어도 운영체제가 잠금을 풀어 주므로 지울 필요가 없고, 실행 중에 지우면 두 프로세스가 같은 DB 를 함께 열어 파일이 손상될 수 있습니다.
+- 잠금을 모르는 이전 버전 jar 는 막지 못합니다. `.db` 파일만 심볼릭 링크로 건 경우도 같은 DB 로 알아보지 못합니다.
+- 파일 잠금을 지원하지 않는 파일 시스템(일부 네트워크 드라이브, 컨테이너 볼륨)에서는 `HY000` 으로 열지 않습니다. 잠금을 끄는 옵션은 없으니 DB 를 로컬 디스크에 두세요.
+
 ## 스키마 초기 스크립트
 
 Flyway 같은 마이그레이션 도구 없이 스키마를 SQL 파일 하나(`V1_init.sql` 등)로 고정할 때 씁니다. URL 에 `;init=<스크립트 위치>` 를 붙입니다.
@@ -107,6 +216,8 @@ spring:
     hibernate:
       ddl-auto: validate   # 또는 none. create / update 는 스크립트와 함께 쓰지 않습니다
 ```
+
+UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 필요합니다.
 
 - **위치**: `classpath:경로`(스레드 컨텍스트 클래스로더에서 먼저, 없으면 드라이버 클래스로더에서 찾음), `file:경로`, 또는 접두어 없는 파일 경로. 파일은 UTF-8 로 읽습니다.
 - **판정**: DB 인스턴스를 열 때(또는 init 없이 이미 열린 DB 에 init 연결이 처음 올 때) 검사합니다. 같은 JVM 에서 같은 위치로 검사를 마친 DB 는 이후 연결에서 파일을 다시 읽지 않고, 다른 위치의 init 으로 연결하면 다시 검사합니다(내용이 다르면 `55000`). 같은 DB 의 init 연결끼리는 차례로 검사하고(앞 검사를 lock timeout 넘게 기다리면 `55P03`), 이미 통과한 위치의 연결과 init 이 없는 연결은 검사가 끝나기를 기다리지 않습니다.
@@ -135,9 +246,12 @@ spring:
 - **DDL**: `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE / DROP INDEX`, `CREATE / DROP SEQUENCE`, `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `FOREIGN KEY`, `IDENTITY` / `AUTO_INCREMENT`
 - **DML**: `INSERT`, `SELECT`, `UPDATE`, `DELETE`, 배치 실행, `getGeneratedKeys`
 - **쿼리**: `WHERE` 복합 조건(`AND`/`OR`/`NOT`/`IN`/`BETWEEN`/`LIKE`/`IS NULL`), `INNER`/`LEFT`/`RIGHT`/`CROSS JOIN`, `GROUP BY`, `HAVING`, 집계(`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`), `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`/`FETCH FIRST`
+- **SELECT 별칭**: `GROUP BY` 와 `ORDER BY` 에 쓸 수 있습니다. 같은 이름의 컬럼이 있으면 PostgreSQL 처럼 `GROUP BY` 는 컬럼을, `ORDER BY` 는 별칭을 고릅니다
+- **날짜 함수**: `DATE_TRUNC(단위, 시각)` 의 단위는 `day`, `month`, `quarter`, `year`. `TO_CHAR(시각, 형식)` 의 형식은 `YYYY`, `MM`, `DD`, `Q`, `"큰따옴표 문자열"`, 글자가 아닌 문자. 그 밖의 단위와 형식은 `0A000`
 - **서브쿼리**: 상관 서브쿼리(`EXISTS`, `IN`, 스칼라)를 중첩 깊이 제한 없이 지원. 바깥 행을 참조하지 않는 서브쿼리는 문장당 1회만 실행
 - **제약**: `CHECK`(23514), `FOREIGN KEY` + `ON DELETE / ON UPDATE` 의 `CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`, `NO ACTION`(문장 끝 검사)
-- **ALTER TABLE**: `ADD COLUMN`(DEFAULT 로 기존 행 채움), `DROP COLUMN`(행 재작성), `ADD PRIMARY KEY`, `ADD CONSTRAINT ... UNIQUE / CHECK / FOREIGN KEY`, `DROP CONSTRAINT`
+- **ALTER TABLE**: `ADD COLUMN`(DEFAULT 로 기존 행 채움), `DROP COLUMN`(행 재작성), `ALTER COLUMN ... SET DATA TYPE`(`VARCHAR` 길이 변경과 저장 형태가 같은 타입만), `ADD PRIMARY KEY`, `ADD CONSTRAINT ... UNIQUE / CHECK / FOREIGN KEY`, `DROP CONSTRAINT`
+- **이름**: `테이블`, `PUBLIC.테이블`, `PUBLIC.PUBLIC.테이블` (스키마는 하나라서 앞부분은 무시)
 - **트랜잭션**: `BEGIN` / `COMMIT` / `ROLLBACK`, 문장 실패 시 그 문장만 원복하고 트랜잭션은 계속 사용 가능
 
 ## 동시성과 트랜잭션
@@ -157,7 +271,8 @@ spring:
 - `NULL` 비교와 `BETWEEN`, `NOT IN` 은 SQL 표준 3값 논리를 따릅니다.
 - 외래키는 부모의 `PRIMARY KEY` 또는 `UNIQUE` 컬럼만 가리킬 수 있습니다(아니면 `42830`). 외래키가 쓰는 UNIQUE 제약이나 인덱스는 지울 수 없습니다(`2BP01`).
 - `CREATE TABLE` 안의 `CONSTRAINT 이름 UNIQUE (...)` 이름은 보존되어 그 이름으로 `DROP CONSTRAINT` 할 수 있습니다. 없는 제약 이름을 지우면 `42704`(`IF EXISTS` 는 무시)이며, 내부 이름(`__pk`, 컬럼 UNIQUE 의 `__uq_<컬럼>`)은 제약 이름으로 보지 않습니다. 자기 참조 외래키는 INSERT, UPDATE 모두 문장 끝에 검사합니다.
-- 지원하지 않는 `ALTER` 형태(`ALTER COLUMN`, `RENAME` 등)는 성공한 척하지 않고 `0A000` 을 냅니다.
+- `ALTER COLUMN ... SET DATA TYPE VARCHAR(n)` 은 기존 값이 `n` 을 넘으면 `22001` 로 거부하고 아무것도 바꾸지 않습니다.
+- 지원하지 않는 `ALTER` 형태(다른 저장 타입으로 변경, `SET NOT NULL`, `RENAME` 등)는 성공한 척하지 않고 `0A000` 을 냅니다.
 
 ## JDBC 동작
 
@@ -166,6 +281,7 @@ spring:
 - `Connection.close()` 는 열린 `Statement` / `ResultSet` 을 함께 닫습니다. 파일 DB와 메모리 DB 모두 마지막 연결이 닫혀도 JVM 이 끝날 때까지 열린 채 유지되며, 파일 DB는 JVM 종료 시 체크포인트 후 닫힙니다.
 - `setBytes` / `setObject(byte[])` 는 16바이트 배열이면 이전 버전과 같이 UUID 문자열로, 그 외 길이는 Base64 문자열로 저장합니다. `getBytes` 는 표준 UUID 문자열(8-4-4-4-12 16진수)이면 16바이트로, Base64 로 다시 인코딩했을 때 저장값과 정확히 같으면 디코드하고, 아니면 문자열의 UTF-8 바이트를 줍니다. 전용 바이너리 타입은 없습니다.
 - `setObject` 는 알 수 없는 타입을 `toString()` 으로 저장하고, 문자열로 의미가 없는 타입(배열, 컬렉션, 맵, 스트림, LOB 등)만 `22018` 입니다. `Calendar` 를 받는 날짜/시간 메서드는 그 시간대를 반영합니다.
+- `DatabaseMetaData` 는 커밋된 스키마를 락 없이 보여 줍니다. 다른 연결의 커밋하지 않은 DDL 은 보이지 않고, 자기 트랜잭션에서 실행한 DDL 은 커밋 전에도 보입니다.
 - `isValid()` 는 DB 가 손상 의심 상태면 `false` 를 돌려주어 커넥션 풀이 연결을 버리고 새로 열게 합니다.
 
 ## 장애 처리
@@ -177,6 +293,9 @@ spring:
 ## 알려진 제약
 
 - 카탈로그 형식이 v2 로 바뀌었습니다. 이 버전이 연 DB 는 이전 버전에서 열 수 없습니다. 이전 버전 DB(v1)는 그대로 읽습니다.
+- 식, `WHERE`, `GROUP BY`, `ORDER BY` 안의 잘못된 컬럼이나 함수는 행을 계산할 때 오류가 납니다. 대상 행이 없으면 오류 없이 빈 결과가 나오므로, 쿼리는 데이터가 있는 상태에서 확인하세요.
+- FROM 절 서브쿼리, `UNION`, CTE 를 지원하지 않습니다.
+- Hibernate 에서 중복 키는 `ConstraintViolationException`(SQLState `23505`)이지만 `getKind()` 는 `OTHER` 이고, 락 대기 초과(`55P03`)는 `GenericJDBCException` 으로 나옵니다. SQLState 로 구분하세요.
 - 복합 외래키(`FOREIGN KEY (a, b)`)는 `0A000` 으로 거부합니다.
 - 두 테이블이 서로를 `ON UPDATE CASCADE` 로 참조하면 `23503` 이 날 수 있습니다. 연쇄 동작의 자식 행 탐색은 인덱스를 쓰지 않습니다.
 - 다중 행을 돌려주는 스칼라 서브쿼리는 첫 행을 씁니다(`21000` 미발생). `UPDATE` / `DELETE` 안의 서브쿼리는 문장 시작 시점의 스냅샷이 아닙니다.

@@ -65,7 +65,7 @@ public class SeonSqlException extends RuntimeException {
         if (state.equals(SqlState.LOCK_TIMEOUT.getCode())) {
             return new SQLTransientException(message, state, cause);
         }
-        if (state.startsWith("08")) {
+        if (state.startsWith("08") || state.equals(SqlState.DATABASE_IN_USE.getCode())) {
             return new SQLNonTransientConnectionException(message, state, cause);
         }
         if (state.equals(SqlState.UNSUPPORTED_FEATURE.getCode())) {

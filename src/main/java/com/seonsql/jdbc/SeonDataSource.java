@@ -6,6 +6,7 @@ import com.seonsql.exception.SqlState;
 import javax.sql.DataSource;
 import java.io.PrintWriter;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.util.Properties;
@@ -68,7 +69,7 @@ public final class SeonDataSource implements DataSource {
         if (pwd != null) {
             props.setProperty("password", pwd);
         }
-        return driver.connect(url, props);
+        return driver.connect(url, props, loginTimeout > 0 ? loginTimeout : DriverManager.getLoginTimeout());
     }
 
     @Override

@@ -10,12 +10,24 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /** Open databases by key; a file database stays open until JVM shutdown, which checkpoints and closes it. */
 public final class DatabaseRegistry {
     private static final Map<String, SeonDatabase> INSTANCES = new ConcurrentHashMap<>();
     private static final Map<String, InitGuard> INIT_GUARDS = new ConcurrentHashMap<>();
+    private static final Map<String, Gate> GATES = new ConcurrentHashMap<>();
+    private static final System.Logger LOG = System.getLogger(DatabaseRegistry.class.getName());
+    private static volatile CloseListener closeListener;
+
+    /** Ends outside users of a database before it closes; both calls may block for a bounded time. */
+    public interface CloseListener {
+        void beforeClose(String canonicalKey);
+
+        void beforeCloseAll();
+    }
 
     static {
         Runtime.getRuntime().addShutdownHook(new Thread(DatabaseRegistry::closeAll));
@@ -24,19 +36,104 @@ public final class DatabaseRegistry {
     private DatabaseRegistry() {
     }
 
+    /** One listener per JVM. @return the listener this one replaces, or null */
+    public static CloseListener setCloseListener(CloseListener listener) {
+        CloseListener previous = closeListener;
+        closeListener = listener;
+        return previous;
+    }
+
+    /**
+     * Runs a connect that opens a database and may serve it; no close of the key runs in between.
+     * @implNote a remote login must not come through here: a close waits for the remote sessions to end
+     */
+    public static <T> T connecting(String canonicalKey, Supplier<T> connect) {
+        Gate gate = enterGate(canonicalKey);
+        try {
+            gate.lock.readLock().lock();
+            try {
+                try {
+                    return connect.get();
+                } finally {
+                    INSTANCES.computeIfPresent(canonicalKey, (k, db) -> {
+                        if (gate.newcomers != null && gate.newcomers.contains(Thread.currentThread())) {
+                            gate.newcomers = null;
+                        }
+                        return db;
+                    });
+                }
+            } finally {
+                gate.lock.readLock().unlock();
+            }
+        } finally {
+            leaveGate(canonicalKey);
+        }
+    }
+
+    /**
+     * Gives the database of a failing connect back: closes it if a running connect opened it and nobody else has it.
+     * @param cause why the connect fails; a failure to close is only added to it
+     * @implNote runs under the shared lock the connect holds; waiting for the exclusive one would never end
+     */
+    public static void abandon(String canonicalKey, Throwable cause) {
+        try {
+            INSTANCES.computeIfPresent(canonicalKey, (k, db) -> {
+                Gate gate = GATES.get(k);
+                if (gate == null || gate.newcomers == null || !gate.newcomers.remove(Thread.currentThread())
+                        || !gate.newcomers.isEmpty()) {
+                    return db;
+                }
+                gate.newcomers = null;
+                InitGuard guard = INIT_GUARDS.get(k);
+                if (guard != null) {
+                    guard.passed = null;
+                }
+                db.close();
+                return null;
+            });
+        } catch (RuntimeException | Error closeFailure) {
+            cause.addSuppressed(closeFailure);
+        }
+    }
+
+    private static Gate enterGate(String canonicalKey) {
+        return GATES.compute(canonicalKey, (k, existing) -> {
+            Gate gate = existing == null ? new Gate() : existing;
+            gate.users++;
+            return gate;
+        });
+    }
+
+    private static void leaveGate(String canonicalKey) {
+        GATES.computeIfPresent(canonicalKey, (k, gate) -> --gate.users == 0 ? null : gate);
+    }
+
     /**
      * Returns the shared instance; a poisoned file database is closed and reopened, which replays its WAL.
      * @implNote a poisoned in-memory database is kept as is: reopening it would silently drop all data
      */
     public static SeonDatabase getOrOpen(String canonicalKey, Path basePath) {
         return INSTANCES.compute(canonicalKey, (k, existing) -> {
+            Gate gate = GATES.get(k);
+            boolean isConnecting = gate != null && gate.lock.getReadHoldCount() > 0;
             if (existing != null && !existing.isClosed()) {
                 if (!existing.isPoisoned() || existing.isInMemory()) {
+                    if (gate != null && gate.newcomers != null) {
+                        if (isConnecting) {
+                            gate.newcomers.add(Thread.currentThread());
+                        } else {
+                            gate.newcomers = null;
+                        }
+                    }
                     return existing;
                 }
                 existing.close();
             }
-            return new SeonDatabase(canonicalKey, basePath, SeonDatabase.DEFAULT_BUFFER_POOL_SIZE);
+            SeonDatabase opened = new SeonDatabase(canonicalKey, basePath, SeonDatabase.DEFAULT_BUFFER_POOL_SIZE);
+            if (gate != null) {
+                gate.newcomers = isConnecting ? new HashSet<>(Set.of(Thread.currentThread())) : null;
+            }
+            return opened;
         });
     }
 
@@ -85,41 +182,91 @@ public final class DatabaseRegistry {
         }
     }
 
-    /** Waits for a running initializer of the key, so it never races a new instance opened after the close. */
+    /** Waits for running connects and initializers of the key, so none races an instance opened after the close. */
     public static void closeAndRemove(String canonicalKey) {
-        InitGuard guard = INIT_GUARDS.get(canonicalKey);
-        if (guard != null) {
-            guard.lock.lock();
-        }
+        Gate gate = enterGate(canonicalKey);
         try {
-            INIT_GUARDS.remove(canonicalKey);
-            SeonDatabase db = INSTANCES.remove(canonicalKey);
-            if (db != null) {
-                db.close();
+            gate.lock.writeLock().lock();
+            try {
+                InitGuard guard = INIT_GUARDS.get(canonicalKey);
+                if (guard != null) {
+                    guard.lock.lock();
+                }
+                try {
+                    closeInstance(canonicalKey);
+                } finally {
+                    if (guard != null) {
+                        guard.lock.unlock();
+                    }
+                }
+            } finally {
+                gate.lock.writeLock().unlock();
             }
         } finally {
-            if (guard != null) {
-                guard.lock.unlock();
+            leaveGate(canonicalKey);
+        }
+    }
+
+    /** Waits 3 seconds at most for running connects: the one that called System.exit never ends. */
+    public static void closeAll() {
+        notifyListener(CloseListener::beforeCloseAll);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        for (String key : INSTANCES.keySet()) {
+            Gate gate = enterGate(key);
+            boolean isLocked = false;
+            try {
+                isLocked = gate.lock.writeLock()
+                        .tryLock(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                closeInstance(key);
+            } catch (Exception ignored) {
+            } finally {
+                if (isLocked) {
+                    gate.lock.writeLock().unlock();
+                }
+                leaveGate(key);
             }
         }
     }
 
-    public static void closeAll() {
-        for (String key : INSTANCES.keySet()) {
-            SeonDatabase db = INSTANCES.remove(key);
-            if (db != null) {
-                try {
-                    db.close();
-                } catch (Exception ignored) {
-                }
-            }
+    private static void closeInstance(String canonicalKey) {
+        notifyListener(listener -> listener.beforeClose(canonicalKey));
+        INIT_GUARDS.remove(canonicalKey);
+        // closed inside the map operation, so a plain getOrOpen waits for the file lock to be free
+        INSTANCES.computeIfPresent(canonicalKey, (k, db) -> {
+            db.close();
+            return null;
+        });
+    }
+
+    private static void notifyListener(Consumer<CloseListener> call) {
+        CloseListener listener = closeListener;
+        if (listener == null) {
+            return;
         }
-        INIT_GUARDS.clear();
+        try {
+            call.accept(listener);
+        } catch (RuntimeException | Error e) {
+            LOG.log(System.Logger.Level.WARNING, "Close listener failed; the database is closed anyway", e);
+        }
+    }
+
+    /** Shared by connects, exclusive for a close. */
+    private static final class Gate {
+        private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+        // changed only inside map operations on its key
+        private int users;
+        // running connects that share an instance one of them opened, null once anyone keeps it;
+        // changed only inside INSTANCES operations on its key
+        private Set<Thread> newcomers;
     }
 
     private static final class InitGuard {
         private final ReentrantLock lock = new ReentrantLock();
-        // replaced as a whole under the lock, so the fast path reads it without the lock
+        // set under the lock and replaced as a whole, so the fast path reads it without the lock
         private volatile Passed passed;
 
         private boolean hasPassed(SeonDatabase db, String initId) {

@@ -28,6 +28,7 @@ data/
 *.db
 *.wal
 *.cat
+*.lock
 *.tmp
 *.log
 

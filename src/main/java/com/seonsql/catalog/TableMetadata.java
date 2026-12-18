@@ -147,6 +147,15 @@ public final class TableMetadata {
         rebuildColumnIndex();
     }
 
+    /** Replaces the definition of the column with the same name; callers make sure the stored values still fit. */
+    public void replaceColumn(ColumnDefinition col) {
+        int idx = getColumnIndex(col.getName());
+        if (idx < 0) {
+            throw new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "Column not found: " + col.getName());
+        }
+        columns.set(idx, col);
+    }
+
     public void setPrimaryKey(List<String> pkColumns) {
         primaryKeyColumns.clear();
         primaryKeyColumns.addAll(pkColumns);
