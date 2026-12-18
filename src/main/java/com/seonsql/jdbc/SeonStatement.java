@@ -1,6 +1,7 @@
 package com.seonsql.jdbc;
 
 import com.seonsql.engine.QueryResult;
+import com.seonsql.engine.SqlSession;
 import com.seonsql.exception.SeonSqlException;
 import com.seonsql.exception.SqlState;
 import com.seonsql.type.DataType;
@@ -68,19 +69,19 @@ public class SeonStatement implements Statement {
 
     protected ResultSet runQuery(String sql, List<Value> params) throws SQLException {
         ensureOpen();
-        applyResult(connection.executeSql(sql, params, SeonConnection.Expect.QUERY));
+        applyResult(connection.executeSql(sql, params, SqlSession.Expect.QUERY, maxRows));
         return currentResultSet;
     }
 
     protected int runUpdate(String sql, List<Value> params) throws SQLException {
         ensureOpen();
-        applyResult(connection.executeSql(sql, params, SeonConnection.Expect.UPDATE));
+        applyResult(connection.executeSql(sql, params, SqlSession.Expect.UPDATE, maxRows));
         return Math.max(0, currentUpdateCount);
     }
 
     protected boolean runAny(String sql, List<Value> params) throws SQLException {
         ensureOpen();
-        return applyResult(connection.executeSql(sql, params, SeonConnection.Expect.ANY));
+        return applyResult(connection.executeSql(sql, params, SqlSession.Expect.ANY, maxRows));
     }
 
     @Override
@@ -280,7 +281,7 @@ public class SeonStatement implements Statement {
             BatchEntry entry = entries.get(i);
             QueryResult result;
             try {
-                result = connection.executeSql(entry.sql(), entry.params(), SeonConnection.Expect.UPDATE);
+                result = connection.executeSql(entry.sql(), entry.params(), SqlSession.Expect.UPDATE, maxRows);
             } catch (SQLException e) {
                 throw new BatchUpdateException(e.getMessage(), e.getSQLState(), e.getErrorCode(), Arrays.copyOf(counts, i), e);
             }

@@ -1,11 +1,7 @@
 package com.seonsql.jdbc;
 
-import com.seonsql.catalog.ColumnDefinition;
-import com.seonsql.catalog.ForeignKeyDefinition;
-import com.seonsql.catalog.IndexDefinition;
-import com.seonsql.catalog.TableMetadata;
+import com.seonsql.engine.CatalogQueries;
 import com.seonsql.engine.QueryResult;
-import com.seonsql.exception.SeonSqlException;
 import com.seonsql.type.DataType;
 import com.seonsql.type.Value;
 
@@ -15,9 +11,10 @@ import java.sql.ResultSet;
 import java.sql.RowIdLifetime;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
-import java.util.function.Supplier;
 
 public final class SeonDatabaseMetaData implements DatabaseMetaData {
     private final SeonConnection connection;
@@ -94,237 +91,54 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
     @Override
     public ResultSet getTables(String catalog, String schemaPattern, String tableNamePattern, String[] types)
             throws SQLException {
-        return catalogQuery(() -> tables(tableNamePattern, types));
+        List<String> args = new ArrayList<>();
+        args.add(tableNamePattern);
+        if (types != null) {
+            args.addAll(Arrays.asList(types));
+        }
+        return catalogQuery(CatalogQueries.Kind.TABLES, args);
     }
 
     @Override
     public ResultSet getColumns(String catalog, String schemaPattern, String tableNamePattern, String columnNamePattern)
             throws SQLException {
-        return catalogQuery(() -> columns(tableNamePattern, columnNamePattern));
+        return catalogQuery(CatalogQueries.Kind.COLUMNS, Arrays.asList(tableNamePattern, columnNamePattern));
     }
 
     @Override
     public ResultSet getPrimaryKeys(String catalog, String schema, String table) throws SQLException {
-        return catalogQuery(() -> primaryKeys(table));
+        return catalogQuery(CatalogQueries.Kind.PRIMARY_KEYS, Collections.singletonList(table));
     }
 
     @Override
     public ResultSet getIndexInfo(String catalog, String schema, String table, boolean unique, boolean approximate)
             throws SQLException {
-        return catalogQuery(() -> indexInfo(table, unique));
+        return catalogQuery(CatalogQueries.Kind.INDEX_INFO, Arrays.asList(table, String.valueOf(unique)));
     }
 
     @Override
     public ResultSet getImportedKeys(String catalog, String schema, String table) throws SQLException {
-        return catalogQuery(() -> importedKeys(table));
+        return catalogQuery(CatalogQueries.Kind.IMPORTED_KEYS, Collections.singletonList(table));
     }
 
     /** @throws SQLException 08003 on a closed connection; engine failures keep their SQLSTATE */
-    private ResultSet catalogQuery(Supplier<ResultSet> query) throws SQLException {
-        connection.ensureOpen();
-        try {
-            return query.get();
-        } catch (RuntimeException e) {
-            throw SeonSqlException.toSQLException(e);
-        }
-    }
-
-    private ResultSet tables(String tableNamePattern, String[] types) {
-        List<QueryResult.ResultColumn> cols = List.of(
-                col("TABLE_CAT", DataType.VARCHAR),
-                col("TABLE_SCHEM", DataType.VARCHAR),
-                col("TABLE_NAME", DataType.VARCHAR),
-                col("TABLE_TYPE", DataType.VARCHAR),
-                col("REMARKS", DataType.VARCHAR),
-                col("TYPE_CAT", DataType.VARCHAR),
-                col("TYPE_SCHEM", DataType.VARCHAR),
-                col("TYPE_NAME", DataType.VARCHAR),
-                col("SELF_REFERENCING_COL_NAME", DataType.VARCHAR),
-                col("REF_GENERATION", DataType.VARCHAR)
-        );
-        boolean includeTable = types == null || types.length == 0;
-        if (!includeTable) {
-            for (String t : types) {
-                if ("TABLE".equalsIgnoreCase(t)) {
-                    includeTable = true;
-                    break;
-                }
-            }
-        }
-        List<Value[]> rows = new ArrayList<>();
-        if (includeTable) {
-            for (TableMetadata meta : connection.getDatabase().getCatalog().getAllTables()) {
-                if (matchesPattern(meta.getTableName(), tableNamePattern)) {
-                    rows.add(new Value[]{
-                            Value.ofVarchar("PUBLIC"),
-                            Value.ofVarchar("PUBLIC"),
-                            Value.ofVarchar(meta.getTableName()),
-                            Value.ofVarchar("TABLE"),
-                            Value.ofVarchar(""),
-                            Value.NULL,
-                            Value.NULL,
-                            Value.NULL,
-                            Value.NULL,
-                            Value.NULL
-                    });
-                }
-            }
-        }
-        return new SeonResultSet(null, cols, rows);
-    }
-
-    private ResultSet columns(String tableNamePattern, String columnNamePattern) {
-        List<QueryResult.ResultColumn> cols = List.of(
-                col("TABLE_CAT", DataType.VARCHAR),
-                col("TABLE_SCHEM", DataType.VARCHAR),
-                col("TABLE_NAME", DataType.VARCHAR),
-                col("COLUMN_NAME", DataType.VARCHAR),
-                col("DATA_TYPE", DataType.INT),
-                col("TYPE_NAME", DataType.VARCHAR),
-                col("COLUMN_SIZE", DataType.INT),
-                col("BUFFER_LENGTH", DataType.INT),
-                col("DECIMAL_DIGITS", DataType.INT),
-                col("NUM_PREC_RADIX", DataType.INT),
-                col("NULLABLE", DataType.INT),
-                col("REMARKS", DataType.VARCHAR),
-                col("COLUMN_DEF", DataType.VARCHAR),
-                col("SQL_DATA_TYPE", DataType.INT),
-                col("SQL_DATETIME_SUB", DataType.INT),
-                col("CHAR_OCTET_LENGTH", DataType.INT),
-                col("ORDINAL_POSITION", DataType.INT),
-                col("IS_NULLABLE", DataType.VARCHAR),
-                col("SCOPE_CATALOG", DataType.VARCHAR),
-                col("SCOPE_SCHEMA", DataType.VARCHAR),
-                col("SCOPE_TABLE", DataType.VARCHAR),
-                col("SOURCE_DATA_TYPE", DataType.INT),
-                col("IS_AUTOINCREMENT", DataType.VARCHAR),
-                col("IS_GENERATEDCOLUMN", DataType.VARCHAR)
-        );
-        List<Value[]> rows = new ArrayList<>();
-        for (TableMetadata meta : connection.getDatabase().getCatalog().getAllTables()) {
-            if (!matchesPattern(meta.getTableName(), tableNamePattern)) {
-                continue;
-            }
-            List<ColumnDefinition> colDefs = meta.getColumns();
-            for (int i = 0; i < colDefs.size(); i++) {
-                ColumnDefinition cd = colDefs.get(i);
-                if (!matchesPattern(cd.getName(), columnNamePattern)) {
-                    continue;
-                }
-                int colSize = cd.getLength() > 0 ? cd.getLength() : cd.getType().getDisplaySize();
-                rows.add(new Value[]{
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar(meta.getTableName()),
-                        Value.ofVarchar(cd.getName()),
-                        Value.ofInt(cd.getType().getJdbcType()),
-                        Value.ofVarchar(cd.getType().getSqlName()),
-                        Value.ofInt(colSize),
-                        Value.ofInt(0),
-                        Value.ofInt(cd.getScale()),
-                        Value.ofInt(10),
-                        Value.ofInt(cd.isNullable() ? columnNullable : columnNoNulls),
-                        Value.ofVarchar(""),
-                        cd.getDefaultLiteral() == null ? Value.NULL : Value.ofVarchar(cd.getDefaultLiteral()),
-                        Value.ofInt(0),
-                        Value.ofInt(0),
-                        Value.ofInt(colSize),
-                        Value.ofInt(i + 1),
-                        Value.ofVarchar(cd.isNullable() ? "YES" : "NO"),
-                        Value.NULL,
-                        Value.NULL,
-                        Value.NULL,
-                        Value.NULL,
-                        Value.ofVarchar(cd.isAutoIncrement() ? "YES" : "NO"),
-                        Value.ofVarchar(cd.isAutoIncrement() ? "YES" : "NO")
-                });
-            }
-        }
-        return new SeonResultSet(null, cols, rows);
-    }
-
-    private ResultSet primaryKeys(String table) {
-        List<QueryResult.ResultColumn> cols = List.of(
-                col("TABLE_CAT", DataType.VARCHAR),
-                col("TABLE_SCHEM", DataType.VARCHAR),
-                col("TABLE_NAME", DataType.VARCHAR),
-                col("COLUMN_NAME", DataType.VARCHAR),
-                col("KEY_SEQ", DataType.INT),
-                col("PK_NAME", DataType.VARCHAR)
-        );
-        List<Value[]> rows = new ArrayList<>();
-        if (table != null && connection.getDatabase().getCatalog().hasTable(table)) {
-            TableMetadata meta = connection.getDatabase().getCatalog().getTable(table);
-            List<String> pkCols = meta.getPrimaryKeyColumns();
-            for (int i = 0; i < pkCols.size(); i++) {
-                rows.add(new Value[]{
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar(meta.getTableName()),
-                        Value.ofVarchar(pkCols.get(i)),
-                        Value.ofInt(i + 1),
-                        Value.ofVarchar("PK_" + meta.getTableName())
-                });
-            }
-        }
-        return new SeonResultSet(null, cols, rows);
-    }
-
-    private ResultSet indexInfo(String table, boolean unique) {
-        List<QueryResult.ResultColumn> cols = List.of(
-                col("TABLE_CAT", DataType.VARCHAR),
-                col("TABLE_SCHEM", DataType.VARCHAR),
-                col("TABLE_NAME", DataType.VARCHAR),
-                col("NON_UNIQUE", DataType.BOOLEAN),
-                col("INDEX_QUALIFIER", DataType.VARCHAR),
-                col("INDEX_NAME", DataType.VARCHAR),
-                col("TYPE", DataType.INT),
-                col("ORDINAL_POSITION", DataType.INT),
-                col("COLUMN_NAME", DataType.VARCHAR),
-                col("ASC_OR_DESC", DataType.VARCHAR),
-                col("CARDINALITY", DataType.BIGINT),
-                col("PAGES", DataType.BIGINT),
-                col("FILTER_CONDITION", DataType.VARCHAR)
-        );
-        List<Value[]> rows = new ArrayList<>();
-        if (table != null && connection.getDatabase().getCatalog().hasTable(table)) {
-            TableMetadata meta = connection.getDatabase().getCatalog().getTable(table);
-            for (IndexDefinition def : connection.getDatabase().collectEffectiveIndexes(meta)) {
-                if (unique && !def.isUnique()) {
-                    continue;
-                }
-                List<String> idxCols = def.getColumns();
-                for (int i = 0; i < idxCols.size(); i++) {
-                    rows.add(new Value[]{
-                            Value.ofVarchar("PUBLIC"),
-                            Value.ofVarchar("PUBLIC"),
-                            Value.ofVarchar(meta.getTableName()),
-                            Value.ofBoolean(!def.isUnique()),
-                            Value.ofVarchar("PUBLIC"),
-                            Value.ofVarchar(def.getName()),
-                            Value.ofInt(tableIndexOther),
-                            Value.ofInt(i + 1),
-                            Value.ofVarchar(idxCols.get(i)),
-                            Value.ofVarchar("A"),
-                            Value.ofBigInt(0L),
-                            Value.ofBigInt(0L),
-                            Value.NULL
-                    });
-                }
-            }
-        }
-        return new SeonResultSet(null, cols, rows);
+    private ResultSet catalogQuery(CatalogQueries.Kind kind, List<String> args) throws SQLException {
+        QueryResult result = connection.metadata(kind, args);
+        return new SeonResultSet(null, result.getColumns(), result.getRows());
     }
 
     @Override
     public ResultSet getSchemas() {
-        List<QueryResult.ResultColumn> cols = List.of(col("TABLE_SCHEM", DataType.VARCHAR), col("TABLE_CATALOG", DataType.VARCHAR));
-        return new SeonResultSet(null, cols, Collections.singletonList(new Value[]{Value.ofVarchar("PUBLIC"), Value.ofVarchar("PUBLIC")}));
+        return getSchemas(null, null);
     }
 
     @Override
     public ResultSet getSchemas(String catalog, String schemaPattern) {
-        return getSchemas();
+        List<QueryResult.ResultColumn> cols = List.of(col("TABLE_SCHEM", DataType.VARCHAR), col("TABLE_CATALOG", DataType.VARCHAR));
+        List<Value[]> rows = CatalogQueries.matchesPattern("PUBLIC", schemaPattern)
+                ? Collections.singletonList(new Value[]{Value.ofVarchar("PUBLIC"), Value.ofVarchar("PUBLIC")})
+                : List.of();
+        return new SeonResultSet(null, cols, rows);
     }
 
     @Override
@@ -345,34 +159,62 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
                 col("TYPE_NAME", DataType.VARCHAR),
                 col("DATA_TYPE", DataType.INT),
                 col("PRECISION", DataType.INT),
-                col("NULLABLE", DataType.INT)
+                col("LITERAL_PREFIX", DataType.VARCHAR),
+                col("LITERAL_SUFFIX", DataType.VARCHAR),
+                col("CREATE_PARAMS", DataType.VARCHAR),
+                col("NULLABLE", DataType.INT),
+                col("CASE_SENSITIVE", DataType.BOOLEAN),
+                col("SEARCHABLE", DataType.INT),
+                col("UNSIGNED_ATTRIBUTE", DataType.BOOLEAN),
+                col("FIXED_PREC_SCALE", DataType.BOOLEAN),
+                col("AUTO_INCREMENT", DataType.BOOLEAN),
+                col("LOCAL_TYPE_NAME", DataType.VARCHAR),
+                col("MINIMUM_SCALE", DataType.INT),
+                col("MAXIMUM_SCALE", DataType.INT),
+                col("SQL_DATA_TYPE", DataType.INT),
+                col("SQL_DATETIME_SUB", DataType.INT),
+                col("NUM_PREC_RADIX", DataType.INT)
         );
+        DataType[] types = DataType.values();
+        Arrays.sort(types, Comparator.comparingInt(DataType::getJdbcType));
         List<Value[]> rows = new ArrayList<>();
-        for (DataType dt : DataType.values()) {
+        for (DataType dt : types) {
+            boolean isQuoted = dt == DataType.VARCHAR || dt == DataType.DATE || dt == DataType.TIMESTAMP;
+            String createParams = switch (dt) {
+                case DECIMAL -> "precision,scale";
+                case VARCHAR -> "length";
+                default -> null;
+            };
             rows.add(new Value[]{
                     Value.ofVarchar(dt.getSqlName()),
                     Value.ofInt(dt.getJdbcType()),
                     Value.ofInt(dt.getDisplaySize()),
-                    Value.ofInt(typeNullable)
+                    Value.ofVarchar(isQuoted ? "'" : null),
+                    Value.ofVarchar(isQuoted ? "'" : null),
+                    Value.ofVarchar(createParams),
+                    Value.ofInt(typeNullable),
+                    Value.ofBoolean(dt == DataType.VARCHAR),
+                    Value.ofInt(typeSearchable),
+                    Value.ofBoolean(false),
+                    Value.ofBoolean(false),
+                    Value.ofBoolean(dt == DataType.INT || dt == DataType.BIGINT),
+                    Value.NULL,
+                    Value.ofInt(0),
+                    Value.ofInt(dt == DataType.DECIMAL ? dt.getDisplaySize() : 0),
+                    Value.ofInt(0),
+                    Value.ofInt(0),
+                    dt.isNumeric() ? Value.ofInt(10) : Value.NULL
             });
         }
         return new SeonResultSet(null, cols, rows);
     }
 
-    private QueryResult.ResultColumn col(String name, DataType type) {
+    private static QueryResult.ResultColumn col(String name, DataType type) {
         return new QueryResult.ResultColumn("", name, name, type, true);
     }
 
-    private boolean matchesPattern(String value, String pattern) {
-        if (pattern == null || "%".equals(pattern)) {
-            return true;
-        }
-        String regex = "^" + pattern.replace(".", "\\.").replace("%", ".*").replace("_", ".") + "$";
-        return value.toLowerCase().matches(regex.toLowerCase());
-    }
-
-    private ResultSet emptyResultSet() {
-        return new SeonResultSet(null, Collections.emptyList(), Collections.emptyList());
+    private static ResultSet emptyResult(QueryResult.ResultColumn... cols) {
+        return new SeonResultSet(null, List.of(cols), List.of());
     }
 
     @Override
@@ -412,7 +254,7 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean usesLocalFiles() {
-        return !connection.getDatabase().isInMemory();
+        return !connection.isInMemory();
     }
 
     @Override
@@ -928,90 +770,101 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getProcedures(String catalog, String schemaPattern, String procedureNamePattern) {
-        return emptyResultSet();
+        return emptyResult(
+                col("PROCEDURE_CAT", DataType.VARCHAR),
+                col("PROCEDURE_SCHEM", DataType.VARCHAR),
+                col("PROCEDURE_NAME", DataType.VARCHAR),
+                col("RESERVED1", DataType.VARCHAR),
+                col("RESERVED2", DataType.VARCHAR),
+                col("RESERVED3", DataType.VARCHAR),
+                col("REMARKS", DataType.VARCHAR),
+                col("PROCEDURE_TYPE", DataType.INT),
+                col("SPECIFIC_NAME", DataType.VARCHAR)
+        );
     }
 
     @Override
     public ResultSet getProcedureColumns(String catalog, String schemaPattern, String procedureNamePattern, String columnNamePattern) {
-        return emptyResultSet();
+        return emptyResult(
+                col("PROCEDURE_CAT", DataType.VARCHAR),
+                col("PROCEDURE_SCHEM", DataType.VARCHAR),
+                col("PROCEDURE_NAME", DataType.VARCHAR),
+                col("COLUMN_NAME", DataType.VARCHAR),
+                col("COLUMN_TYPE", DataType.INT),
+                col("DATA_TYPE", DataType.INT),
+                col("TYPE_NAME", DataType.VARCHAR),
+                col("PRECISION", DataType.INT),
+                col("LENGTH", DataType.INT),
+                col("SCALE", DataType.INT),
+                col("RADIX", DataType.INT),
+                col("NULLABLE", DataType.INT),
+                col("REMARKS", DataType.VARCHAR),
+                col("COLUMN_DEF", DataType.VARCHAR),
+                col("SQL_DATA_TYPE", DataType.INT),
+                col("SQL_DATETIME_SUB", DataType.INT),
+                col("CHAR_OCTET_LENGTH", DataType.INT),
+                col("ORDINAL_POSITION", DataType.INT),
+                col("IS_NULLABLE", DataType.VARCHAR),
+                col("SPECIFIC_NAME", DataType.VARCHAR)
+        );
     }
 
     @Override
     public ResultSet getColumnPrivileges(String catalog, String schema, String table, String columnNamePattern) {
-        return emptyResultSet();
+        return emptyResult(
+                col("TABLE_CAT", DataType.VARCHAR),
+                col("TABLE_SCHEM", DataType.VARCHAR),
+                col("TABLE_NAME", DataType.VARCHAR),
+                col("COLUMN_NAME", DataType.VARCHAR),
+                col("GRANTOR", DataType.VARCHAR),
+                col("GRANTEE", DataType.VARCHAR),
+                col("PRIVILEGE", DataType.VARCHAR),
+                col("IS_GRANTABLE", DataType.VARCHAR)
+        );
     }
 
     @Override
     public ResultSet getTablePrivileges(String catalog, String schemaPattern, String tableNamePattern) {
-        return emptyResultSet();
+        return emptyResult(
+                col("TABLE_CAT", DataType.VARCHAR),
+                col("TABLE_SCHEM", DataType.VARCHAR),
+                col("TABLE_NAME", DataType.VARCHAR),
+                col("GRANTOR", DataType.VARCHAR),
+                col("GRANTEE", DataType.VARCHAR),
+                col("PRIVILEGE", DataType.VARCHAR),
+                col("IS_GRANTABLE", DataType.VARCHAR)
+        );
     }
 
     @Override
-    public ResultSet getBestRowIdentifier(String catalog, String schema, String table, int scope, boolean nullable) {
-        return emptyResultSet();
+    public ResultSet getBestRowIdentifier(String catalog, String schema, String table, int scope, boolean nullable)
+            throws SQLException {
+        return catalogQuery(CatalogQueries.Kind.BEST_ROW_IDENTIFIER, Collections.singletonList(table));
     }
 
     @Override
     public ResultSet getVersionColumns(String catalog, String schema, String table) {
-        return emptyResultSet();
-    }
-
-    private ResultSet importedKeys(String table) {
-        List<QueryResult.ResultColumn> cols = List.of(
-                col("PKTABLE_CAT", DataType.VARCHAR),
-                col("PKTABLE_SCHEM", DataType.VARCHAR),
-                col("PKTABLE_NAME", DataType.VARCHAR),
-                col("PKCOLUMN_NAME", DataType.VARCHAR),
-                col("FKTABLE_CAT", DataType.VARCHAR),
-                col("FKTABLE_SCHEM", DataType.VARCHAR),
-                col("FKTABLE_NAME", DataType.VARCHAR),
-                col("FKCOLUMN_NAME", DataType.VARCHAR),
-                col("KEY_SEQ", DataType.INT),
-                col("UPDATE_RULE", DataType.INT),
-                col("DELETE_RULE", DataType.INT),
-                col("FK_NAME", DataType.VARCHAR),
-                col("PK_NAME", DataType.VARCHAR),
-                col("DEFERRABILITY", DataType.INT)
+        return emptyResult(
+                col("SCOPE", DataType.INT),
+                col("COLUMN_NAME", DataType.VARCHAR),
+                col("DATA_TYPE", DataType.INT),
+                col("TYPE_NAME", DataType.VARCHAR),
+                col("COLUMN_SIZE", DataType.INT),
+                col("BUFFER_LENGTH", DataType.INT),
+                col("DECIMAL_DIGITS", DataType.INT),
+                col("PSEUDO_COLUMN", DataType.INT)
         );
-        List<Value[]> rows = new ArrayList<>();
-        if (table != null && connection.getDatabase().getCatalog().hasTable(table)) {
-            TableMetadata meta = connection.getDatabase().getCatalog().getTable(table);
-            int seq = 0;
-            for (ForeignKeyDefinition fk : meta.getForeignKeys()) {
-                seq++;
-                String fkName = (fk.getConstraintName() == null || fk.getConstraintName().isBlank())
-                        ? "FK_" + meta.getTableName() + "_" + fk.getColumnName()
-                        : fk.getConstraintName();
-                rows.add(new Value[]{
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar(fk.getReferencedTable()),
-                        Value.ofVarchar(fk.getReferencedColumn()),
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar(meta.getTableName()),
-                        Value.ofVarchar(fk.getColumnName()),
-                        Value.ofInt(seq),
-                        Value.ofInt(ruleCode(fk.getOnUpdate())),
-                        Value.ofInt(ruleCode(fk.getOnDelete())),
-                        Value.ofVarchar(fkName),
-                        Value.ofVarchar("PK_" + fk.getReferencedTable()),
-                        Value.ofInt(importedKeyNotDeferrable)
-                });
-            }
-        }
-        return new SeonResultSet(null, cols, rows);
     }
 
     @Override
     public ResultSet getExportedKeys(String catalog, String schema, String table) throws SQLException {
-        return catalogQuery(this::emptyResultSet);
+        return catalogQuery(CatalogQueries.Kind.EXPORTED_KEYS, Collections.singletonList(table));
     }
 
     @Override
     public ResultSet getCrossReference(String parentCatalog, String parentSchema, String parentTable, String foreignCatalog, String foreignSchema, String foreignTable)
             throws SQLException {
-        return catalogQuery(this::emptyResultSet);
+        return catalogQuery(CatalogQueries.Kind.CROSS_REFERENCE, Arrays.asList(parentTable, foreignTable));
     }
 
     @Override
@@ -1076,7 +929,15 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getUDTs(String catalog, String schemaPattern, String typeNamePattern, int[] types) {
-        return emptyResultSet();
+        return emptyResult(
+                col("TYPE_CAT", DataType.VARCHAR),
+                col("TYPE_SCHEM", DataType.VARCHAR),
+                col("TYPE_NAME", DataType.VARCHAR),
+                col("CLASS_NAME", DataType.VARCHAR),
+                col("DATA_TYPE", DataType.INT),
+                col("REMARKS", DataType.VARCHAR),
+                col("BASE_TYPE", DataType.INT)
+        );
     }
 
     @Override
@@ -1101,17 +962,51 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getSuperTypes(String catalog, String schemaPattern, String typeNamePattern) {
-        return emptyResultSet();
+        return emptyResult(
+                col("TYPE_CAT", DataType.VARCHAR),
+                col("TYPE_SCHEM", DataType.VARCHAR),
+                col("TYPE_NAME", DataType.VARCHAR),
+                col("SUPERTYPE_CAT", DataType.VARCHAR),
+                col("SUPERTYPE_SCHEM", DataType.VARCHAR),
+                col("SUPERTYPE_NAME", DataType.VARCHAR)
+        );
     }
 
     @Override
     public ResultSet getSuperTables(String catalog, String schemaPattern, String tableNamePattern) {
-        return emptyResultSet();
+        return emptyResult(
+                col("TABLE_CAT", DataType.VARCHAR),
+                col("TABLE_SCHEM", DataType.VARCHAR),
+                col("TABLE_NAME", DataType.VARCHAR),
+                col("SUPERTABLE_NAME", DataType.VARCHAR)
+        );
     }
 
     @Override
     public ResultSet getAttributes(String catalog, String schemaPattern, String typeNamePattern, String attributeNamePattern) {
-        return emptyResultSet();
+        return emptyResult(
+                col("TYPE_CAT", DataType.VARCHAR),
+                col("TYPE_SCHEM", DataType.VARCHAR),
+                col("TYPE_NAME", DataType.VARCHAR),
+                col("ATTR_NAME", DataType.VARCHAR),
+                col("DATA_TYPE", DataType.INT),
+                col("ATTR_TYPE_NAME", DataType.VARCHAR),
+                col("ATTR_SIZE", DataType.INT),
+                col("DECIMAL_DIGITS", DataType.INT),
+                col("NUM_PREC_RADIX", DataType.INT),
+                col("NULLABLE", DataType.INT),
+                col("REMARKS", DataType.VARCHAR),
+                col("ATTR_DEF", DataType.VARCHAR),
+                col("SQL_DATA_TYPE", DataType.INT),
+                col("SQL_DATETIME_SUB", DataType.INT),
+                col("CHAR_OCTET_LENGTH", DataType.INT),
+                col("ORDINAL_POSITION", DataType.INT),
+                col("IS_NULLABLE", DataType.VARCHAR),
+                col("SCOPE_CATALOG", DataType.VARCHAR),
+                col("SCOPE_SCHEMA", DataType.VARCHAR),
+                col("SCOPE_TABLE", DataType.VARCHAR),
+                col("SOURCE_DATA_TYPE", DataType.INT)
+        );
     }
 
     @Override
@@ -1156,22 +1051,65 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public ResultSet getClientInfoProperties() {
-        return emptyResultSet();
+        return emptyResult(
+                col("NAME", DataType.VARCHAR),
+                col("MAX_LEN", DataType.INT),
+                col("DEFAULT_VALUE", DataType.VARCHAR),
+                col("DESCRIPTION", DataType.VARCHAR)
+        );
     }
 
     @Override
     public ResultSet getFunctions(String catalog, String schemaPattern, String functionNamePattern) {
-        return emptyResultSet();
+        return emptyResult(
+                col("FUNCTION_CAT", DataType.VARCHAR),
+                col("FUNCTION_SCHEM", DataType.VARCHAR),
+                col("FUNCTION_NAME", DataType.VARCHAR),
+                col("REMARKS", DataType.VARCHAR),
+                col("FUNCTION_TYPE", DataType.INT),
+                col("SPECIFIC_NAME", DataType.VARCHAR)
+        );
     }
 
     @Override
     public ResultSet getFunctionColumns(String catalog, String schemaPattern, String functionNamePattern, String columnNamePattern) {
-        return emptyResultSet();
+        return emptyResult(
+                col("FUNCTION_CAT", DataType.VARCHAR),
+                col("FUNCTION_SCHEM", DataType.VARCHAR),
+                col("FUNCTION_NAME", DataType.VARCHAR),
+                col("COLUMN_NAME", DataType.VARCHAR),
+                col("COLUMN_TYPE", DataType.INT),
+                col("DATA_TYPE", DataType.INT),
+                col("TYPE_NAME", DataType.VARCHAR),
+                col("PRECISION", DataType.INT),
+                col("LENGTH", DataType.INT),
+                col("SCALE", DataType.INT),
+                col("RADIX", DataType.INT),
+                col("NULLABLE", DataType.INT),
+                col("REMARKS", DataType.VARCHAR),
+                col("CHAR_OCTET_LENGTH", DataType.INT),
+                col("ORDINAL_POSITION", DataType.INT),
+                col("IS_NULLABLE", DataType.VARCHAR),
+                col("SPECIFIC_NAME", DataType.VARCHAR)
+        );
     }
 
     @Override
     public ResultSet getPseudoColumns(String catalog, String schemaPattern, String tableNamePattern, String columnNamePattern) {
-        return emptyResultSet();
+        return emptyResult(
+                col("TABLE_CAT", DataType.VARCHAR),
+                col("TABLE_SCHEM", DataType.VARCHAR),
+                col("TABLE_NAME", DataType.VARCHAR),
+                col("COLUMN_NAME", DataType.VARCHAR),
+                col("DATA_TYPE", DataType.INT),
+                col("COLUMN_SIZE", DataType.INT),
+                col("DECIMAL_DIGITS", DataType.INT),
+                col("NUM_PREC_RADIX", DataType.INT),
+                col("COLUMN_USAGE", DataType.VARCHAR),
+                col("REMARKS", DataType.VARCHAR),
+                col("CHAR_OCTET_LENGTH", DataType.INT),
+                col("IS_NULLABLE", DataType.VARCHAR)
+        );
     }
 
     @Override
@@ -1190,15 +1128,5 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
     @Override
     public boolean isWrapperFor(Class<?> iface) {
         return iface.isInstance(this);
-    }
-
-    private static int ruleCode(ForeignKeyDefinition.Action action) {
-        return switch (action) {
-            case NO_ACTION -> importedKeyNoAction;
-            case RESTRICT -> importedKeyRestrict;
-            case CASCADE -> importedKeyCascade;
-            case SET_NULL -> importedKeySetNull;
-            case SET_DEFAULT -> importedKeySetDefault;
-        };
     }
 }

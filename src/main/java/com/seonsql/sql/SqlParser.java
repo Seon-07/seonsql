@@ -661,6 +661,21 @@ public final class SqlParser {
                     : Statement.AlterTableStmt.AlterAction.DROP_COLUMN;
             return alter(tableName, ifExists, action, null, null, List.of(), null, name, null, ifTargetExists);
         }
+        if (matchKeyword("ALTER")) {
+            matchKeyword("COLUMN");
+            String name = expectIdentifier();
+            if (matchKeyword("SET") && matchKeyword("DATA")) {
+                expectKeyword("TYPE");
+                ParsedType type = parseDataType();
+                if (type.serial()) {
+                    throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "ALTER COLUMN cannot turn " + name + " into a serial column");
+                }
+                ColumnDefinition col = new ColumnDefinition(name, type.type(), true, false, false, false, null,
+                        type.length(), type.precision(), type.scale());
+                return alter(tableName, ifExists, Statement.AlterTableStmt.AlterAction.ALTER_COLUMN_TYPE, col, null, List.of(),
+                        null, null, null, false);
+            }
+        }
         throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unsupported ALTER TABLE form near: " + peek().text());
     }
 
@@ -1244,12 +1259,13 @@ public final class SqlParser {
         return new Expr.CaseExpr(operand, whens, elseExpr);
     }
 
+    /** Reads name, schema.name or catalog.schema.name; there is one catalog and schema, so the qualifiers are ignored. */
     private String parseObjectName() {
-        String first = expectIdentifier();
-        if (match(TokenType.DOT)) {
-            return expectIdentifier();
+        String name = expectIdentifier();
+        for (int qualifiers = 0; qualifiers < 2 && match(TokenType.DOT); qualifiers++) {
+            name = expectIdentifier();
         }
-        return first;
+        return name;
     }
 
     private String parseOptionalAlias() {

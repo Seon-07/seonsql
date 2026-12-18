@@ -11,6 +11,7 @@ import com.seonsql.index.BPlusTree;
 import com.seonsql.index.IndexKey;
 import com.seonsql.storage.BufferFrame;
 import com.seonsql.storage.BufferPoolManager;
+import com.seonsql.storage.DatabaseFileLock;
 import com.seonsql.storage.DiskManager;
 import com.seonsql.storage.FileDiskManager;
 import com.seonsql.storage.MemoryDiskManager;
@@ -52,6 +53,7 @@ public final class SeonDatabase implements AutoCloseable {
     private final String key;
     private final boolean inMemory;
     private final Path catalogPath;
+    private final DatabaseFileLock fileLock;
     private final DiskManager diskManager;
     private final WalManager walManager;
     private final BufferPoolManager bufferPool;
@@ -69,6 +71,8 @@ public final class SeonDatabase implements AutoCloseable {
     private final AtomicLong sequenceAdvances = new AtomicLong(0);
     // written only while holding the writer permit
     private volatile long persistedSequenceAdvances;
+    // replaced as a whole under the writer permit, so metadata reads need no lock
+    private volatile Map<String, TableMetadata> committedTables = Map.of();
     private volatile Transaction currentWriter;
     private volatile String poisonReason;
 
@@ -82,6 +86,7 @@ public final class SeonDatabase implements AutoCloseable {
 
         if (inMemory) {
             this.catalogPath = null;
+            this.fileLock = null;
             this.diskManager = new MemoryDiskManager();
             this.walManager = new WalManager(null);
             this.catalog = new CatalogManager(null);
@@ -90,29 +95,27 @@ public final class SeonDatabase implements AutoCloseable {
             return;
         }
         this.catalogPath = Path.of(basePath + ".cat");
-        DiskManager disk = new FileDiskManager(Path.of(basePath + ".db"));
+        // before any other file is opened: recovery and checkpoint already write to them
+        this.fileLock = DatabaseFileLock.acquire(basePath);
+        DiskManager disk = null;
         WalManager wal = null;
-        boolean recovered;
         try {
+            disk = new FileDiskManager(Path.of(basePath + ".db"));
             wal = new WalManager(Path.of(basePath + ".wal"));
-            recovered = recoverFromWal(disk, wal);
+            boolean recovered = recoverFromWal(disk, wal);
             this.catalog = new CatalogManager(catalogPath);
-        } catch (RuntimeException e) {
-            closeQuietly(wal, disk, e);
-            throw e;
-        }
-        this.diskManager = disk;
-        this.walManager = wal;
-        this.bufferPool = new BufferPoolManager(diskManager, bufferPoolSize);
-        this.bufferPool.setPageWriteListener(new WriterPageListener());
-        try {
+            this.diskManager = disk;
+            this.walManager = wal;
+            this.bufferPool = new BufferPoolManager(diskManager, bufferPoolSize);
+            this.bufferPool.setPageWriteListener(new WriterPageListener());
             initTablesAndIndexes();
+            this.committedTables = catalog.copyTables();
             // a WAL holding only a torn tail or a bare CHECKPOINT must be emptied before new records follow it
             if (recovered || walManager.size() > 0) {
                 checkpoint();
             }
-        } catch (RuntimeException e) {
-            closeQuietly(walManager, diskManager, e);
+        } catch (RuntimeException | Error e) {
+            closeQuietly(wal, disk, fileLock, e);
             throw e;
         }
     }
@@ -155,7 +158,7 @@ public final class SeonDatabase implements AutoCloseable {
         return true;
     }
 
-    private static void closeQuietly(WalManager wal, DiskManager disk, RuntimeException cause) {
+    private static void closeQuietly(WalManager wal, DiskManager disk, DatabaseFileLock fileLock, Throwable cause) {
         try {
             if (wal != null) {
                 wal.close();
@@ -164,7 +167,14 @@ public final class SeonDatabase implements AutoCloseable {
             cause.addSuppressed(e);
         }
         try {
-            disk.close();
+            if (disk != null) {
+                disk.close();
+            }
+        } catch (RuntimeException e) {
+            cause.addSuppressed(e);
+        }
+        try {
+            fileLock.close();
         } catch (RuntimeException e) {
             cause.addSuppressed(e);
         }
@@ -193,6 +203,11 @@ public final class SeonDatabase implements AutoCloseable {
 
     public CatalogManager getCatalog() {
         return catalog;
+    }
+
+    /** Table definitions as of the last committed DDL, by lower-case name. */
+    Map<String, TableMetadata> committedTables() {
+        return committedTables;
     }
 
     public BufferPoolManager getBufferPool() {
@@ -371,23 +386,25 @@ public final class SeonDatabase implements AutoCloseable {
             return;
         }
         LockHandle permit = lockManager.acquireWriterPermit();
-        Map<String, TableMark> marks;
+        Savepoint txScope;
+        Savepoint statementScope;
         try {
-            if (closed.get()) {
-                throw new SeonSqlException(SqlState.CONNECTION_CLOSED, "Database is closed: " + key);
-            }
+            checkOpen();
             checkNotPoisoned();
-            marks = tableMarks();
+            fireCrashHook("writer.begin");
+            Map<String, TableMark> marks = tableMarks();
+            txScope = new Savepoint(marks, 0);
+            statementScope = tx.isInStatement() ? new Savepoint(marks, 0) : null;
             if (walManager.isEnabled()) {
                 walManager.append(tx.getTxId(), WalRecordType.BEGIN, -1, null, false);
             }
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             permit.release();
             throw e;
         }
-        tx.becomeWriter(permit, new Savepoint(marks, 0));
-        if (tx.isInStatement()) {
-            tx.setStatementScope(new Savepoint(marks, 0));
+        tx.becomeWriter(permit, txScope);
+        if (statementScope != null) {
+            tx.setStatementScope(statementScope);
         }
         currentWriter = tx;
     }
@@ -445,6 +462,12 @@ public final class SeonDatabase implements AutoCloseable {
         return poisonReason != null || walManager.isBroken();
     }
 
+    void checkOpen() {
+        if (closed.get()) {
+            throw new SeonSqlException(SqlState.CONNECTION_CLOSED, "Database is closed: " + key);
+        }
+    }
+
     void checkNotPoisoned() {
         if (isPoisoned()) {
             throw poisonedError();
@@ -500,6 +523,7 @@ public final class SeonDatabase implements AutoCloseable {
 
     public void beginStatement(Transaction tx) {
         checkNotPoisoned();
+        checkOpen();
         checkUsable(tx);
         Savepoint scope = !tx.isInStatement() && tx.isWriter()
                 ? new Savepoint(tableMarks(), tx.getIndexJournal().size())
@@ -728,19 +752,25 @@ public final class SeonDatabase implements AutoCloseable {
     private void finishTransaction(Transaction tx) {
         tx.markInactive();
         try {
-            discardMissingTables(tx.releaseAllLocks());
+            if (currentWriter == tx && tx.getTxScope().getCatalogImage() != null && !isPoisoned()) {
+                committedTables = catalog.copyTables();
+            }
         } finally {
-            if (tx.isWriter()) {
-                if (currentWriter == tx) {
-                    currentWriter = null;
-                    // committed pages are covered by the forced COMMIT, rolled back pages hold committed bytes again
-                    if (!isPoisoned()) {
-                        unsyncedBeforeImages.clear();
+            try {
+                discardMissingTables(tx.releaseAllLocks());
+            } finally {
+                if (tx.isWriter()) {
+                    if (currentWriter == tx) {
+                        currentWriter = null;
+                        // committed pages are covered by the forced COMMIT, rolled back pages hold committed bytes again
+                        if (!isPoisoned()) {
+                            unsyncedBeforeImages.clear();
+                        }
                     }
-                }
-                LockHandle permit = tx.takeWriterPermit();
-                if (permit != null) {
-                    permit.release();
+                    LockHandle permit = tx.takeWriterPermit();
+                    if (permit != null) {
+                        permit.release();
+                    }
                 }
             }
         }
@@ -852,8 +882,14 @@ public final class SeonDatabase implements AutoCloseable {
             try {
                 diskManager.close();
             } finally {
-                if (permit != null) {
-                    permit.release();
+                try {
+                    if (fileLock != null) {
+                        fileLock.close();
+                    }
+                } finally {
+                    if (permit != null) {
+                        permit.release();
+                    }
                 }
             }
         }

@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -295,6 +296,7 @@ public final class QueryExecutor {
         switch (stmt.action()) {
             case ADD_COLUMN -> addColumn(meta, stmt, tx);
             case DROP_COLUMN -> dropColumn(meta, stmt);
+            case ALTER_COLUMN_TYPE -> alterColumnType(meta, stmt.addedColumn());
             case ADD_FOREIGN_KEY -> addForeignKey(meta, stmt.addedForeignKey());
             case ADD_UNIQUE -> {
                 for (String col : stmt.constraintColumns()) {
@@ -508,6 +510,33 @@ public final class QueryExecutor {
         if (stmt.addedForeignKey() != null) {
             addForeignKey(meta, stmt.addedForeignKey());
         }
+    }
+
+    /**
+     * Only a VARCHAR length can change; types with the same storage (uuid, enum, text) count as VARCHAR.
+     * @throws SeonSqlException 0A000 another stored type or precision, 22001 an existing value is too long
+     */
+    private void alterColumnType(TableMetadata meta, ColumnDefinition requested) {
+        ColumnDefinition old = meta.getColumn(requested.getName());
+        boolean isSamePrecision = old.getPrecision() == requested.getPrecision() && old.getScale() == requested.getScale();
+        if (old.getType() != requested.getType() || (old.getType() == DataType.DECIMAL && !isSamePrecision)) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE,
+                    "Cannot change the type of column " + meta.getTableName() + "." + old.getName() + " from " + old.getType()
+                            + " to " + requested.getType());
+        }
+        int max = requested.getLength();
+        if (max > 0 && (old.getLength() == 0 || max < old.getLength())) {
+            int idx = meta.getColumnIndex(old.getName());
+            for (TableHeap.HeapRow hr : db.getTableHeap(meta.getTableName()).scanAll()) {
+                Value v = RowCodec.decode(hr.data(), meta.getColumns())[idx];
+                if (!v.isNull() && v.asString().codePointCount(0, v.asString().length()) > max) {
+                    throw new SeonSqlException(SqlState.VALUE_TOO_LONG,
+                            "An existing value is too long for column " + old.getName() + " VARCHAR(" + max + ")");
+                }
+            }
+        }
+        meta.replaceColumn(new ColumnDefinition(old.getName(), old.getType(), old.isNullable(), old.isPrimaryKey(),
+                old.isAutoIncrement(), old.isUnique(), old.getDefaultLiteral(), max, requested.getPrecision(), requested.getScale()));
     }
 
     private void dropColumn(TableMetadata meta, Statement.AlterTableStmt stmt) {
@@ -1212,7 +1241,7 @@ public final class QueryExecutor {
 
         List<ProjectedRow> projected;
         if (hasAggregate) {
-            projected = executeAggregation(stmt, expandedItems, filtered, evaluator);
+            projected = executeAggregation(stmt, expandedItems, layout, filtered, evaluator);
         } else {
             projected = new ArrayList<>(filtered.size());
             for (RowContext ctx : filtered) {
@@ -1418,6 +1447,7 @@ public final class QueryExecutor {
     private List<ProjectedRow> executeAggregation(
             Statement.SelectStmt stmt,
             List<Statement.SelectItem> expandedItems,
+            RowContext.SchemaLayout layout,
             List<RowContext> filtered,
             ExprEvaluator evaluator
     ) {
@@ -1429,7 +1459,22 @@ public final class QueryExecutor {
             for (Expr gExpr : stmt.groupBy()) {
                 Long position = orderByPosition(gExpr);
                 if (position == null) {
-                    groupExprs.add(gExpr);
+                    List<Expr> aliased = List.of();
+                    // a bare name is a column of this query, then a SELECT alias, then a column of the outer query
+                    if (gExpr instanceof Expr.ColumnRef ref && ref.qualifier() == null
+                            && layout.tryResolve(null, ref.columnName()) < 0) {
+                        aliased = expandedItems.stream().filter(item -> ref.columnName().equalsIgnoreCase(item.alias()))
+                                .map(Statement.SelectItem::expr).distinct().toList();
+                        if (aliased.size() > 1) {
+                            throw new SeonSqlException(SqlState.AMBIGUOUS_COLUMN,
+                                    "GROUP BY " + ref.columnName() + " names more than one select item");
+                        }
+                        if (!aliased.isEmpty() && ExprEvaluator.containsAggregate(aliased.get(0))) {
+                            throw new SeonSqlException(SqlState.GROUPING_ERROR,
+                                    "GROUP BY " + ref.columnName() + " refers to an aggregate");
+                        }
+                    }
+                    groupExprs.add(aliased.isEmpty() ? gExpr : aliased.get(0));
                     continue;
                 }
                 if (position < 1 || position > expandedItems.size()) {
@@ -1576,20 +1621,33 @@ public final class QueryExecutor {
                 cols.add(new QueryResult.ResultColumn(slot.tableName(), slot.columnName(), label, slot.type(), slot.nullable()));
             } else {
                 String label = item.alias() != null ? item.alias() : inferLabel(expr, i);
-                DataType type = inferExprType(expr);
+                DataType type = inferExprType(expr, layout);
                 cols.add(new QueryResult.ResultColumn("", label, label, type, true));
             }
         }
         return cols;
     }
 
-    private DataType inferExprType(Expr expr) {
+    private DataType inferExprType(Expr expr, RowContext.SchemaLayout layout) {
+        if (expr instanceof Expr.ColumnRef ref) {
+            int idx = layout.tryResolve(ref.qualifier(), ref.columnName());
+            return idx < 0 ? DataType.VARCHAR : layout.getSlots().get(idx).type();
+        }
+        if (expr instanceof Expr.CaseExpr c) {
+            List<Expr> results = new ArrayList<>(c.whenClauses().stream().map(Expr.WhenClause::result).toList());
+            if (c.elseExpr() != null) {
+                results.add(c.elseExpr());
+            }
+            return commonType(results, layout);
+        }
         if (expr instanceof Expr.FunctionCall fn) {
             return switch (fn.name().toUpperCase()) {
                 case "COUNT" -> DataType.BIGINT;
                 case "AVG" -> DataType.DOUBLE;
                 case "SUM" -> DataType.DECIMAL;
-                case "CURRENT_TIMESTAMP", "NOW" -> DataType.TIMESTAMP;
+                case "COALESCE" -> commonType(fn.args(), layout);
+                case "MIN", "MAX", "ABS", "NULLIF" -> commonType(fn.args().stream().limit(1).toList(), layout);
+                case "CURRENT_TIMESTAMP", "NOW", "DATE_TRUNC" -> DataType.TIMESTAMP;
                 case "CURRENT_DATE" -> DataType.DATE;
                 case "LENGTH", "CHAR_LENGTH" -> DataType.INT;
                 default -> DataType.VARCHAR;
@@ -1605,6 +1663,24 @@ public final class QueryExecutor {
             return DataType.BIGINT;
         }
         return DataType.VARCHAR;
+    }
+
+    /** NULL literals do not count; mixed numbers and mixed dates widen, any other mix is VARCHAR. */
+    private DataType commonType(List<Expr> exprs, RowContext.SchemaLayout layout) {
+        Set<DataType> types = EnumSet.noneOf(DataType.class);
+        for (Expr expr : exprs) {
+            if (!(expr instanceof Expr.Literal lit) || !lit.value().isNull()) {
+                types.add(inferExprType(expr, layout));
+            }
+        }
+        if (types.size() == 1) {
+            return types.iterator().next();
+        }
+        if (types.isEmpty() || !types.stream().allMatch(DataType::isNumeric)) {
+            return types.equals(EnumSet.of(DataType.DATE, DataType.TIMESTAMP)) ? DataType.TIMESTAMP : DataType.VARCHAR;
+        }
+        return types.contains(DataType.DOUBLE) ? DataType.DOUBLE
+                : types.contains(DataType.DECIMAL) ? DataType.DECIMAL : DataType.BIGINT;
     }
 
     private String inferLabel(Expr expr, int index) {

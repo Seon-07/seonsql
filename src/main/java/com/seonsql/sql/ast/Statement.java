@@ -58,6 +58,7 @@ public sealed interface Statement permits
             ADD_CHECK,
             DROP_COLUMN,
             DROP_CONSTRAINT,
+            ALTER_COLUMN_TYPE,
             NOOP
         }
     }
