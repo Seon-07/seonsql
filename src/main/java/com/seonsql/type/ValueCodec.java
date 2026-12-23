@@ -85,7 +85,7 @@ public final class ValueCodec {
                     BigDecimal d = new BigDecimal(new BigInteger(unscaled), scale);
                     yield isDecimalChecked ? Value.ofDecimal(d) : Value.ofStoredDecimal(d);
                 }
-                case DATE -> Value.ofDate(Date.valueOf(LocalDate.ofEpochDay(in.getLong())));
+                case DATE -> Value.ofDate(LocalDate.ofEpochDay(in.getLong()));
                 case TIMESTAMP -> Value.ofTimestamp(Timestamp.valueOf(
                         LocalDateTime.of(LocalDate.ofEpochDay(in.getLong()), LocalTime.ofNanoOfDay(in.getLong()))));
             };

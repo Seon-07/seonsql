@@ -6,6 +6,7 @@ import com.seonsql.tx.LockManager.RowLockKey;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -31,6 +32,7 @@ public final class Transaction {
     private Snapshot stmtSnapshot;
     private boolean loggedWal;
     private final Set<Integer> dirtyPages = new LinkedHashSet<>();
+    private final Set<Integer> loggedNewPages = new HashSet<>();
     private final List<UndoEntry> indexJournal = new ArrayList<>();
     private final List<RowUndo> rowUndoLog = new ArrayList<>();
     private int stmtRowUndoMark;
@@ -242,21 +244,35 @@ public final class Transaction {
     }
 
     public boolean needsBeforeImage(int pageId) {
-        return (txScope != null && !txScope.covers(pageId)) || (stmtScope != null && !stmtScope.covers(pageId));
+        return loggedNewPages.contains(pageId)
+                || (txScope != null && !txScope.covers(pageId))
+                || (stmtScope != null && !stmtScope.covers(pageId));
     }
 
-    /** @return true when this is the first before-image of the page in the transaction scope */
-    public boolean captureBeforeImage(int pageId, byte[] image) {
+    /** @return true when recovery needs this image: the first one of the page in the transaction scope */
+    public boolean captureBeforeImage(int pageId, byte[] bytes) {
         dirtyPages.add(pageId);
+        Savepoint.PageImage image = new Savepoint.PageImage(bytes, rowUndoLog.size());
         if (stmtScope != null) {
             stmtScope.captureImage(pageId, image);
         }
-        return txScope != null && txScope.captureImage(pageId, image);
+        boolean isFirstImage = txScope != null && txScope.captureImage(pageId, image);
+        return loggedNewPages.remove(pageId) || isFirstImage;
     }
 
     public void forgetTxImage(int pageId) {
         if (txScope != null) {
             txScope.forgetImage(pageId);
+            if (txScope.covers(pageId)) {
+                loggedNewPages.add(pageId);
+            }
+        }
+    }
+
+    /** Marks a page allocated by this writer that recovery adds to its table even when this transaction is undone. */
+    public void recordLoggedNewPage(int pageId) {
+        if (txScope != null) {
+            loggedNewPages.add(pageId);
         }
     }
 
@@ -267,16 +283,6 @@ public final class Transaction {
         }
         if (stmtScope != null) {
             stmtScope.recordNewPage(pageId);
-        }
-    }
-
-    public void markSchemaChanged(String tableName) {
-        String key = tableName.toLowerCase();
-        if (txScope != null) {
-            txScope.markSchemaChanged(key);
-        }
-        if (stmtScope != null) {
-            stmtScope.markSchemaChanged(key);
         }
     }
 

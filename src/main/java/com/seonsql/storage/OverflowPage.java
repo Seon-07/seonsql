@@ -26,6 +26,10 @@ public final class OverflowPage {
         return page;
     }
 
+    public boolean isOverflowPage() {
+        return data[0] == TYPE_OVERFLOW;
+    }
+
     public int getNextPageId() {
         return buf.getInt(4);
     }

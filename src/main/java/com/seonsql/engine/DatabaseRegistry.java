@@ -129,7 +129,8 @@ public final class DatabaseRegistry {
                 }
                 existing.close();
             }
-            SeonDatabase opened = new SeonDatabase(canonicalKey, basePath, SeonDatabase.DEFAULT_BUFFER_POOL_SIZE);
+            SeonDatabase opened = new SeonDatabase(canonicalKey, basePath,
+                    SeonDatabase.bufferPoolSize(Long.getLong("seonsql.cacheMb"), Runtime.getRuntime().maxMemory()));
             if (gate != null) {
                 gate.newcomers = isConnecting ? new HashSet<>(Set.of(Thread.currentThread())) : null;
             }

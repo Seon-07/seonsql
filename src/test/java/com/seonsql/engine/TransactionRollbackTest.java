@@ -4,6 +4,7 @@ import com.seonsql.catalog.IndexDefinition;
 import com.seonsql.exception.SeonSqlException;
 import com.seonsql.exception.SqlState;
 import com.seonsql.storage.RecordId;
+import com.seonsql.tx.Savepoint.PageImage;
 import com.seonsql.tx.Transaction;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -203,15 +204,15 @@ class TransactionRollbackTest {
 
         // when
         exec(db, tx, "ALTER TABLE t ADD COLUMN extra INT DEFAULT 1");
-        Map<Integer, byte[]> txImages = new HashMap<>(tx.getTxScope().getPageImages());
-        Map<Integer, byte[]> statementImages = new HashMap<>(tx.getStatementScope().getPageImages());
+        Map<Integer, PageImage> txImages = new HashMap<>(tx.getTxScope().getPageImages());
+        Map<Integer, PageImage> statementImages = new HashMap<>(tx.getStatementScope().getPageImages());
         db.endStatement(tx, true);
         db.rollback(tx);
 
         // then
         assertTrue(txImages.size() > 1, "precondition: the ALTER TABLE changes several pages");
         assertEquals(txImages.keySet(), statementImages.keySet());
-        for (Map.Entry<Integer, byte[]> image : txImages.entrySet()) {
+        for (Map.Entry<Integer, PageImage> image : txImages.entrySet()) {
             assertSame(image.getValue(), statementImages.get(image.getKey()), "page " + image.getKey());
         }
         assertEquals(List.of(payload("base", 7)), rows(db, "SELECT v FROM t WHERE id = 7"));

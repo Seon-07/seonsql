@@ -11,7 +11,6 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.util.List;
@@ -90,7 +89,7 @@ public final class RowCodec {
                 case BIGINT -> Value.ofBigInt(buf.getLong());
                 case DOUBLE -> Value.ofDouble(Double.longBitsToDouble(buf.getLong()));
                 case BOOLEAN -> Value.ofBoolean(buf.get() != 0);
-                case DATE -> Value.ofDate(Date.valueOf(LocalDate.ofEpochDay(buf.getLong())));
+                case DATE -> Value.ofDate(LocalDate.ofEpochDay(buf.getLong()));
                 case TIMESTAMP -> {
                     long millis = buf.getLong();
                     int nanos = buf.getInt();

@@ -2,7 +2,8 @@ package com.seonsql.storage;
 
 public final class BufferFrame {
     private int pageId = -1;
-    private byte[] data = new byte[DiskManager.PAGE_SIZE];
+    /** Null until the frame holds its first page, so an unused part of the pool costs almost nothing. */
+    private byte[] data;
     private int pinCount = 0;
     private boolean dirty = false;
     private boolean referenced = false;

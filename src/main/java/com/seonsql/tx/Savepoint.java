@@ -1,22 +1,23 @@
 package com.seonsql.tx;
 
 import com.seonsql.catalog.CatalogManager;
+import com.seonsql.storage.RecordId;
+import com.seonsql.tx.MvccVersionStore.VersionNode;
 
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
-/** Physical restore point of a transaction or statement: page before-images, catalog marks, index journal mark. */
+/** Restore point of a transaction or statement: page and version images, catalog marks, index journal mark. */
 public final class Savepoint {
     private final Map<String, TableMark> tableMarks;
     private final int indexJournalMark;
     private CatalogManager.Snapshot catalogImage;
-    private final Map<Integer, byte[]> pageImages = new LinkedHashMap<>();
+    private final Map<Integer, PageImage> pageImages = new LinkedHashMap<>();
     private final Set<Integer> newPages = new HashSet<>();
-    private final Set<String> schemaChangedTables = new LinkedHashSet<>();
+    private final Map<String, VersionImage> versionImages = new LinkedHashMap<>();
 
     public Savepoint(Map<String, TableMark> tableMarks, int indexJournalMark) {
         this.tableMarks = Map.copyOf(tableMarks);
@@ -42,12 +43,13 @@ public final class Savepoint {
         return indexJournalMark;
     }
 
-    public Map<Integer, byte[]> getPageImages() {
+    public Map<Integer, PageImage> getPageImages() {
         return Collections.unmodifiableMap(pageImages);
     }
 
-    public Set<String> getSchemaChangedTables() {
-        return Collections.unmodifiableSet(schemaChangedTables);
+    /** @return row versions from right before the first DDL on each table whose schema this scope changed */
+    public Map<String, VersionImage> getVersionImages() {
+        return Collections.unmodifiableMap(versionImages);
     }
 
     public boolean covers(int pageId) {
@@ -55,7 +57,7 @@ public final class Savepoint {
     }
 
     /** @return true when this scope had no record of the page yet and keeps the given image */
-    public boolean captureImage(int pageId, byte[] image) {
+    public boolean captureImage(int pageId, PageImage image) {
         if (covers(pageId)) {
             return false;
         }
@@ -73,8 +75,16 @@ public final class Savepoint {
         }
     }
 
-    public void markSchemaChanged(String tableKey) {
-        schemaChangedTables.add(tableKey);
+    public void captureVersions(String tableKey, VersionImage image) {
+        versionImages.putIfAbsent(tableKey, image);
+    }
+
+    /** @param rowUndoMark size of the row undo log when taken; the image already holds the changes before that */
+    public record PageImage(byte[] bytes, int rowUndoMark) {
+    }
+
+    /** @param rowUndoMark size of the row undo log when taken; the image already holds the changes before that */
+    public record VersionImage(Map<RecordId, VersionNode> versions, int rowUndoMark) {
     }
 
     /** Page count and auto-increment counter of a table when the scope began. */

@@ -10,7 +10,6 @@ import com.seonsql.type.Value;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -42,6 +41,8 @@ public final class ExprEvaluator {
     private final Map<LikeKey, int[]> likeCache = new HashMap<>();
     /** Group being aggregated; null outside evalAggregateExpr and while evaluating an aggregate's argument. */
     private AggregateFrame frame;
+    /** COUNT(*) of the whole table when it was read without the rows, else -1. */
+    private int tableRowCount = -1;
 
     private record AggregateFrame(List<RowContext> groupRows, IdentityHashMap<Expr.FunctionCall, Value> memo) {
     }
@@ -337,6 +338,11 @@ public final class ExprEvaluator {
         return !v.isNull() && v.asBoolean();
     }
 
+    /** Makes every COUNT(*) of this evaluator return count, whatever rows it is given. */
+    void setTableRowCount(int count) {
+        this.tableRowCount = count;
+    }
+
     /** Evaluates expr once for the group; aggregate calls inside it are computed lazily over groupRows. */
     public Value evalAggregateExpr(Expr expr, List<RowContext> groupRows) {
         AggregateFrame saved = frame;
@@ -427,20 +433,23 @@ public final class ExprEvaluator {
         }
         roots.add(s.limit());
         roots.add(s.offset());
+        return roots.stream().anyMatch(ExprEvaluator::containsNextValue);
+    }
+
+    /** @return true when expr, which may be null, or any subquery nested in it calls NEXT VALUE FOR */
+    static boolean containsNextValue(Expr expr) {
         boolean[] found = {false};
-        for (Expr root : roots) {
-            forEachNode(root, e -> {
-                Statement.SelectStmt nested = switch (e) {
-                    case Expr.InSubquery in -> in.subquery();
-                    case Expr.ExistsSubquery ex -> ex.subquery();
-                    case Expr.ScalarSubquery sc -> sc.subquery();
-                    default -> null;
-                };
-                if (e instanceof Expr.NextValueExpr || (nested != null && containsNextValue(nested))) {
-                    found[0] = true;
-                }
-            });
-        }
+        forEachNode(expr, e -> {
+            Statement.SelectStmt nested = switch (e) {
+                case Expr.InSubquery in -> in.subquery();
+                case Expr.ExistsSubquery ex -> ex.subquery();
+                case Expr.ScalarSubquery sc -> sc.subquery();
+                default -> null;
+            };
+            if (e instanceof Expr.NextValueExpr || (nested != null && containsNextValue(nested))) {
+                found[0] = true;
+            }
+        });
         return found[0];
     }
 
@@ -540,7 +549,7 @@ public final class ExprEvaluator {
         String name = fn.name().toUpperCase();
         if ("COUNT".equals(name)) {
             if (fn.star()) {
-                return Value.ofBigInt(groupRows.size());
+                return Value.ofBigInt(tableRowCount >= 0 ? tableRowCount : groupRows.size());
             }
             Expr arg = fn.args().get(0);
             if (fn.distinct()) {
@@ -698,7 +707,7 @@ public final class ExprEvaluator {
     private Value applyScalarFunctionValues(String name, List<Value> args) {
         return switch (name.toUpperCase()) {
             case "CURRENT_TIMESTAMP", "NOW" -> Value.ofTimestamp(Timestamp.from(Instant.now()));
-            case "CURRENT_DATE" -> Value.ofDate(Date.valueOf(LocalDate.now()));
+            case "CURRENT_DATE" -> Value.ofDate(LocalDate.now());
             case "LOWER" -> args.get(0).isNull() ? Value.NULL : Value.ofVarchar(args.get(0).asString().toLowerCase());
             case "UPPER" -> args.get(0).isNull() ? Value.NULL : Value.ofVarchar(args.get(0).asString().toUpperCase());
             case "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH" -> args.get(0).isNull() ? Value.NULL : Value.ofInt(args.get(0).asString().length());

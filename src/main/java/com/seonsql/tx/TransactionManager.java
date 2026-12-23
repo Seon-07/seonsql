@@ -1,6 +1,7 @@
 package com.seonsql.tx;
 
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -13,6 +14,7 @@ public final class TransactionManager {
     private long nextTxId = 1L;
     private final TreeSet<Long> activeTxIds = new TreeSet<>();
     private final TreeMap<Long, Integer> snapshotXmins = new TreeMap<>();
+    private final Set<Snapshot> liveSnapshots = new LinkedHashSet<>();
     private final Set<Long> committedTxIds = new HashSet<>();
     /** Every txId < prunedHorizon whose version node still exists is guaranteed committed. */
     private volatile long prunedHorizon = 1L;
@@ -31,7 +33,9 @@ public final class TransactionManager {
             long xmin = activeTxIds.isEmpty() ? xmax : activeTxIds.first();
             Set<Long> inFlight = activeTxIds.isEmpty() ? Set.of() : Set.copyOf(activeTxIds);
             snapshotXmins.merge(xmin, 1, Integer::sum);
-            return new Snapshot(selfTxId, xmin, xmax, inFlight, this);
+            Snapshot snapshot = new Snapshot(selfTxId, xmin, xmax, inFlight, this);
+            liveSnapshots.add(snapshot);
+            return snapshot;
         }
     }
 
@@ -41,6 +45,7 @@ public final class TransactionManager {
         }
         synchronized (lock) {
             snapshotXmins.computeIfPresent(snapshot.xmin(), (k, count) -> count <= 1 ? null : count - 1);
+            liveSnapshots.remove(snapshot);
         }
     }
 
@@ -90,6 +95,18 @@ public final class TransactionManager {
                 horizon = Math.min(horizon, snapshotXmins.firstKey());
             }
             return horizon;
+        }
+    }
+
+    /** @return true when every snapshot in use sees the changes of txId, which must have committed before this call */
+    public boolean isVisibleToAllSnapshots(long txId) {
+        synchronized (lock) {
+            for (Snapshot snapshot : liveSnapshots) {
+                if (!snapshot.isVisible(txId)) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 

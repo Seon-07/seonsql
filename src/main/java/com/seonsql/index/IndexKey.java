@@ -30,6 +30,12 @@ public final class IndexKey implements Comparable<IndexKey> {
 
     @Override
     public int compareTo(IndexKey other) {
+        int cmp = comparePrefix(other);
+        return cmp != 0 ? cmp : Integer.compare(this.values.length, other.values.length);
+    }
+
+    /** Compares only the leading values both keys have, so (a) equals every (a, x). */
+    int comparePrefix(IndexKey other) {
         int len = Math.min(this.values.length, other.values.length);
         for (int i = 0; i < len; i++) {
             int cmp = this.values[i].compareTo(other.values[i]);
@@ -37,7 +43,7 @@ public final class IndexKey implements Comparable<IndexKey> {
                 return cmp;
             }
         }
-        return Integer.compare(this.values.length, other.values.length);
+        return 0;
     }
 
     @Override

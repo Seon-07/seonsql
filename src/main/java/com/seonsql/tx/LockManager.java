@@ -24,11 +24,9 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public final class LockManager {
     public static final int MAX_READERS = 65536;
-    public static final int MAX_WRITERS = 65536;
     public static final long DEFAULT_LOCK_TIMEOUT_MS = 10_000L;
 
-    /** Shared by concurrent DML writers (1 permit each), exclusive for DDL and checkpoint (MAX_WRITERS permits). */
-    private final Semaphore writerBarrier = new Semaphore(MAX_WRITERS, true);
+    private final WriterBarrier writerBarrier = new WriterBarrier();
     private final Map<String, Semaphore> tableLocks = new ConcurrentHashMap<>();
     private final long lockTimeoutMs;
 
@@ -60,21 +58,50 @@ public final class LockManager {
         return lockTimeoutMs;
     }
 
-    /** Shared database writer permit for concurrent DML writers; blocks only while DDL or checkpoint holds the exclusive barrier. */
+    /** Shared permit for concurrent DML writers; waits only while a DDL or checkpoint holds the barrier. */
     public LockHandle acquireDmlWriterPermit() {
-        acquire(writerBarrier, 1, deadline(), "database writer barrier");
-        return new LockHandle(writerBarrier, 1);
+        acquire(nanos -> writerBarrier.acquire(false, nanos), deadline(), "database writer barrier");
+        return writerBarrier::releaseShared;
     }
 
     /** Exclusive database writer permit for DDL and checkpoint; waits until every active DML writer finishes. */
     public LockHandle acquireWriterPermit() {
-        acquire(writerBarrier, MAX_WRITERS, deadline(), "database exclusive barrier");
-        return new LockHandle(writerBarrier, MAX_WRITERS);
+        return acquireWriterPermit(false);
+    }
+
+    /**
+     * Exclusive permit for a transaction that may hold the shared one: traded in on success, kept on failure.
+     * @throws SeonSqlException DEADLOCK_DETECTED when another shared holder already waits for the exclusive permit
+     */
+    public LockHandle acquireWriterPermit(boolean isSharedHeld) {
+        acquire(nanos -> isSharedHeld ? writerBarrier.upgrade(nanos) : writerBarrier.acquire(true, nanos), deadline(),
+                "database exclusive barrier");
+        return writerBarrier::releaseExclusive;
+    }
+
+    /** Undoes an upgrade: the exclusive handle becomes void and the shared one counts again. */
+    public void downgradeWriterPermit() {
+        writerBarrier.downgrade();
     }
 
     /** @return the exclusive writer permit, or null when any writer currently holds the barrier (never waits) */
     public LockHandle tryAcquireWriterPermitNow() {
-        return writerBarrier.tryAcquire(MAX_WRITERS) ? new LockHandle(writerBarrier, MAX_WRITERS) : null;
+        return tryAcquireWriterPermit(0L);
+    }
+
+    /**
+     * Holds new DML writers back for a moment so that the active ones can finish, and lets them go on when that fails.
+     * @param pauseMs longest wait, cut to half the lock timeout because the writers held back wait as long
+     * @return the exclusive writer permit, or null when a writer is still active then or the thread was interrupted
+     */
+    public LockHandle tryAcquireWriterPermit(long pauseMs) {
+        try {
+            long nanos = TimeUnit.MILLISECONDS.toNanos(Math.min(pauseMs, lockTimeoutMs / 2));
+            return writerBarrier.tryAcquireExclusive(nanos) ? writerBarrier::releaseExclusive : null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
     }
 
     public LockHandle acquireRead(String tableName) {
@@ -408,9 +435,10 @@ public final class LockManager {
         long deadline = deadline();
         while (true) {
             Semaphore semaphore = tableLocks.computeIfAbsent(key, k -> new Semaphore(MAX_READERS, true));
-            acquire(semaphore, permits, deadline, "table " + tableName);
+            acquire(nanos -> semaphore.tryAcquire(permits) || semaphore.tryAcquire(permits, nanos, TimeUnit.NANOSECONDS),
+                    deadline, "table " + tableName);
             if (tableLocks.get(key) == semaphore) {
-                return new LockHandle(semaphore, permits);
+                return () -> semaphore.release(permits);
             }
             semaphore.release(permits);
         }
@@ -420,13 +448,9 @@ public final class LockManager {
         return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(lockTimeoutMs);
     }
 
-    private void acquire(Semaphore semaphore, int permits, long deadline, String target) {
-        if (semaphore.tryAcquire(permits)) {
-            return;
-        }
+    private void acquire(TimedRequest request, long deadline, String target) {
         try {
-            long remaining = Math.max(0L, deadline - System.nanoTime());
-            if (!semaphore.tryAcquire(permits, remaining, TimeUnit.NANOSECONDS)) {
+            if (!request.isGrantedWithin(Math.max(0L, deadline - System.nanoTime()))) {
                 throw new SeonSqlException(SqlState.LOCK_TIMEOUT,
                         "Lock wait timeout on " + target + " after " + lockTimeoutMs + " ms");
             }
@@ -455,9 +479,11 @@ public final class LockManager {
         }
     }
 
-    public record LockHandle(Semaphore semaphore, int permits) {
-        public void release() {
-            semaphore.release(permits);
-        }
+    private interface TimedRequest {
+        boolean isGrantedWithin(long nanos) throws InterruptedException;
+    }
+
+    public interface LockHandle {
+        void release();
     }
 }

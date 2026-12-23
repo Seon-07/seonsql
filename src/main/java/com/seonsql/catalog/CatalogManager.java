@@ -33,11 +33,16 @@ public final class CatalogManager {
     private final Map<String, SequenceMetadata> sequences;
 
     public CatalogManager(Path catalogPath) {
+        this(catalogPath, null);
+    }
+
+    /** @param image serialized catalog to use instead of the content of the file, or null */
+    public CatalogManager(Path catalogPath, byte[] image) {
         this.catalogPath = catalogPath;
         this.tables = new LinkedHashMap<>();
         this.sequences = new LinkedHashMap<>();
-        if (catalogPath != null) {
-            load();
+        if (image != null || (catalogPath != null && Files.exists(catalogPath))) {
+            load(image);
         }
     }
 
@@ -285,11 +290,10 @@ public final class CatalogManager {
         }
     }
 
-    private void load() {
-        if (!Files.exists(catalogPath)) {
-            return;
-        }
-        try (DataInputStream dis = new DataInputStream(new BufferedInputStream(Files.newInputStream(catalogPath)))) {
+    private void load(byte[] image) {
+        try (DataInputStream dis = new DataInputStream(image != null
+                ? new ByteArrayInputStream(image)
+                : new BufferedInputStream(Files.newInputStream(catalogPath)))) {
             readCatalog(dis, tables, sequences);
         } catch (IOException e) {
             throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to load catalog", e);

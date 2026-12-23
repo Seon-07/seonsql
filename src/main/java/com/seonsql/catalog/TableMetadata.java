@@ -6,8 +6,10 @@ import com.seonsql.exception.SqlState;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public final class TableMetadata {
     private final String tableName;
@@ -15,6 +17,8 @@ public final class TableMetadata {
     private final Map<String, Integer> columnIndexMap;
     private final List<String> primaryKeyColumns;
     private final List<Integer> pageIds;
+    /** Same content as pageIds, for lookups that must not grow with the table. */
+    private final Set<Integer> pageIdSet;
     private final List<ForeignKeyDefinition> foreignKeys;
     private final List<IndexDefinition> indexes;
     private final List<CheckConstraint> checks;
@@ -51,6 +55,7 @@ public final class TableMetadata {
         this.indexes = new ArrayList<>(indexes);
         this.checks = new ArrayList<>(checks);
         this.pageIds = new ArrayList<>(pageIds);
+        this.pageIdSet = new HashSet<>(pageIds);
         this.autoIncrementCounter = autoIncrementCounter;
     }
 
@@ -91,22 +96,35 @@ public final class TableMetadata {
         return pageIds.get(index);
     }
 
+    /** @return the page added last, or -1 while the table has none */
+    public synchronized int lastPageId() {
+        return pageIds.isEmpty() ? -1 : pageIds.get(pageIds.size() - 1);
+    }
+
     /** Rolls the page list and auto-increment counter back to a savepoint mark; pages are only ever appended. */
     public synchronized void resetTo(int pageCount, long autoIncrementCounter) {
         if (pageIds.size() > pageCount) {
-            pageIds.subList(pageCount, pageIds.size()).clear();
+            List<Integer> dropped = pageIds.subList(pageCount, pageIds.size());
+            dropped.forEach(pageIdSet::remove);
+            dropped.clear();
         }
         this.autoIncrementCounter = autoIncrementCounter;
     }
 
     public synchronized void addPageId(int pageId) {
-        if (!pageIds.contains(pageId)) {
+        if (pageIdSet.add(pageId)) {
             pageIds.add(pageId);
         }
     }
 
+    public synchronized boolean hasPageId(int pageId) {
+        return pageIdSet.contains(pageId);
+    }
+
     public synchronized void removePageId(int pageId) {
-        pageIds.remove(Integer.valueOf(pageId));
+        if (pageIdSet.remove(pageId)) {
+            pageIds.remove(Integer.valueOf(pageId));
+        }
     }
 
     public List<ForeignKeyDefinition> getForeignKeys() {

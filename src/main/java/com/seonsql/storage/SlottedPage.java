@@ -140,8 +140,13 @@ public final class SlottedPage {
         if (getContiguousFreeSpace() >= payloadLength + slotOverhead) {
             return true;
         }
-        int maxPossibleFree = DiskManager.PAGE_SIZE - (HEADER_SIZE + getSlotCount() * SLOT_SIZE + slotOverhead) - getTotalLivePayloadBytes();
-        return maxPossibleFree >= payloadLength;
+        return getInsertableBytes() >= payloadLength;
+    }
+
+    /** @return length of the longest payload canInsert accepts; negative when not even a new slot fits */
+    public int getInsertableBytes() {
+        int slotOverhead = findReusableSlot() == -1 ? SLOT_SIZE : 0;
+        return DiskManager.PAGE_SIZE - (HEADER_SIZE + getSlotCount() * SLOT_SIZE + slotOverhead) - getTotalLivePayloadBytes();
     }
 
     private int findReusableSlot() {

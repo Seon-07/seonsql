@@ -103,8 +103,13 @@ public final class Value implements Comparable<Value> {
         return v == null ? ofNull(DataType.TIMESTAMP) : new Value(DataType.TIMESTAMP, v);
     }
 
+    /** Drops the time of day a java.sql.Date may carry; it is not stored and must not reach an index key. */
     public static Value ofDate(Date v) {
-        return v == null ? ofNull(DataType.DATE) : new Value(DataType.DATE, v);
+        return v == null ? ofNull(DataType.DATE) : ofDate(v.toLocalDate());
+    }
+
+    public static Value ofDate(LocalDate v) {
+        return v == null ? ofNull(DataType.DATE) : new Value(DataType.DATE, Date.valueOf(v));
     }
 
     public static Value fromJavaObject(Object obj) {
@@ -166,7 +171,7 @@ public final class Value implements Comparable<Value> {
             return ofDate(d);
         }
         if (obj instanceof LocalDate ld) {
-            return ofDate(Date.valueOf(ld));
+            return ofDate(ld);
         }
         if (obj instanceof Time t) {
             return ofVarchar(t.toString());

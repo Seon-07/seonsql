@@ -20,7 +20,7 @@ public final class BufferPoolManager {
         this.diskManager = diskManager;
         this.poolSize = poolSize;
         this.frames = new BufferFrame[poolSize];
-        this.pageTable = new HashMap<>(poolSize * 2);
+        this.pageTable = new HashMap<>();
         for (int i = 0; i < poolSize; i++) {
             this.frames[i] = new BufferFrame();
         }
@@ -38,20 +38,8 @@ public final class BufferPoolManager {
             frame.setReferenced(true);
             return frame;
         }
-        int victimIdx = findVictimFrame();
-        BufferFrame victim = frames[victimIdx];
-        flushIfDirty(victim);
-        if (victim.getPageId() != -1) {
-            pageTable.remove(victim.getPageId());
-        }
-        byte[] data = diskManager.readPage(pageId);
-        victim.reset();
-        victim.setPageId(pageId);
-        victim.setData(data);
-        victim.pin();
-        victim.setReferenced(true);
-        pageTable.put(pageId, victimIdx);
-        return victim;
+        // read first: a failure must not cost another page its frame
+        return replaceVictim(pageId, diskManager.readPage(pageId));
     }
 
     public BufferFrame newPage() {
@@ -59,19 +47,8 @@ public final class BufferPoolManager {
         int newPageId;
         synchronized (this) {
             newPageId = diskManager.allocatePage();
-            int victimIdx = findVictimFrame();
-            victim = frames[victimIdx];
-            flushIfDirty(victim);
-            if (victim.getPageId() != -1) {
-                pageTable.remove(victim.getPageId());
-            }
-            victim.reset();
-            victim.setPageId(newPageId);
-            victim.setData(new byte[DiskManager.PAGE_SIZE]);
+            victim = replaceVictim(newPageId, new byte[DiskManager.PAGE_SIZE]);
             victim.setDirty(true);
-            victim.pin();
-            victim.setReferenced(true);
-            pageTable.put(newPageId, victimIdx);
         }
         PageWriteListener l = listener;
         if (l != null) {
@@ -156,12 +133,28 @@ public final class BufferPoolManager {
         clockHand = 0;
         for (BufferFrame frame : frames) {
             frame.reset();
-            frame.setData(new byte[DiskManager.PAGE_SIZE]);
+            frame.setData(null);
         }
     }
 
     public DiskManager getDiskManager() {
         return diskManager;
+    }
+
+    private BufferFrame replaceVictim(int pageId, byte[] data) {
+        int victimIdx = findVictimFrame();
+        BufferFrame victim = frames[victimIdx];
+        flushIfDirty(victim);
+        if (victim.getPageId() != -1) {
+            pageTable.remove(victim.getPageId());
+        }
+        victim.reset();
+        victim.setPageId(pageId);
+        victim.setData(data);
+        victim.pin();
+        victim.setReferenced(true);
+        pageTable.put(pageId, victimIdx);
+        return victim;
     }
 
     private int findVictimFrame() {
