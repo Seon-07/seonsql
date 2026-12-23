@@ -29,7 +29,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.seonsql:seonsql:2.0.0'
+    implementation 'com.seonsql:seonsql:2.1.0'
 }
 ```
 
@@ -181,7 +181,7 @@ Hibernate 를 원격으로 붙일 때는 URL 끝에 `;mode=h2` 를 붙입니다.
 아래 순서는 DataGrip 화면에서 직접 확인한 것이 아닙니다. 메뉴 이름은 버전마다 다를 수 있으니 입력할 값 위주로 참고하세요.
 
 1. 앱을 `;server=true` 로 실행합니다.
-2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-2.0.0.jar` 를 넣은 뒤 클래스를 `com.seonsql.jdbc.SeonDriver` 로 고릅니다.
+2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-2.1.0.jar` 를 넣은 뒤 클래스를 `com.seonsql.jdbc.SeonDriver` 로 고릅니다.
 3. 그 드라이버로 데이터 소스를 만들고 위 표의 URL 과 서버 비밀번호를 넣습니다. `;mode=h2` 는 붙이지 않습니다(제품 이름이 H2 로 보임).
 4. 트랜잭션 모드는 **Auto** 를 권장합니다. 수동 모드에서 커밋하지 않은 쓰기 트랜잭션은 자신이 수정한 행의 락을 쥐고 남습니다.
 
@@ -337,3 +337,48 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 | **Concurrency** | Out-of-place MVCC (`MvccVersionStore`, `Snapshot`), 행 단위 S/X 락 + Wait-For Graph 데드락 탐지 (`40P01`), 2단계 Epoch MVCC GC |
 | **Durability** | CRC32 체크섬 논리/물리 WAL + WAL Group Commit (`fsync`) + 비정상 종료 시 4-Pass 자동 복구 |
 | **Catalog** | 임시 파일 `fsync` 후 원자적 교체 + 폴더 `fsync` (형식 v2) |
+
+## 초경량 설계 근거
+
+SeonSQL `2.0.0` 이 "초경량"을 표방하는 객관적 근거는 다음과 같습니다.
+
+| 항목 | SeonSQL `2.0.0` 실측치 | 비고 |
+| :--- | :--- | :--- |
+| **배포 JAR 크기** | **462 KB** (`473,409 bytes`) | SQL 파서 · 실행 엔진 · 4KB 슬롯 스토리지 · B+Tree · MVCC · 행 락 · 논리 WAL · TCP 서버 · JDBC 드라이버 전부 포함. 비교: PostgreSQL JDBC 드라이버 단독(`postgresql-42.7.13.jar`)만 **1.2 MB** |
+| **런타임 의존성** | **0개** | 순수 Java 21 + JDK 표준 라이브러리(`java.sql`, `java.nio` 등)만 사용. 네이티브 바이너리(`.so` / `.dylib` / `.dll`) 없음 |
+| **코드 규모** | **76개 Java 파일** / 약 **20,071줄** / **195개 클래스** | 외부 프레임워크 없이 전체 엔진을 파악·제어 가능한 크기 |
+| **운영 오버헤드** | **별도 서버 프로세스 0개** | 컨테이너·데몬·네트워크 왕복 없이 앱 JVM 안에서 인프로세스로 직접 실행 (`server=true` 옵션을 켠 경우에만 TCP 리스너 기동) |
+
+## 성능 벤치마크 (PostgreSQL 17 비교)
+
+### 측정 환경
+- **장비**: Apple Silicon macOS (로컬)
+- **비교 대상**:
+  - **PostgreSQL 17**: 로컬 Docker 컨테이너 (`postgres:17`, `postgresql-42.7.13.jar`, TCP loopback)
+  - **SeonSQL `2.0.0` (File+WAL)**: 로컬 파일 영속 모드 (매 커밋 `FileChannel.force(true)` 즉 macOS APFS `F_FULLFSYNC` 적용)
+  - **SeonSQL `2.0.0` (Memory)**: 인메모리 모드 (순수 엔진 + MVCC + 행 단위 락 처리량 확인용)
+- **스키마**: `(id INT PRIMARY KEY, grp INT, val INT, name VARCHAR(64))` + 보조 인덱스 `(grp)`
+
+### 결과
+
+| 워크로드 | PostgreSQL 17 (Docker) | SeonSQL `2.0.0` (File+WAL) | SeonSQL `2.0.0` (Memory) |
+| :--- | ---: | ---: | ---: |
+| **1. Bulk INSERT** (10,000건, 1 TX) | 1,387 ms (`7,210/s`) | **119 ms** (`84,034/s`) | **41 ms** (`243,902/s`) |
+| **2. Autocommit INSERT** (1,000건, 1,000 TX) | **159 ms** (`6,289/s`) | 3,774 ms (`265/s`) | **73 ms** (`13,699/s`) |
+| **3. PK Point SELECT** (10,000회) | 1,485 ms (`6,734/s`) | **125 ms** (`80,000/s`) | **23 ms** (`434,783/s`) |
+| **4. Indexed Filter+Agg** (1,000회) | 170 ms (`5,882/s`) | **55 ms** (`18,182/s`) | **24 ms** (`41,667/s`) |
+| **5. Full GROUP BY** (11,000행 × 50회) | **50 ms** (`1,000/s`) | 164 ms (`305/s`) | 96 ms (`521/s`) |
+| **6. PK UPDATE** (2,000건, 1 TX) | 289 ms (`6,920/s`) | **48 ms** (`41,667/s`) | **15 ms** (`133,333/s`) |
+| **7. Concurrent 4W** (4스레드, 1,000 오토커밋 TX) | **93 ms** (`10,753/s`) | 2,149 ms (`465/s`) | **20 ms** (`50,000/s`) |
+| **8. Mixed 4R+4W** (2,000 R + 1,000 W TX) | 150 ms (`20,000/s`) | 2,260 ms (`1,327/s`) | **22 ms** (`136,364/s`) |
+
+#### 8번 혼합 워크로드(4 Readers + 4 Writers) 지연시간
+- **PostgreSQL 17**: Read `p50=0.27ms / p99=0.61ms` | Write `p50=0.51ms / p99=0.99ms`
+- **SeonSQL (File+WAL)**: Read **`p50=0.02ms`** `/ p99=1.75ms` | Write `p50=8.03ms / p99=15.78ms`
+- **SeonSQL (Memory)**: Read **`p50=0.01ms / p99=0.12ms`** | Write **`p50=0.04ms / p99=0.46ms`**
+
+### 결과 해석
+- **인프로세스 저지연 이점**: 네트워크 왕복이 없어 단건 PK 조회(`11.9배`), 1 TX 대량 INSERT(`11.7배`), 1 TX UPDATE(`6.0배`)에서 Docker PostgreSQL 대비 크게 빠릅니다.
+- **MVCC 비차단 읽기**: 4개 쓰기 스레드가 동시에 `UPDATE` + `fsync` 를 수행하는 중에도 File+WAL 읽기 `p50` 는 **`0.02 ms`** 로 쓰기 락에 막히지 않습니다.
+- **WAL Group Commit 과 `fsync` 차이**: macOS 호스트의 `FileChannel.force(true)` 는 SSD 물리 플러시(`F_FULLFSYNC`, 1회 약 3.7 ms)를 강제하는 반면 Docker Linux VM 의 `fdatasync` 는 가상 디스크 레이어 버퍼링의 영향을 받습니다. SeonSQL File+WAL 도 동시 쓰기(7번)에서는 여러 커밋이 하나의 `fsync` 를 공유하는 Group Commit 으로 단일 스레드 대비 **1.75배**(`265/s → 465/s`) 처리량이 증가합니다.
+- **대량 스캔 집계**: 11,000행 전체 `GROUP BY`(5번)는 C 기반 해시 집계를 수행하는 PostgreSQL 이 약 3.3배 빠릅니다.
