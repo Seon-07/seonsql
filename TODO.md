@@ -129,6 +129,7 @@
 - [ ] 쉼표와 `JOIN` 을 섞은 `FROM` 의 묶는 순서가 표준과 다름. `FROM a, b RIGHT JOIN c ON ...` 은 `b RIGHT JOIN c` 를 먼저 묶어야 하는데 왼쪽부터 차례로 묶어 결과 행이 달라짐. 쉼표 앞 테이블을 `ON` 에서 쓰는 것도 오류 없이 받음. H2 와 비교해 확인 (`SqlParser`, `QueryExecutor`)
 - [ ] `SHOW TABLES` 같은 `SHOW` 문이 성공한 척하고 아무것도 안 돌려줌
 - [ ] `SELECT ... FOR SHARE` 를 받아들이지만 행을 잠그지 않음. 코드로만 확인 (`SqlParser`)
+- [ ] 지원하지 않는 조인 이름을 테이블 별칭으로 읽어 오류 없이 틀린 결과를 냄. `emp NATURAL JOIN dept` 는 모든 조합(9행, H2 는 0행)이 되고, `emp FULL JOIN dept ON ...` 은 일반 조인이 됨. `INTERSECT` 도 별칭이 됨. 재현됨. 예약어로 막아 오류를 내거나 지원하기 (`SqlParser`)
 - [ ] `CROSS JOIN ... ON 조건` 의 `ON` 을 오류 없이 무시함. 코드로만 확인 (`QueryExecutor`)
 - [ ] `IN` 목록에 같은 값이 아주 많이 반복되면 메모리가 바닥남. 맞는 행이 2만 건인 값을 3,000번 반복하면 힙 160MB 에서 재현됨. 목록에서 처음 나온 값만 남기면 됨 (`IndexPlanner` 의 `IndexScan.rids`)
 - [ ] `DOUBLE` 무한대와 `1E+999` 같은 아주 큰 `DECIMAL` 이 비교하면 같다고 나오는데 해시가 다름. 해시 조인이나 `GROUP BY` 에서 짝을 못 찾을 수 있음 (`Value`)
