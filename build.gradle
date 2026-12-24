@@ -3,7 +3,7 @@ plugins {
     id 'maven-publish'
 }
 
-group = 'com.seonsql'
+group = 'com.seon'
 version = '2.1.0'
 
 java {
@@ -70,7 +70,7 @@ check {
 jar {
     manifest {
         // sealed: no other jar can add classes to this package and reach the LicenseVerifier test seam
-        attributes(['Sealed': 'true'], 'com/seonsql/security/')
+        attributes(['Sealed': 'true'], 'com/seon/seonsql/security/')
     }
 }
 
@@ -103,7 +103,7 @@ publishing {
 tasks.register('generateLicenseKeyPair', JavaExec) {
     dependsOn classes
     classpath = sourceSets.main.runtimeClasspath
-    mainClass = 'com.seonsql.security.LicenseIssuer'
+    mainClass = 'com.seon.seonsql.security.LicenseIssuer'
     args 'keygen',
             project.file('.seonsql-private.key').absolutePath,
             project.file('src/main/resources/seonsql-public.key').absolutePath
@@ -112,7 +112,7 @@ tasks.register('generateLicenseKeyPair', JavaExec) {
 tasks.register('issueLicense', JavaExec) {
     dependsOn classes
     classpath = sourceSets.main.runtimeClasspath
-    mainClass = 'com.seonsql.security.LicenseIssuer'
+    mainClass = 'com.seon.seonsql.security.LicenseIssuer'
     doFirst {
         def sub = project.findProperty('sub') ?: 'seon-local'
         def exp = project.findProperty('exp') ?: '1Y'

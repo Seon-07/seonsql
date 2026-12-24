@@ -29,7 +29,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.seonsql:seonsql:2.1.0'
+    implementation 'com.seon:seonsql:2.1.0'
 }
 ```
 
@@ -40,7 +40,7 @@ dependencies {
 ```yaml
 spring:
   datasource:
-    driver-class-name: com.seonsql.jdbc.SeonDriver
+    driver-class-name: com.seon.seonsql.jdbc.SeonDriver
     url: jdbc:seonsql:file:./data/appdb;mode=h2
     password: ${SEONSQL_KEY}
   jpa:
@@ -53,7 +53,7 @@ spring:
 ```yaml
 spring:
   datasource:
-    driver-class-name: com.seonsql.jdbc.SeonDriver
+    driver-class-name: com.seon.seonsql.jdbc.SeonDriver
     url: jdbc:seonsql:file:./data/appdb
     password: ${SEONSQL_KEY}
   jpa:
@@ -77,7 +77,7 @@ UUID 키를 쓰는 앱은 아래처럼 설정하세요. 저장되는 값의 형�
 ```yaml
 spring:
   datasource:
-    driver-class-name: com.seonsql.jdbc.SeonDriver
+    driver-class-name: com.seon.seonsql.jdbc.SeonDriver
     url: jdbc:seonsql:file:./data/appdb;mode=h2
     password: ${SEONSQL_KEY}
   jpa:
@@ -133,7 +133,7 @@ URL 에 `;server=true` 를 붙이고 서버 비밀번호를 환경변수로 줍�
 ```yaml
 spring:
   datasource:
-    driver-class-name: com.seonsql.jdbc.SeonDriver
+    driver-class-name: com.seon.seonsql.jdbc.SeonDriver
     url: jdbc:seonsql:file:./data/appdb;mode=h2;server=true
     password: ${SEONSQL_KEY}
 ```
@@ -168,11 +168,13 @@ export SEONSQL_SERVER_PASSWORD='...'   # 12자 이상
 | 항목 | 값 |
 | :--- | :--- |
 | URL | `jdbc:seonsql:tcp://127.0.0.1:17432/appdb` |
-| 드라이버 클래스 | `com.seonsql.jdbc.SeonDriver` |
+| 드라이버 클래스 | `com.seon.seonsql.jdbc.SeonDriver` |
 | 사용자 | 아무 값 (검사하지 않음) |
 | 비밀번호 | 서버 비밀번호. 라이선스 키는 필요 없음 |
 
 Hibernate 를 원격으로 붙일 때는 URL 끝에 `;mode=h2` 를 붙입니다.
+
+서버와 접속하는 쪽은 같은 버전의 jar 를 써야 합니다. 원격 접속에서도 `setQueryTimeout` 은 동작하지만 `cancel()` 은 아직 `SQLFeatureNotSupportedException` 입니다.
 
 접속과 로그인은 기본 10초까지 기다립니다. `SeonDataSource.setLoginTimeout(초)` 로 바꿀 수 있고, `0` 이면 `DriverManager.setLoginTimeout` 의 값을 따릅니다.
 
@@ -181,7 +183,7 @@ Hibernate 를 원격으로 붙일 때는 URL 끝에 `;mode=h2` 를 붙입니다.
 아래 순서는 DataGrip 화면에서 직접 확인한 것이 아닙니다. 메뉴 이름은 버전마다 다를 수 있으니 입력할 값 위주로 참고하세요.
 
 1. 앱을 `;server=true` 로 실행합니다.
-2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-2.1.0.jar` 를 넣은 뒤 클래스를 `com.seonsql.jdbc.SeonDriver` 로 고릅니다.
+2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-2.1.0.jar` 를 넣은 뒤 클래스를 `com.seon.seonsql.jdbc.SeonDriver` 로 고릅니다.
 3. 그 드라이버로 데이터 소스를 만들고 위 표의 URL 과 서버 비밀번호를 넣습니다. `;mode=h2` 는 붙이지 않습니다(제품 이름이 H2 로 보임).
 4. 트랜잭션 모드는 **Auto** 를 권장합니다. 수동 모드에서 커밋하지 않은 쓰기 트랜잭션은 자신이 수정한 행의 락을 쥐고 남습니다.
 
@@ -209,7 +211,7 @@ Flyway 같은 마이그레이션 도구 없이 스키마를 SQL 파일 하나(`V
 ```yaml
 spring:
   datasource:
-    driver-class-name: com.seonsql.jdbc.SeonDriver
+    driver-class-name: com.seon.seonsql.jdbc.SeonDriver
     url: jdbc:seonsql:file:./data/appdb;mode=h2;init=classpath:db/V1_init.sql
     password: ${SEONSQL_KEY}
   jpa:
@@ -241,6 +243,9 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 
 `INT`, `BIGINT`, `DOUBLE`, `DECIMAL`, `BOOLEAN`, `VARCHAR`/`TEXT`, `TIMESTAMP`, `DATE` (모든 컬럼 `NULL` 지원)
 
+- `TIMESTAMP` 는 시간대가 없는 값입니다. 넣은 날짜와 시각이 어느 시간대의 JVM 에서 열어도 그대로 나옵니다.
+- `TIMESTAMP` 는 마이크로초까지 저장하고 그 아래는 반올림합니다. 조건에 쓴 값은 반올림하지 않으므로 `.123456789` 로 넣은 행은 `.123457` 로 찾아야 합니다. 1970년에서 약 29만 2천 년 넘게 떨어진 시각은 `22003` 입니다.
+
 ## 지원 SQL 기능
 
 - **DDL**: `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE / DROP INDEX`, `CREATE / DROP SEQUENCE`, `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `FOREIGN KEY`, `IDENTITY` / `AUTO_INCREMENT`
@@ -262,7 +267,8 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 - **MIN / MAX**: `WHERE` 가 없고 컬럼이 어떤 인덱스의 첫 컬럼이면 인덱스의 끝에서 읽습니다. `DECIMAL` / `DOUBLE` 컬럼은 전부 읽습니다.
 - `COUNT(*)`, `MIN`, `MAX` 는 한 조회에 함께 써도 위처럼 답합니다. `SUM` 같은 다른 집계나 집계 밖의 컬럼이 섞이거나, 조인, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `FOR UPDATE` 가 있으면 전부 읽습니다.
 - **LIMIT**: `ORDER BY` 가 없으면 `OFFSET + LIMIT` 건을 찾는 즉시 멈춥니다.
-- **조인**: 첫 테이블만 보는 조건은 조인 전에 적용합니다. `INNER` / `LEFT JOIN` 의 `ON a.x = b.y` 에서 `b.y` 로 시작하는 인덱스가 있고 앞쪽 행 수가 `b` 의 1/10 이하이면 `b` 를 인덱스로 읽습니다.
+- **조인**: `WHERE` 의 `AND` 조건은 필요한 테이블이 모이는 첫 단계에서 바로 적용합니다. `INNER` / `LEFT JOIN` 의 `ON a.x = b.y` 에서 `b.y` 로 시작하는 인덱스가 있고 앞쪽 행 수가 `b` 의 1/10 이하이면 `b` 를 인덱스로 읽습니다. `FROM a, b WHERE a.x = b.y` 도 `INNER JOIN` 과 같게 처리합니다. `RIGHT JOIN`, `FOR UPDATE`, `NEXT VALUE FOR` 가 있거나 오류가 날 수 있는 조건은 조인이 끝난 뒤에 적용합니다.
+- **조인 크기 한도**: 조인 하나의 결과가 최대 힙의 절반을 넘을 것 같으면 그 문장만 `53200` 으로 실패합니다. `-Dseonsql.maxJoinMb=<MB>` 로 바꿀 수 있습니다. 정렬과 `GROUP BY` 가 쓰는 메모리에는 한도가 없습니다.
 - **NULL**: `NULL` 이 든 행도 모든 인덱스에 들어 있습니다. 범위 조건은 `NULL` 행을 읽지 않고, `IS NULL` 은 인덱스로 찾지 않습니다(다른 조건으로 고른 행을 거를 때만 씁니다).
 - `FOR UPDATE`, `RIGHT JOIN` 이 있는 조인, `DISTINCT` 나 집계의 `LIMIT`, `NEXT VALUE FOR` 가 든 조회, 오류가 날 수 있는 식(산술, 서브쿼리, 형 변환 등)이 든 `LIMIT` 조회는 멈추지 않고 전부 읽습니다.
 
@@ -274,11 +280,16 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
   - DDL(`CREATE` / `ALTER` / `DROP`)과 체크포인트만 DB 배타 배리어를 사용합니다.
 - **데드락 즉시 탐지 (`40P01`)**: Wait-For Graph 사이클 탐지기가 2자/다자/S→X 승격 교착 상태를 즉시 감지해 `SQLTransactionRollbackException`(SQLState `40P01`)으로 한쪽을 중단시켜 락 타임아웃까지 기다리지 않습니다.
 - **락 대기 초과 (`55P03`)**: 기본 10초(`-Dseonsql.lockTimeoutMs=<밀리초>`)를 넘으면 `SQLTransientException`(SQLState `55P03`)이 납니다. 실패한 문장만 원복되고 트랜잭션은 열린 채 남습니다.
+- **`FOR UPDATE` 의 대기 방식**: `NOWAIT` 는 잠긴 행이 있으면 바로 `55P03`, `WAIT n` 은 n초(소수 가능)까지만 기다린 뒤 `55P03`, `SKIP LOCKED` 는 잠긴 행을 빼고 돌려줍니다.
+  - 테이블 하나에 `LIMIT` 을 쓰면 정렬한 순서대로 `OFFSET + LIMIT` 건만 잠급니다. `ORDER BY ... LIMIT 1 FOR UPDATE SKIP LOCKED` 로 여러 작업자가 일감을 겹치지 않게 나눠 가질 수 있습니다.
+  - 세 방식은 행 락에만 적용됩니다. DDL 이나 체크포인트가 진행 중이면 끝날 때까지 `seonsql.lockTimeoutMs` 안에서 기다립니다. 조인에서는 `WHERE` 에 맞지 않는 행도 잠그므로, 상관없는 행의 락 때문에 기다리거나 실패할 수 있습니다.
+  - 조인, 집계, `GROUP BY`, `DISTINCT` 와 함께 쓴 `SKIP LOCKED` 는 `0A000` 입니다. `FOR SHARE` 는 받아들이지만 행을 잠그지 않습니다.
+- **DDL 의 차례**: DDL 과 `checkpoint()` 는 진행 중인 쓰기 트랜잭션이 끝나기를 기다립니다. 그동안 새 쓰기를 짧게(10ms 부터 최대 락 대기 한도의 1/4까지) 세웠다가 풀기를 반복하므로, 쓰기가 계속 겹쳐도 차례가 옵니다. 그보다 긴 쓰기 트랜잭션이나, `ALTER TABLE` 할 테이블을 읽는 조회가 끊임없이 겹치면 `55P03` 으로 실패할 수 있습니다.
 - **격리 수준**:
   - `READ_COMMITTED` (기본값): 문장별 MVCC 스냅샷. 동시 커밋된 행을 수정할 때는 최신 커밋 버전에 대해 `WHERE` 조건을 재평가(EvalPlanQual)해 Lost Update 를 방지합니다.
   - `REPEATABLE_READ`: 트랜잭션 시작 스냅샷을 커밋까지 고정(Non-Repeatable Read / Phantom 차단). 스냅샷 이후 다른 트랜잭션이 커밋한 행을 수정하려 하면 `SQLTransactionRollbackException`(SQLState `40001`)이 발생합니다. 원격 TCP 연결에서도 동일하게 동작합니다.
   - `READ_UNCOMMITTED` 요청은 `READ_COMMITTED` 로 올려 적용하고, `SERIALIZABLE` / `NONE` 요청은 `SQLFeatureNotSupportedException`(`0A000`)입니다.
-- **시퀀스 & IDENTITY**: 시퀀스(`NEXT VALUE FOR`, `nextval`)와 IDENTITY 값은 롤백해도 되돌아가지 않으며, 단독 `NEXT VALUE FOR` 도 WAL(`SEQUENCE_ADVANCE`)에 즉시 기록되어 비정상 종료 뒤에도 번호가 되감기지 않습니다.
+- **시퀀스 & IDENTITY**: 시퀀스(`NEXT VALUE FOR`, `nextval`)와 IDENTITY 값은 롤백해도 되돌아가지 않으며(빈 번호가 생길 수 있고, 번호를 직접 넣은 `INSERT` 도 같습니다), 단독 `NEXT VALUE FOR` 도 WAL(`SEQUENCE_ADVANCE`)에 즉시 기록되어 비정상 종료 뒤에도 번호가 되감기지 않습니다.
 - **WAL Group Commit & MVCC GC**: 동시 커밋 트랜잭션들은 하나의 `fsync` 를 공유(Group Commit)하며, 어떤 활성 스냅샷도 참조하지 않는 과거 버전은 2단계 Epoch 기반 MVCC GC 가 안전하게 회수합니다.
 - Savepoint 는 지원하지 않습니다. autocommit 상태의 배치는 항목마다 커밋되므로, 배치를 한꺼번에 반영하려면 트랜잭션 안에서 실행하세요.
 
@@ -296,6 +307,7 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 ## JDBC 동작
 
 - 예외는 모두 `SQLException` 하위 클래스로 나옵니다: `23xxx` 무결성 위반은 `SQLIntegrityConstraintViolationException`, `40xxx` 는 `SQLTransactionRollbackException`, `55P03` 은 `SQLTransientException`, `42xxx` 는 `SQLSyntaxErrorException`, `22xxx` 는 `SQLDataException`, `0A000` 은 `SQLFeatureNotSupportedException`.
+- `Statement.setQueryTimeout(초)` 를 넘기거나 다른 스레드에서 `cancel()` 을 부르면 그 문장만 원복되고 `SQLTimeoutException`(SQLState `57014`)이 납니다. 트랜잭션은 열린 채 남아 계속 쓸 수 있습니다. 배치는 전체가 시간 제한 하나를 함께 씁니다. 커밋을 시작한 뒤와, 인덱스 생성처럼 이미 시작한 DDL 작업은 멈추지 않습니다.
 - `executeQuery` 에 결과가 없는 DML 을 넘기면 실행하지 않고 `07000` 을 냅니다(`SET` / `SHOW` 는 빈 결과). 배치가 실패하면 `BatchUpdateException`(성공한 항목 수 포함)을 내고 배치를 비웁니다.
 - `Connection.close()` 는 열린 `Statement` / `ResultSet` 을 함께 닫습니다. 파일 DB와 메모리 DB 모두 마지막 연결이 닫혀도 JVM 이 끝날 때까지 열린 채 유지되며, 파일 DB는 JVM 종료 시 체크포인트 후 닫힙니다.
 - `setBytes` / `setObject(byte[])` 는 16바이트 배열이면 이전 버전과 같이 UUID 문자열로, 그 외 길이는 Base64 문자열로 저장합니다. `getBytes` 는 표준 UUID 문자열(8-4-4-4-12 16진수)이면 16바이트로, Base64 로 다시 인코딩했을 때 저장값과 정확히 같으면 디코드하고, 아니면 문자열의 UTF-8 바이트를 줍니다. 전용 바이너리 타입은 없습니다.
@@ -318,7 +330,7 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 
 ## 알려진 제약
 
-- 카탈로그 형식이 v2 로 바뀌었습니다. 이 버전이 연 DB 는 이전 버전에서 열 수 없습니다. 이전 버전 DB(v1)는 그대로 읽습니다.
+- 파일 형식이 v3 으로 바뀌었습니다. 이전 버전으로 만든 DB 는 `0A000` 으로 거부하고 파일은 건드리지 않습니다. 이 버전이 만든 DB 도 이전 버전에서 열 수 없습니다. 원격 접속은 서버와 클라이언트가 같은 버전이어야 합니다.
 - 식, `WHERE`, `GROUP BY`, `ORDER BY` 안의 잘못된 컬럼이나 함수는 행을 계산할 때 오류가 납니다. 대상 행이 없으면 오류 없이 빈 결과가 나오므로, 쿼리는 데이터가 있는 상태에서 확인하세요.
 - FROM 절 서브쿼리, `UNION`, CTE 를 지원하지 않습니다.
 - Hibernate 에서 중복 키는 `ConstraintViolationException`(SQLState `23505`)이지만 `getKind()` 는 `OTHER` 이고, 락 대기 초과(`55P03`)는 `GenericJDBCException` 으로 나옵니다. SQLState 로 구분하세요.
@@ -336,7 +348,7 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 | **Index** | `BPlusTree` 기반 PK / Unique / 보조 인덱스 (단건, 범위, `IN`, 여러 컬럼 앞부분, 정렬 순서 읽기, 조인) |
 | **Concurrency** | Out-of-place MVCC (`MvccVersionStore`, `Snapshot`), 행 단위 S/X 락 + Wait-For Graph 데드락 탐지 (`40P01`), 2단계 Epoch MVCC GC |
 | **Durability** | CRC32 체크섬 논리/물리 WAL + WAL Group Commit (`fsync`) + 비정상 종료 시 4-Pass 자동 복구 |
-| **Catalog** | 임시 파일 `fsync` 후 원자적 교체 + 폴더 `fsync` (형식 v2) |
+| **Catalog** | 임시 파일 `fsync` 후 원자적 교체 + 폴더 `fsync` (형식 v3) |
 
 ## 초경량 설계 근거
 
