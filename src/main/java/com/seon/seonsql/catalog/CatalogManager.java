@@ -3,6 +3,7 @@ package com.seon.seonsql.catalog;
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.type.DataType;
+import com.seon.seonsql.type.Varint;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
@@ -25,8 +26,8 @@ import java.util.Map;
 
 public final class CatalogManager {
     private static final int MAGIC = 0x53454F4E;
-    /** Format of all files of a database. v3 stores a TIMESTAMP as microseconds; files of other formats are rejected. */
-    private static final int VERSION = 3;
+    /** Format of all files of a database. v4 packs rows by page and has a WAL header; files of other formats are rejected. */
+    public static final int VERSION = 4;
 
     private final Path catalogPath;
     private final Map<String, TableMetadata> tables;
@@ -205,7 +206,7 @@ public final class CatalogManager {
         Map<String, TableMetadata> restoredTables = new LinkedHashMap<>();
         try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(snapshot.image()))) {
             readCatalog(dis, restoredTables, new LinkedHashMap<>());
-        } catch (IOException e) {
+        } catch (IOException | IllegalArgumentException e) {
             throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to restore catalog", e);
         }
         tables.clear();
@@ -250,11 +251,7 @@ public final class CatalogManager {
             for (String pk : pkCols) {
                 dos.writeUTF(pk);
             }
-            List<Integer> pages = table.getPageIds();
-            dos.writeInt(pages.size());
-            for (int pid : pages) {
-                dos.writeInt(pid);
-            }
+            writePageIds(dos, table.getPageIds());
             List<ForeignKeyDefinition> fks = table.getForeignKeys();
             dos.writeInt(fks.size());
             for (ForeignKeyDefinition fk : fks) {
@@ -290,6 +287,71 @@ public final class CatalogManager {
         }
     }
 
+    /** Number of pages, then per run of consecutive ids its distance from the end of the run before and its length. */
+    private static void writePageIds(DataOutputStream dos, List<Integer> pageIds) throws IOException {
+        Varint.write(dos, pageIds.size());
+        long next = 0;
+        int written = 0;
+        while (written < pageIds.size()) {
+            long first = pageIds.get(written);
+            int length = 1;
+            while (written + length < pageIds.size() && pageIds.get(written + length) == first + length) {
+                length++;
+            }
+            Varint.write(dos, Varint.zigzag(first - next));
+            Varint.write(dos, length);
+            next = first + length;
+            written += length;
+        }
+    }
+
+    private static List<Integer> readPageIds(DataInputStream dis) throws IOException {
+        long pageCount = Varint.read(dis);
+        if (pageCount < 0) {
+            throw corrupt();
+        }
+        List<Long> runs = new ArrayList<>();
+        long next = 0;
+        long left = pageCount;
+        while (left > 0) {
+            long first = next + Varint.unzigzag(Varint.read(dis));
+            long length = Varint.read(dis);
+            if (length < 1 || length > left || first < 0 || first > Integer.MAX_VALUE - (length - 1)) {
+                throw corrupt();
+            }
+            next = first + length;
+            left -= length;
+            runs.add(first << 32 | next - 1);
+        }
+        long last = -1;
+        for (long run : runs.stream().sorted().toList()) {
+            if (run >>> 32 <= last) {
+                throw corrupt();
+            }
+            last = (int) run;
+        }
+        // only now: a damaged length no longer matches the page count, so it cannot ask for much memory
+        List<Integer> pageIds = new ArrayList<>((int) pageCount);
+        for (long run : runs) {
+            for (long pageId = run >>> 32; pageId <= (int) run; pageId++) {
+                pageIds.add((int) pageId);
+            }
+        }
+        return pageIds;
+    }
+
+    private static int readCount(DataInputStream dis) throws IOException {
+        int count = dis.readInt();
+        if (count < 0) {
+            throw corrupt();
+        }
+        return count;
+    }
+
+    private static SeonSqlException corrupt() {
+        return new SeonSqlException(SqlState.INTERNAL_ERROR, "Corrupt catalog file");
+    }
+
     /**
      * Rejects a catalog another version wrote, before anything touches the files next to it.
      * @param head the first bytes of the catalog; a damaged one passes and fails when it is read
@@ -314,7 +376,7 @@ public final class CatalogManager {
                 ? new ByteArrayInputStream(image)
                 : new BufferedInputStream(Files.newInputStream(catalogPath)))) {
             readCatalog(dis, tables, sequences);
-        } catch (IOException e) {
+        } catch (IOException | IllegalArgumentException e) {
             throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to load catalog", e);
         }
     }
@@ -325,15 +387,15 @@ public final class CatalogManager {
             Map<String, SequenceMetadata> sequences
     ) throws IOException {
         if (dis.readInt() != MAGIC) {
-            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Corrupt catalog file");
+            throw corrupt();
         }
         requireCurrentVersion(dis.readInt());
-        int tableCount = dis.readInt();
+        int tableCount = readCount(dis);
         for (int t = 0; t < tableCount; t++) {
             String tableName = dis.readUTF();
             long autoInc = dis.readLong();
-            int colCount = dis.readInt();
-            List<ColumnDefinition> cols = new ArrayList<>(colCount);
+            int colCount = readCount(dis);
+            List<ColumnDefinition> cols = new ArrayList<>();
             for (int c = 0; c < colCount; c++) {
                 String name = dis.readUTF();
                 DataType type = DataType.fromCode(dis.readByte());
@@ -347,18 +409,14 @@ public final class CatalogManager {
                 int scale = dis.readInt();
                 cols.add(new ColumnDefinition(name, type, nullable, pk, isAutoInc, unique, defLit, len, prec, scale));
             }
-            int pkCount = dis.readInt();
-            List<String> pkCols = new ArrayList<>(pkCount);
+            int pkCount = readCount(dis);
+            List<String> pkCols = new ArrayList<>();
             for (int p = 0; p < pkCount; p++) {
                 pkCols.add(dis.readUTF());
             }
-            int pageCount = dis.readInt();
-            List<Integer> pages = new ArrayList<>(pageCount);
-            for (int p = 0; p < pageCount; p++) {
-                pages.add(dis.readInt());
-            }
-            int fkCount = dis.readInt();
-            List<ForeignKeyDefinition> fks = new ArrayList<>(fkCount);
+            List<Integer> pages = readPageIds(dis);
+            int fkCount = readCount(dis);
+            List<ForeignKeyDefinition> fks = new ArrayList<>();
             for (int f = 0; f < fkCount; f++) {
                 String cName = dis.readUTF();
                 String colName = dis.readUTF();
@@ -368,27 +426,27 @@ public final class CatalogManager {
                 ForeignKeyDefinition.Action onUpdate = ForeignKeyDefinition.Action.fromCode(dis.readByte());
                 fks.add(new ForeignKeyDefinition(cName, colName, refTable, refCol, onDelete, onUpdate));
             }
-            int idxCount = dis.readInt();
-            List<IndexDefinition> idxs = new ArrayList<>(idxCount);
+            int idxCount = readCount(dis);
+            List<IndexDefinition> idxs = new ArrayList<>();
             for (int i = 0; i < idxCount; i++) {
                 String idxName = dis.readUTF();
                 boolean unique = dis.readBoolean();
-                int idxColCount = dis.readInt();
-                List<String> idxCols = new ArrayList<>(idxColCount);
+                int idxColCount = readCount(dis);
+                List<String> idxCols = new ArrayList<>();
                 for (int j = 0; j < idxColCount; j++) {
                     idxCols.add(dis.readUTF());
                 }
                 idxs.add(new IndexDefinition(idxName, tableName, idxCols, unique));
             }
-            int checkCount = dis.readInt();
-            List<CheckConstraint> checks = new ArrayList<>(checkCount);
+            int checkCount = readCount(dis);
+            List<CheckConstraint> checks = new ArrayList<>();
             for (int c = 0; c < checkCount; c++) {
                 checks.add(new CheckConstraint(dis.readUTF(), dis.readUTF()));
             }
             TableMetadata meta = new TableMetadata(tableName, cols, pkCols, fks, idxs, checks, pages, autoInc);
             tables.put(tableName.toLowerCase(), meta);
         }
-        int seqCount = dis.readInt();
+        int seqCount = readCount(dis);
         for (int s = 0; s < seqCount; s++) {
             String name = dis.readUTF();
             long nextVal = dis.readLong();

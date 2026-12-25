@@ -8,6 +8,7 @@ import com.seon.seonsql.type.Value;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -20,8 +21,12 @@ public final class RowContext {
 
     public static final class SchemaLayout {
         private final List<ColumnSlot> slots = new ArrayList<>();
-        private final Map<String, Integer> qualifiedIndex = new HashMap<>();
-        private final Map<String, Integer> unqualifiedIndex = new HashMap<>();
+        /** Per slot, both in lower case. */
+        private final List<String> qualifiers = new ArrayList<>();
+        private final List<String> names = new ArrayList<>();
+        /** Slots of each name in order; most statements look up too few names to pay for it, so null at first. */
+        private Map<String, List<Integer>> slotsByName;
+        private int lookups;
 
         /** An alias hides the table name (standard scoping), so t.col can reach an outer t past "FROM t t2". */
         public void addTable(String tableName, String alias, List<ColumnDefinition> columns) {
@@ -30,10 +35,10 @@ public final class RowContext {
                 int idx = slots.size();
                 ColumnSlot slot = new ColumnSlot(tableName, alias, col.getName(), col.getType(), col.isNullable(), idx);
                 slots.add(slot);
-                String colLower = col.getName().toLowerCase();
-                qualifiedIndex.put(qualifier + "." + colLower, idx);
-                unqualifiedIndex.putIfAbsent(colLower, idx);
+                qualifiers.add(qualifier);
+                names.add(col.getName().toLowerCase());
             }
+            slotsByName = null;
         }
 
         public List<ColumnSlot> getSlots() {
@@ -52,13 +57,54 @@ public final class RowContext {
             return idx;
         }
 
-        /** @return the slot index, or -1 when this layout has no such column */
+        /**
+         * A bare name means the first table that has it, a qualifier used twice the last table.
+         * @return the slot index, or -1 when this layout has no such column
+         */
         public int tryResolve(String qualifier, String columnName) {
-            String colLower = columnName.toLowerCase();
-            Integer idx = qualifier != null && !qualifier.isEmpty()
-                    ? qualifiedIndex.get(qualifier.toLowerCase() + "." + colLower)
-                    : unqualifiedIndex.get(colLower);
-            return idx == null ? -1 : idx;
+            String name = columnName.toLowerCase();
+            String table = qualifier == null || qualifier.isEmpty() ? null : qualifier.toLowerCase();
+            if (slotsByName == null && ++lookups <= 8) {
+                if (table == null) {
+                    return names.indexOf(name);
+                }
+                for (int i = names.size() - 1; i >= 0; i--) {
+                    if (names.get(i).equals(name) && qualifiers.get(i).equals(table)) {
+                        return i;
+                    }
+                }
+                return -1;
+            }
+            if (slotsByName == null) {
+                slotsByName = new HashMap<>();
+                for (int i = 0; i < names.size(); i++) {
+                    slotsByName.computeIfAbsent(names.get(i), k -> new ArrayList<>(1)).add(i);
+                }
+            }
+            List<Integer> found = slotsByName.getOrDefault(name, List.of());
+            if (table == null) {
+                return found.isEmpty() ? -1 : found.get(0);
+            }
+            for (int i = found.size() - 1; i >= 0; i--) {
+                if (qualifiers.get(found.get(i)).equals(table)) {
+                    return found.get(i);
+                }
+            }
+            return -1;
+        }
+
+        /** Adds each slot the name may stand for while tables are still being joined: a qualifier used twice is not settled. */
+        void addSlots(String qualifier, String columnName, BitSet found) {
+            int last = tryResolve(qualifier, columnName);
+            if (last < 0) {
+                return;
+            }
+            found.set(last);
+            for (int i = 0; qualifier != null && i < last; i++) {
+                if (names.get(i).equals(names.get(last)) && qualifiers.get(i).equals(qualifiers.get(last))) {
+                    found.set(i);
+                }
+            }
         }
 
         public List<ColumnSlot> getSlotsForQualifier(String qualifier) {
@@ -141,7 +187,7 @@ public final class RowContext {
             }
             int idx = ctx.layout.tryResolve(qualifier, columnName);
             if (idx >= 0) {
-                return ctx.values[idx];
+                return ctx.getAt(idx);
             }
         }
         throw columnNotFound(qualifier, columnName);
@@ -162,7 +208,12 @@ public final class RowContext {
         return new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "Column not found: " + name);
     }
 
+    /** @throws IllegalStateException for a column the reader of the row left out */
     public Value getAt(int index) {
-        return values[index];
+        Value v = values[index];
+        if (v == null) {
+            throw new IllegalStateException("Column was not read: " + layout.getSlots().get(index).columnName());
+        }
+        return v;
     }
 }

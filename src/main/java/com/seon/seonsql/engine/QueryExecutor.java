@@ -31,6 +31,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
@@ -46,13 +47,12 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiPredicate;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 public final class QueryExecutor {
     private static final int MAX_CHECK_TEXT = 8192;
     private static final int MIN_SPARE_READS = 100;
-    /** Rows found through an index are read, checked and decoded this many at a time. */
-    private static final int READ_CHUNK = 64;
     /** An index join reads at most one in this many rows of the right table; past that one scan is cheaper. */
     private static final int INDEX_JOIN_RATIO = 10;
     /** Estimated memory of one row a join keeps, without its cells: the array, its list entry and its RowContext. */
@@ -187,6 +187,7 @@ public final class QueryExecutor {
             case Expr.DefaultExpr d -> false;
             case Expr.Parameter p -> false;
             case Expr.ColumnRef c -> false;
+            case Expr.BoundColumn c -> false;
         };
     }
 
@@ -666,11 +667,9 @@ public final class QueryExecutor {
     }
 
     private void validateExistingRows(TableMetadata meta, CheckConstraint chk, Transaction tx) {
-        RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
-        layout.addTable(meta.getTableName(), null, meta.getColumns());
-        ExprEvaluator evaluator = new ExprEvaluator(this, tx, List.of());
+        RowChecks check = new RowChecks(meta, List.of(chk), new ExprEvaluator(this, tx, List.of()));
         for (TableHeap.HeapRow hr : db.scanLive(meta)) {
-            validateChecks(meta, List.of(chk), new RowContext(layout, RowCodec.decode(hr.data(), meta.getColumns())), evaluator);
+            check.validate(RowCodec.decode(hr.data(), meta.getColumns()));
         }
     }
 
@@ -767,8 +766,7 @@ public final class QueryExecutor {
         List<Value> generatedKeys = new ArrayList<>();
         List<Value[]> inserted = new ArrayList<>();
         int insertedCount = 0;
-        RowContext.SchemaLayout checkLayout = new RowContext.SchemaLayout();
-        checkLayout.addTable(meta.getTableName(), null, tableCols);
+        RowChecks checks = new RowChecks(meta, meta.getChecks(), evaluator);
 
         for (List<Expr> rowExprs : stmt.rows()) {
             tx.getLimit().check();
@@ -813,7 +811,7 @@ public final class QueryExecutor {
                 }
             }
 
-            validateChecks(meta, meta.getChecks(), new RowContext(checkLayout, rowValues), evaluator);
+            checks.validate(rowValues);
             validateForeignKeys(meta, rowValues, null, FkScope.OTHER_TABLES, tx);
 
             db.insertRow(tx, meta, rowValues);
@@ -876,9 +874,9 @@ public final class QueryExecutor {
 
         RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
         layout.addTable(meta.getTableName(), stmt.alias(), cols);
-        // CHECK text qualifies columns by the table name, which the statement alias hides
-        RowContext.SchemaLayout checkLayout = new RowContext.SchemaLayout();
-        checkLayout.addTable(meta.getTableName(), null, cols);
+        ColumnBinder binder = new ColumnBinder(layout, evaluator);
+        List<BoundSet> sets = stmt.assignments().stream()
+                .map(sc -> new BoundSet(sc.columnName(), meta.getColumnIndex(sc.columnName()), binder.bind(sc.value()))).toList();
 
         // each row is checked for a duplicate key as it is written, so the order of rows decides about id = id + 1
         boolean isUniqueKeySet = db.collectEffectiveIndexes(meta).stream().filter(IndexDefinition::isUnique)
@@ -900,19 +898,18 @@ public final class QueryExecutor {
             }
             Value[] currentValues = evalCtx.getValues();
             Value[] newValues = Arrays.copyOf(currentValues, currentValues.length);
-            for (Statement.SetClause sc : stmt.assignments()) {
-                int colIdx = meta.getColumnIndex(sc.columnName());
-                if (colIdx < 0) {
-                    throw new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "Column not found: " + sc.columnName());
+            for (BoundSet set : sets) {
+                if (set.slot() < 0) {
+                    throw new SeonSqlException(SqlState.COLUMN_NOT_FOUND, "Column not found: " + set.columnName());
                 }
-                ColumnDefinition col = cols.get(colIdx);
-                Value v = sc.value() instanceof Expr.DefaultExpr
+                ColumnDefinition col = cols.get(set.slot());
+                Value v = set.value() instanceof Expr.DefaultExpr
                         ? resolveDefaultValue(col)
-                        : ColumnAssignment.assign(evaluator.eval(sc.value(), evalCtx), col);
+                        : ColumnAssignment.assign(evaluator.eval(set.value(), evalCtx), col);
                 if (!col.isNullable() && v.isNull()) {
                     throw new SeonSqlException(SqlState.NOT_NULL_VIOLATION, "NULL not allowed for column: " + col.getName());
                 }
-                newValues[colIdx] = v;
+                newValues[set.slot()] = v;
             }
             planned.add(new PendingUpdate(locked, currentValues, newValues));
             return true;
@@ -921,11 +918,12 @@ public final class QueryExecutor {
         // Phase 2: apply all validated updates and referential actions
         int updatedCount = 0;
         ReferentialWork refs = new ReferentialWork(tx, evaluator);
+        RowChecks checks = new RowChecks(meta, meta.getChecks(), evaluator);
         for (PendingUpdate pu : planned) {
             tx.getLimit().check();
             Value[] oldValues = pu.oldValues();
             Value[] newValues = pu.newValues();
-            validateChecks(meta, meta.getChecks(), new RowContext(checkLayout, newValues), evaluator);
+            checks.validate(newValues);
             validateForeignKeys(meta, newValues, oldValues, FkScope.OTHER_TABLES, tx);
 
             RecordId newRid = db.updateRow(tx, meta, pu.locked().rid(), pu.locked().rowBytes(), newValues);
@@ -992,7 +990,7 @@ public final class QueryExecutor {
         private final Transaction tx;
         private final ExprEvaluator evaluator;
         private final Map<String, List<IncomingKey>> incomingByTable = new HashMap<>();
-        private final Map<String, RowContext.SchemaLayout> checkLayouts = new HashMap<>();
+        private final Map<String, RowChecks> rowChecks = new HashMap<>();
         // cells rewritten in this statement are not rewritten again, which ends ON UPDATE key cycles
         private final Map<String, Map<RecordId, Set<Integer>>> rewritten = new HashMap<>();
         private final List<PendingCheck> checks = new ArrayList<>();
@@ -1101,13 +1099,7 @@ public final class QueryExecutor {
                 }
                 if (!in.isParentUnique()) {
                     if (parentKeys == null) {
-                        parentKeys = new HashSet<>();
-                        for (TableHeap.HeapRow hr : scanVisible(parent, tx.activeSnapshot(), tx)) {
-                            Value v = RowCodec.decode(hr.data(), parent.getColumns())[in.parentIdx()];
-                            if (!v.isNull()) {
-                                parentKeys.add(v);
-                            }
-                        }
+                        parentKeys = readValues(parent, in.parentIdx(), tx.activeSnapshot(), tx);
                     }
                     if (parentKeys.contains(oldKey)) {
                         // another parent row still carries the key, so its children keep a valid reference
@@ -1133,28 +1125,32 @@ public final class QueryExecutor {
             List<ColumnDefinition> cols = child.getColumns();
             ColumnDefinition col = cols.get(in.childIdx());
             Map<RecordId, Set<Integer>> childCells = rewritten.computeIfAbsent(child.getTableName().toLowerCase(), k -> new HashMap<>());
-            List<TableHeap.HeapRow> childRows;
+            List<RecordId> childRids = new ArrayList<>();
             Snapshot freshChildSnap = db.getTransactionManager().takeSnapshot(tx.getTxId());
             try {
-                childRows = scanVisible(child, freshChildSnap, tx);
+                VisibleRows childRows = db.openRows(child, freshChildSnap);
+                for (int pageId : child.getPageIds()) {
+                    tx.getLimit().check();
+                    childRows.loadPage(pageId);
+                    while (childRows.next()) {
+                        Value key = childRows.row().value(in.childIdx());
+                        if (!key.isNull() && (deletedKeys.contains(key) || movedKeys.containsKey(key))) {
+                            childRids.add(childRows.rid());
+                        }
+                    }
+                }
             } finally {
                 db.getTransactionManager().releaseSnapshot(freshChildSnap);
             }
-            for (TableHeap.HeapRow hr : childRows) {
+            for (RecordId rid : childRids) {
                 tx.getLimit().check();
-                Value[] row = RowCodec.decode(hr.data(), cols);
-                Value key = row[in.childIdx()];
-                boolean isDelete = deletedKeys.contains(key);
-                if (key.isNull() || (!isDelete && !movedKeys.containsKey(key))) {
-                    continue;
-                }
-                SeonDatabase.LockedRow lockedChild = db.lockAndResolveForWrite(tx, child, hr.rid());
+                SeonDatabase.LockedRow lockedChild = db.lockAndResolveForWrite(tx, child, rid);
                 if (lockedChild == null) {
                     continue;
                 }
-                row = RowCodec.decode(lockedChild.rowBytes(), cols);
-                key = row[in.childIdx()];
-                isDelete = deletedKeys.contains(key);
+                Value[] row = RowCodec.decode(lockedChild.rowBytes(), cols);
+                Value key = row[in.childIdx()];
+                boolean isDelete = deletedKeys.contains(key);
                 if (key.isNull() || (!isDelete && !movedKeys.containsKey(key))) {
                     continue;
                 }
@@ -1182,7 +1178,8 @@ public final class QueryExecutor {
                     throw new SeonSqlException(SqlState.NOT_NULL_VIOLATION, "NULL not allowed for column: " + col.getName()
                             + " (ON " + (isDelete ? "DELETE " : "UPDATE ") + action.name().replace('_', ' ') + ")");
                 }
-                validateChecks(child, child.getChecks(), new RowContext(checkLayout(child), newRow), evaluator);
+                rowChecks.computeIfAbsent(child.getTableName().toLowerCase(), k -> new RowChecks(child, child.getChecks(), evaluator))
+                        .validate(newRow);
                 validateForeignKeys(child, newRow, row, FkScope.OTHER_TABLES, tx);
                 if (!newRow[in.childIdx()].isNull() && newRow[in.childIdx()].compareTo(key) == 0) {
                     // SET DEFAULT kept the removed key, so the reference must still resolve at statement end
@@ -1203,24 +1200,22 @@ public final class QueryExecutor {
                 }
             }
         }
-
-        private RowContext.SchemaLayout checkLayout(TableMetadata meta) {
-            return checkLayouts.computeIfAbsent(meta.getTableName().toLowerCase(), k -> {
-                RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
-                layout.addTable(meta.getTableName(), null, meta.getColumns());
-                return layout;
-            });
-        }
     }
 
-    /** Every visible row, read a page at a time so that a stopped statement ends between two pages. */
-    private List<TableHeap.HeapRow> scanVisible(TableMetadata meta, Snapshot snap, Transaction tx) {
-        List<TableHeap.HeapRow> rows = new ArrayList<>();
+    /** @return the values of a column that snap sees, without NULL */
+    private Set<Value> readValues(TableMetadata meta, int column, Snapshot snap, Transaction tx) {
+        Set<Value> values = new HashSet<>();
+        VisibleRows rows = db.openRows(meta, snap);
         for (int pageId : meta.getPageIds()) {
             tx.getLimit().check();
-            rows.addAll(db.scanVisiblePage(meta, pageId, snap));
+            rows.loadPage(pageId);
+            while (rows.next()) {
+                if (!rows.row().isNull(column)) {
+                    values.add(rows.row().value(column));
+                }
+            }
         }
-        return rows;
+        return values;
     }
 
     /** @return membership test for the child FK column; an unindexed child is scanned once per statement */
@@ -1231,19 +1226,12 @@ public final class QueryExecutor {
         if (indexed) {
             return v -> existsValueInTable(in.child(), in.childColumn(), in.childIdx(), v, tx, false);
         }
-        Set<Value> values = new HashSet<>();
         Snapshot freshSnap = db.getTransactionManager().takeSnapshot(tx.getTxId());
         try {
-            for (TableHeap.HeapRow hr : scanVisible(in.child(), freshSnap, tx)) {
-                Value v = RowCodec.decode(hr.data(), in.child().getColumns())[in.childIdx()];
-                if (!v.isNull()) {
-                    values.add(v);
-                }
-            }
+            return readValues(in.child(), in.childIdx(), freshSnap, tx)::contains;
         } finally {
             db.getTransactionManager().releaseSnapshot(freshSnap);
         }
-        return values::contains;
     }
 
     public QueryResult executeSelect(Statement.SelectStmt stmt, Transaction tx, List<Value> params) {
@@ -1303,6 +1291,18 @@ public final class QueryExecutor {
         TableMetadata baseMeta = db.getCatalog().getTable(stmt.from().tableName());
         RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
         layout.addTable(baseMeta.getTableName(), stmt.from().alias(), baseMeta.getColumns());
+        // names resolve against all tables: a later table may own a qualifier that is used twice
+        RowContext.SchemaLayout joined = layout;
+        if (!stmt.joins().isEmpty()) {
+            joined = new RowContext.SchemaLayout();
+            joined.addTable(baseMeta.getTableName(), stmt.from().alias(), baseMeta.getColumns());
+            for (Statement.JoinClause jc : stmt.joins()) {
+                TableMetadata meta = db.getCatalog().getTable(jc.table().tableName());
+                joined.addTable(meta.getTableName(), jc.table().alias(), meta.getColumns());
+            }
+        }
+        // without a join WHERE is done with once a row is read
+        BitSet columns = ColumnBinder.columnsRead(stmt.joins().isEmpty() ? stmt.withoutWhere() : stmt, joined);
 
         boolean hasAggregate = !stmt.groupBy().isEmpty()
                 || stmt.having() != null
@@ -1314,6 +1314,7 @@ public final class QueryExecutor {
         // DISTINCT and ORDER BY never empty a non-empty result; aggregates, LIMIT and OFFSET can
         boolean isFirstMatchEnough = isExistsOnly && !hasAggregate && stmt.limit() == null && stmt.offset() == null;
         List<RowContext> filtered = null;
+        Aggregation aggregation = null;
         IndexPlanner.SortedScan indexOrder = null;
         if (stmt.joins().isEmpty() && !stmt.forUpdate() && !hasAggregate) {
             List<IndexPlanner.SortKey> sortKeys = isFirstMatchEnough ? List.of() : sortKeysOf(stmt, layout, evaluator);
@@ -1326,11 +1327,11 @@ public final class QueryExecutor {
                 if (rowsNeeded == 0) {
                     filtered = new ArrayList<>();
                 } else if (rowsNeeded < Integer.MAX_VALUE && (openKeys.isEmpty() || indexOrder != null)) {
-                    filtered = readFirstMatches(baseMeta, tx, layout, stmt.where(), evaluator, conditions, (int) rowsNeeded, indexOrder);
+                    filtered = readFirstMatches(baseMeta, tx, layout, stmt.where(), evaluator, columns, conditions, (int) rowsNeeded, indexOrder);
                 }
             }
         } else if (stmt.joins().isEmpty() && !stmt.forUpdate()) {
-            filtered = readForAggregates(stmt, baseMeta, tx, layout, evaluator);
+            filtered = readForAggregates(stmt, baseMeta, tx, layout, evaluator, columns);
         } else if (stmt.joins().isEmpty() && !hasAggregate && !stmt.distinct() && !hasLockingSubquery(stmt)
                 && !ExprEvaluator.containsNextValue(stmt)) {
             long rowsNeeded = rowsNeeded(stmt, evaluator);
@@ -1346,7 +1347,9 @@ public final class QueryExecutor {
             if (order != null) {
                 // rows that tie come as they do when LIMIT is read from the index, or a page would repeat rows of another
                 List<LocatedRow> located = new ArrayList<>();
-                forEachMatch(baseMeta, tx, layout, stmt.where(), evaluator, false, (rid, row) -> located.add(new LocatedRow(rid, row)));
+                order.slots().forEach(columns::set);
+                forEachMatch(baseMeta, tx, layout, stmt.where(), evaluator, columns, false,
+                        match -> located.add(new LocatedRow(match.rid(), match.row())));
                 located.sort((a, b) -> order.compare(a.row().getValues(), a.rid(), b.row().getValues(), b.rid()));
                 located.forEach(lr -> matches.add(lr.row()));
             } else if (stmt.forUpdate()) {
@@ -1360,18 +1363,28 @@ public final class QueryExecutor {
                     return !isFirstMatchEnough;
                 });
             } else {
-                forEachMatch(baseMeta, tx, layout, stmt.where(), evaluator, false, (rid, row) -> matches.add(row));
+                aggregation = hasAggregate ? planEarly(stmt, layout, evaluator) : null;
+                Aggregation early = aggregation;
+                Consumer<RowContext> target = early != null ? early::add : matches::add;
+                Predicate<MatchReader> onMatch = early != null && early.isDirect() ? match -> {
+                    early.add(match);
+                    return true;
+                } : match -> {
+                    target.accept(match.row());
+                    return true;
+                };
+                forEachMatch(baseMeta, tx, layout, stmt.where(), evaluator, columns, false, onMatch);
             }
             filtered = matches;
         } else {
             // a RIGHT JOIN returns rows for every unmatched right row, so no earlier row may be missing
             boolean isIndexUsable = !stmt.forUpdate() && !ExprEvaluator.containsNextValue(stmt)
                     && stmt.joins().stream().noneMatch(jc -> jc.joinType() == Statement.JoinType.RIGHT);
-            Expr[] whereByStep = isIndexUsable ? splitWhereByJoin(stmt, baseMeta, evaluator) : null;
+            Expr[] whereByStep = isIndexUsable ? splitWhereByJoin(stmt, baseMeta, joined, evaluator) : null;
             List<Value[]> baseRows = new ArrayList<>();
             List<RecordId> ridsToLock = new ArrayList<>();
-            forEachMatch(baseMeta, tx, layout, isIndexUsable ? whereByStep[0] : null, evaluator, false,
-                    (rid, row) -> stmt.forUpdate() ? ridsToLock.add(rid) : baseRows.add(row.getValues()));
+            forEachMatch(baseMeta, tx, layout, isIndexUsable ? whereByStep[0] : null, evaluator, columns, false,
+                    match -> stmt.forUpdate() ? ridsToLock.add(match.rid()) : baseRows.add(match.values()));
             List<Value[]> workingRows = stmt.forUpdate() ? lockRows(tx, baseMeta, ridsToLock, stmt.lockWait()) : baseRows;
             long heldBytes = 0;
             for (int i = 0; i < stmt.joins().size(); i++) {
@@ -1390,17 +1403,23 @@ public final class QueryExecutor {
                 }
                 JoinOutput output = new JoinOutput(layout, on, where, evaluator, tx.getLimit(), heldBytes,
                         isIndexUsable && isLast && isFirstMatchEnough);
-                executeJoin(output, workingRows, rightMeta, leftWidth, jc.joinType(), tx, stmt, isIndexUsable);
+                VisibleRows visible = db.openRows(rightMeta, tx.activeSnapshot());
+                MatchReader rightRows = new MatchReader(visible, rightMeta, layout, null, evaluator,
+                        columns.get(leftWidth, layout.size()));
+                executeJoin(output, workingRows, rightMeta, rightRows, leftWidth, jc.joinType(), tx, stmt, isIndexUsable);
                 workingRows = output.rows;
                 heldBytes = output.usedBytes();
             }
             filtered = new ArrayList<>();
+            aggregation = hasAggregate ? planEarly(stmt, layout, evaluator) : null;
+            Consumer<RowContext> target = aggregation != null ? aggregation::add : filtered::add;
+            Expr where = isIndexUsable ? null : new ColumnBinder(layout, evaluator).bind(stmt.where());
             int checked = 0;
             for (Value[] rowVals : workingRows) {
                 tx.getLimit().checkAt(++checked);
                 RowContext ctx = new RowContext(layout, rowVals, boundary);
-                if (isIndexUsable || evaluator.evalBoolean(stmt.where(), ctx)) {
-                    filtered.add(ctx);
+                if (evaluator.evalBoolean(where, ctx)) {
+                    target.accept(ctx);
                     if (isFirstMatchEnough) {
                         break;
                     }
@@ -1412,14 +1431,25 @@ public final class QueryExecutor {
         List<QueryResult.ResultColumn> resultColumns = buildResultColumns(expandedItems, layout, boundary);
 
         List<ProjectedRow> projected;
+        List<Expr> sortExprs;
         if (hasAggregate) {
-            projected = executeAggregation(stmt, expandedItems, layout, filtered, evaluator);
+            if (aggregation == null) {
+                aggregation = planAggregation(stmt, expandedItems, layout, evaluator);
+                int grouped = 0;
+                for (RowContext row : filtered) {
+                    tx.getLimit().checkAt(++grouped);
+                    aggregation.add(row);
+                }
+            }
+            projected = projectGroups(aggregation, evaluator, tx);
+            sortExprs = aggregation.orderBy();
         } else {
-            projected = project(expandedItems, filtered, evaluator, tx);
+            projected = project(expandedItems, layout, filtered, evaluator, tx);
+            sortExprs = bindOrderBy(stmt, layout, evaluator);
         }
 
         if (!stmt.orderBy().isEmpty()) {
-            Comparator<ProjectedRow> order = orderByComparator(stmt, resultColumns, evaluator, hasAggregate);
+            Comparator<ProjectedRow> order = orderByComparator(stmt, resultColumns, sortExprs, evaluator);
             tx.getLimit().check();
             projected.sort(order);
             tx.getLimit().check();
@@ -1457,40 +1487,60 @@ public final class QueryExecutor {
 
     private static List<ProjectedRow> project(
             List<Statement.SelectItem> items,
+            RowContext.SchemaLayout layout,
             List<RowContext> rows,
             ExprEvaluator evaluator,
             Transaction tx
     ) {
         List<ProjectedRow> projected = new ArrayList<>(rows.size());
+        Expr[] exprs = bindItems(items, layout, evaluator);
         for (RowContext ctx : rows) {
             tx.getLimit().checkAt(projected.size());
-            Value[] out = new Value[items.size()];
-            for (int i = 0; i < items.size(); i++) {
-                out[i] = evaluator.eval(items.get(i).expr(), ctx);
+            Value[] out = new Value[exprs.length];
+            for (int i = 0; i < exprs.length; i++) {
+                out[i] = evaluator.eval(exprs[i], ctx);
             }
             projected.add(new ProjectedRow(out, ctx, null));
         }
         return projected;
     }
 
-    /** @return the order of ORDER BY; rows it does not tell apart, all of them without ORDER BY, are equal */
+    private static Expr[] bindItems(List<Statement.SelectItem> items, RowContext.SchemaLayout layout, ExprEvaluator evaluator) {
+        ColumnBinder binder = new ColumnBinder(layout, evaluator);
+        return items.stream().map(item -> binder.bind(item.expr())).toArray(Expr[]::new);
+    }
+
+    private static List<Expr> bindOrderBy(Statement.SelectStmt stmt, RowContext.SchemaLayout layout, ExprEvaluator evaluator) {
+        ColumnBinder binder = new ColumnBinder(layout, evaluator);
+        return stmt.orderBy().stream().map(item -> binder.bind(item.expr())).toList();
+    }
+
+    /**
+     * @param sortExprs the expressions of ORDER BY, bound
+     * @return the order of ORDER BY; rows it does not tell apart, all of them without ORDER BY, are equal
+     */
     private Comparator<ProjectedRow> orderByComparator(
             Statement.SelectStmt stmt,
             List<QueryResult.ResultColumn> resultColumns,
-            ExprEvaluator evaluator,
-            boolean hasAggregate
+            List<Expr> sortExprs,
+            ExprEvaluator evaluator
     ) {
+        Map<String, Integer> aliasToProjection = new HashMap<>();
+        for (int i = 0; i < resultColumns.size(); i++) {
+            aliasToProjection.put(resultColumns.get(i).label().toLowerCase(), i);
+        }
+        List<OrderKey> keys = new ArrayList<>(stmt.orderBy().size());
         for (Statement.OrderByItem item : stmt.orderBy()) {
             Long position = orderByPosition(item.expr());
             if (position != null && (position < 1 || position > resultColumns.size())) {
                 throw new SeonSqlException(SqlState.SYNTAX_ERROR, "ORDER BY position " + position + " is not in select list");
             }
+            int projected = position != null ? (int) (position - 1)
+                    : item.expr() instanceof Expr.ColumnRef ref && ref.qualifier() == null
+                    ? aliasToProjection.getOrDefault(ref.columnName().toLowerCase(), -1) : -1;
+            keys.add(new OrderKey(projected, sortExprs.get(keys.size()), item.ascending(), item.nullsFirst()));
         }
-        Map<String, Integer> aliasToProjection = new HashMap<>();
-        for (int i = 0; i < resultColumns.size(); i++) {
-            aliasToProjection.put(resultColumns.get(i).label().toLowerCase(), i);
-        }
-        return (a, b) -> compareOrderBy(a, b, stmt.orderBy(), aliasToProjection, evaluator, hasAggregate);
+        return (a, b) -> compareOrderBy(a, b, keys, evaluator);
     }
 
     /**
@@ -1535,16 +1585,17 @@ public final class QueryExecutor {
             return matches;
         }
         List<LocatedRow> read = new ArrayList<>();
-        forEachMatch(meta, tx, layout, stmt.where(), evaluator, false, (rid, row) -> read.add(new LocatedRow(rid, row)));
+        forEachMatch(meta, tx, layout, stmt.where(), evaluator, null, false,
+                match -> read.add(new LocatedRow(match.rid(), match.row())));
         List<Statement.SelectItem> items = stmt.orderBy().isEmpty() ? List.of() : expandSelectItems(stmt.items(), layout);
-        List<ProjectedRow> projected = project(items, read.stream().map(LocatedRow::row).toList(), evaluator, tx);
+        List<ProjectedRow> projected = project(items, layout, read.stream().map(LocatedRow::row).toList(), evaluator, tx);
         List<LockCandidate> candidates = new ArrayList<>(read.size());
         for (int i = 0; i < read.size(); i++) {
             candidates.add(new LockCandidate(projected.get(i), read.get(i).rid(), i));
         }
         List<QueryResult.ResultColumn> columns = buildResultColumns(items, layout, evaluator.scope());
         Comparator<LockCandidate> order = Comparator
-                .comparing(LockCandidate::row, orderByComparator(stmt, columns, evaluator, false))
+                .comparing(LockCandidate::row, orderByComparator(stmt, columns, bindOrderBy(stmt, layout, evaluator), evaluator))
                 .thenComparingInt(LockCandidate::readOrder);
         tx.getLimit().check();
         candidates.sort(order);
@@ -1564,7 +1615,7 @@ public final class QueryExecutor {
             if (latest == row) {
                 matches.add(row);
             } else if (latest != null) {
-                ProjectedRow latestRow = project(items, List.of(latest), evaluator, tx).get(0);
+                ProjectedRow latestRow = project(items, layout, List.of(latest), evaluator, tx).get(0);
                 changed.add(new LockCandidate(latestRow, candidate.rid(), candidate.readOrder()));
             }
         }
@@ -1639,12 +1690,14 @@ public final class QueryExecutor {
             RowContext.SchemaLayout layout,
             Expr where,
             ExprEvaluator evaluator,
+            BitSet columns,
             IndexPlanner.Conditions conditions,
             int rowsNeeded,
             IndexPlanner.SortedScan sorted
     ) {
         IndexPlanner.IndexScan lookup = indexPlanner.plan(conditions, false);
-        MatchCollector matches = new MatchCollector(meta, tx, layout, where, evaluator, rowsNeeded);
+        MatchReader reader = new MatchReader(db.openRows(meta, tx.activeSnapshot()), meta, layout, where, evaluator, columns);
+        MatchCollector matches = new MatchCollector(reader, tx, rowsNeeded);
         if (sorted != null) {
             int spare = spareReads(sorted.tree());
             boolean isLookupSmall = lookup != null && lookup.countUpTo(spare) <= spare;
@@ -1662,7 +1715,7 @@ public final class QueryExecutor {
         }
         for (int pageId : meta.getPageIds()) {
             tx.getLimit().check();
-            matches.add(db.scanVisiblePage(meta, pageId, tx.activeSnapshot()));
+            matches.addPage(pageId);
             if (matches.isFull()) {
                 return matches.rows;
             }
@@ -1685,7 +1738,8 @@ public final class QueryExecutor {
             TableMetadata meta,
             Transaction tx,
             RowContext.SchemaLayout layout,
-            ExprEvaluator evaluator
+            ExprEvaluator evaluator,
+            BitSet columns
     ) {
         if (stmt.where() != null || !stmt.groupBy().isEmpty() || stmt.having() != null || stmt.distinct() || !stmt.orderBy().isEmpty()
                 || stmt.items().stream().anyMatch(Statement.SelectItem::allColumns)) {
@@ -1735,7 +1789,8 @@ public final class QueryExecutor {
         List<RowContext> rows = new ArrayList<>();
         for (IndexPlanner.SortKey end : ends) {
             IndexPlanner.SortedScan sorted = indexPlanner.planSorted(conditions, List.of(end));
-            MatchCollector first = new MatchCollector(meta, tx, layout, null, evaluator, 1);
+            MatchReader reader = new MatchReader(db.openRows(meta, tx.activeSnapshot()), meta, layout, null, evaluator, columns);
+            MatchCollector first = new MatchCollector(reader, tx, 1);
             if (sorted == null || !first.readInOrder(sorted.tree(), notNull, !end.ascending(), spareReads(sorted.tree()))) {
                 return null;
             }
@@ -1746,23 +1801,16 @@ public final class QueryExecutor {
         return rows;
     }
 
-    private final class MatchCollector {
-        private final TableMetadata meta;
+    private static final class MatchCollector {
+        private final MatchReader reader;
         private final Transaction tx;
-        private final RowContext.SchemaLayout layout;
-        private final Expr where;
-        private final ExprEvaluator evaluator;
         private final int rowsNeeded;
         private final List<RowContext> rows = new ArrayList<>();
         private int rowsRead;
 
-        MatchCollector(TableMetadata meta, Transaction tx, RowContext.SchemaLayout layout, Expr where, ExprEvaluator evaluator,
-                       int rowsNeeded) {
-            this.meta = meta;
+        MatchCollector(MatchReader reader, Transaction tx, int rowsNeeded) {
+            this.reader = reader;
             this.tx = tx;
-            this.layout = layout;
-            this.where = where;
-            this.evaluator = evaluator;
             this.rowsNeeded = rowsNeeded;
         }
 
@@ -1788,41 +1836,44 @@ public final class QueryExecutor {
 
         /** Stops once full or when maxReads rows were read in total. */
         void addAll(List<RecordId> rids, int maxReads) {
-            for (int from = 0; from < rids.size() && !isFull() && rowsRead < maxReads; from += READ_CHUNK) {
-                List<RecordId> chunk = rids.subList(from, Math.min(from + READ_CHUNK, rids.size()));
-                rowsRead += chunk.size();
+            for (int from = 0; from < rids.size() && !isFull() && rowsRead < maxReads; ) {
                 tx.getLimit().check();
-                add(db.readVisible(meta, chunk, tx.activeSnapshot()));
+                int next = reader.loadRows(rids, from);
+                rowsRead += next - from;
+                from = next;
+                addLoaded();
             }
         }
 
-        void add(List<TableHeap.HeapRow> heapRows) {
-            passMatches(heapRows, meta, layout, where, evaluator, (rid, row) -> {
-                rows.add(row);
-                return !isFull();
-            });
+        void addPage(int pageId) {
+            reader.loadPage(pageId);
+            addLoaded();
+        }
+
+        private void addLoaded() {
+            while (!isFull() && reader.next()) {
+                rows.add(reader.row());
+            }
         }
     }
 
     /**
      * AND conditions of WHERE by the step that can check them first: 0 the first table, i the i-th join.
      * Those that might fail stay together in one more element at the end, for the rows that pass all others.
+     * @param joined every table of the statement in FROM order
      * @return null elements where there is no condition
      */
-    private Expr[] splitWhereByJoin(Statement.SelectStmt stmt, TableMetadata baseMeta, ExprEvaluator evaluator) {
+    private Expr[] splitWhereByJoin(Statement.SelectStmt stmt, TableMetadata baseMeta, RowContext.SchemaLayout joined, ExprEvaluator evaluator) {
         Expr[] byStep = new Expr[stmt.joins().size() + 2];
         if (stmt.where() == null) {
             return byStep;
         }
-        // names resolve against all tables: a later table may own a qualifier that is used twice
-        RowContext.SchemaLayout joined = new RowContext.SchemaLayout();
-        joined.addTable(baseMeta.getTableName(), stmt.from().alias(), baseMeta.getColumns());
         List<ErrorFreeCheck> checks = new ArrayList<>();
-        checks.add(new ErrorFreeCheck(joined, joined.size(), evaluator));
+        int width = baseMeta.getColumns().size();
+        checks.add(new ErrorFreeCheck(joined, width, evaluator));
         for (Statement.JoinClause jc : stmt.joins()) {
-            TableMetadata meta = db.getCatalog().getTable(jc.table().tableName());
-            joined.addTable(meta.getTableName(), jc.table().alias(), meta.getColumns());
-            checks.add(new ErrorFreeCheck(joined, joined.size(), evaluator));
+            width += db.getCatalog().getTable(jc.table().tableName()).getColumns().size();
+            checks.add(new ErrorFreeCheck(joined, width, evaluator));
         }
         List<Expr> conjuncts = new ArrayList<>();
         IndexPlanner.flattenAnd(stmt.where(), conjuncts);
@@ -1859,8 +1910,10 @@ public final class QueryExecutor {
     /** Rows that one join keeps, within the memory a join may use. */
     private static final class JoinOutput {
         private final RowContext.SchemaLayout layout;
+        /** As it was written, to find an index and hash keys by. */
         private final Expr on;
-        private final Expr where;
+        private final Expr boundOn;
+        private final Expr boundWhere;
         private final ExprEvaluator evaluator;
         private final StatementLimit limit;
         private final boolean isFirstEnough;
@@ -1880,7 +1933,9 @@ public final class QueryExecutor {
                    boolean isFirstEnough) {
             this.layout = layout;
             this.on = on;
-            this.where = where;
+            ColumnBinder binder = new ColumnBinder(layout, evaluator);
+            this.boundOn = binder.bind(on);
+            this.boundWhere = binder.bind(where);
             this.evaluator = evaluator;
             this.limit = limit;
             this.isFirstEnough = isFirstEnough;
@@ -1901,7 +1956,7 @@ public final class QueryExecutor {
         boolean addIfMatching(Value[] left, Value[] right) {
             checkLimit();
             Value[] combined = concat(left, right);
-            if (on != null && !evaluator.evalBoolean(on, new RowContext(layout, combined, evaluator.scope()))) {
+            if (boundOn != null && !evaluator.evalBoolean(boundOn, new RowContext(layout, combined, evaluator.scope()))) {
                 return false;
             }
             add(combined);
@@ -1909,7 +1964,7 @@ public final class QueryExecutor {
         }
 
         void add(Value[] row) {
-            if (where != null && !evaluator.evalBoolean(where, new RowContext(layout, row, evaluator.scope()))) {
+            if (boundWhere != null && !evaluator.evalBoolean(boundWhere, new RowContext(layout, row, evaluator.scope()))) {
                 return;
             }
             if (rows.size() >= maxRows) {
@@ -1932,14 +1987,14 @@ public final class QueryExecutor {
             JoinOutput output,
             List<Value[]> leftRows,
             TableMetadata rightMeta,
+            MatchReader right,
             int leftWidth,
             Statement.JoinType joinType,
             Transaction tx,
             Statement.SelectStmt stmt,
             boolean isIndexUsable
     ) {
-        List<ColumnDefinition> rightCols = rightMeta.getColumns();
-        if (isIndexUsable && executeIndexJoin(output, leftRows, rightMeta, leftWidth, joinType, tx)) {
+        if (isIndexUsable && executeIndexJoin(output, leftRows, rightMeta, right, leftWidth, joinType, tx)) {
             return;
         }
 
@@ -1947,11 +2002,12 @@ public final class QueryExecutor {
         List<RecordId> ridsToLock = new ArrayList<>();
         for (int pageId : rightMeta.getPageIds()) {
             tx.getLimit().check();
-            for (TableHeap.HeapRow hr : db.scanVisiblePage(rightMeta, pageId, tx.activeSnapshot())) {
+            right.loadPage(pageId);
+            while (right.next()) {
                 if (stmt.forUpdate()) {
-                    ridsToLock.add(hr.rid());
+                    ridsToLock.add(right.rid());
                 } else {
-                    rightRows.add(RowCodec.decode(hr.data(), rightCols));
+                    rightRows.add(right.values());
                 }
             }
         }
@@ -1987,7 +2043,7 @@ public final class QueryExecutor {
         for (Value[] lr : leftRows) {
             // a NULL key is not in the map
             List<Value[]> candidates = equi == null ? rightRows : rightRowsByKey.getOrDefault(lr[equi.leftIndex], List.of());
-            if (!joinLeftRow(output, lr, candidates, joinType, rightCols.size())) {
+            if (!joinLeftRow(output, lr, candidates, joinType, rightMeta.getColumns().size())) {
                 return;
             }
         }
@@ -2033,6 +2089,7 @@ public final class QueryExecutor {
             JoinOutput output,
             List<Value[]> leftRows,
             TableMetadata rightMeta,
+            MatchReader right,
             int leftWidth,
             Statement.JoinType joinType,
             Transaction tx
@@ -2059,8 +2116,14 @@ public final class QueryExecutor {
         Map<IndexKey, List<Value[]>> rightRowsByKey = new HashMap<>();
         ridsByKey.forEach((key, rids) -> {
             tx.getLimit().check();
-            rightRowsByKey.put(key, db.readVisible(rightMeta, rids, tx.activeSnapshot()).stream()
-                    .map(hr -> RowCodec.decode(hr.data(), rightMeta.getColumns())).toList());
+            List<Value[]> found = new ArrayList<>(rids.size());
+            for (int next = 0; next < rids.size(); ) {
+                next = right.loadRows(rids, next);
+                while (right.next()) {
+                    found.add(right.values());
+                }
+            }
+            rightRowsByKey.put(key, found);
         });
         for (int i = 0; i < leftRows.size(); i++) {
             List<Value[]> candidates = leftKeys.get(i) == null ? List.of() : rightRowsByKey.get(leftKeys.get(i));
@@ -2129,92 +2192,86 @@ public final class QueryExecutor {
         return null;
     }
 
-    private List<ProjectedRow> executeAggregation(
+    /** @return an aggregation to add the rows to while they are read, or null when that could change which error is raised */
+    private static Aggregation planEarly(Statement.SelectStmt stmt, RowContext.SchemaLayout layout, ExprEvaluator evaluator) {
+        try {
+            Aggregation planned = planAggregation(stmt, expandSelectItems(stmt.items(), layout), layout, evaluator);
+            return planned.isAddSafe() ? planned : null;
+        } catch (SeonSqlException | StackOverflowError e) {
+            // raised again once the rows are read, behind the errors that reading them may raise
+            return null;
+        }
+    }
+
+    private static Aggregation planAggregation(
             Statement.SelectStmt stmt,
             List<Statement.SelectItem> expandedItems,
             RowContext.SchemaLayout layout,
-            List<RowContext> filtered,
             ExprEvaluator evaluator
     ) {
-        Map<List<Value>, List<RowContext>> groups = new LinkedHashMap<>();
-        if (stmt.groupBy().isEmpty()) {
-            groups.put(List.of(), filtered);
-        } else {
-            List<Expr> groupExprs = new ArrayList<>(stmt.groupBy().size());
-            for (Expr gExpr : stmt.groupBy()) {
-                Long position = orderByPosition(gExpr);
-                if (position == null) {
-                    List<Expr> aliased = List.of();
-                    // a bare name is a column of this query, then a SELECT alias, then a column of the outer query
-                    if (gExpr instanceof Expr.ColumnRef ref && ref.qualifier() == null
-                            && layout.tryResolve(null, ref.columnName()) < 0) {
-                        aliased = expandedItems.stream().filter(item -> ref.columnName().equalsIgnoreCase(item.alias()))
-                                .map(Statement.SelectItem::expr).distinct().toList();
-                        if (aliased.size() > 1) {
-                            throw new SeonSqlException(SqlState.AMBIGUOUS_COLUMN,
-                                    "GROUP BY " + ref.columnName() + " names more than one select item");
-                        }
-                        if (!aliased.isEmpty() && ExprEvaluator.containsAggregate(aliased.get(0))) {
-                            throw new SeonSqlException(SqlState.GROUPING_ERROR,
-                                    "GROUP BY " + ref.columnName() + " refers to an aggregate");
-                        }
+        List<Expr> groupExprs = new ArrayList<>(stmt.groupBy().size());
+        for (Expr gExpr : stmt.groupBy()) {
+            Long position = orderByPosition(gExpr);
+            if (position == null) {
+                List<Expr> aliased = List.of();
+                // a bare name is a column of this query, then a SELECT alias, then a column of the outer query
+                if (gExpr instanceof Expr.ColumnRef ref && ref.qualifier() == null
+                        && layout.tryResolve(null, ref.columnName()) < 0) {
+                    aliased = expandedItems.stream().filter(item -> ref.columnName().equalsIgnoreCase(item.alias()))
+                            .map(Statement.SelectItem::expr).distinct().toList();
+                    if (aliased.size() > 1) {
+                        throw new SeonSqlException(SqlState.AMBIGUOUS_COLUMN,
+                                "GROUP BY " + ref.columnName() + " names more than one select item");
                     }
-                    groupExprs.add(aliased.isEmpty() ? gExpr : aliased.get(0));
-                    continue;
+                    if (!aliased.isEmpty() && ExprEvaluator.containsAggregate(aliased.get(0))) {
+                        throw new SeonSqlException(SqlState.GROUPING_ERROR,
+                                "GROUP BY " + ref.columnName() + " refers to an aggregate");
+                    }
                 }
-                if (position < 1 || position > expandedItems.size()) {
-                    throw new SeonSqlException(SqlState.SYNTAX_ERROR, "GROUP BY position " + position + " is not in select list");
-                }
-                Expr item = expandedItems.get((int) (position - 1)).expr();
-                if (ExprEvaluator.containsAggregate(item)) {
-                    throw new SeonSqlException(SqlState.GROUPING_ERROR, "GROUP BY position " + position + " refers to an aggregate");
-                }
-                groupExprs.add(item);
-            }
-            int grouped = 0;
-            for (RowContext ctx : filtered) {
-                evaluator.limit().checkAt(++grouped);
-                List<Value> gKey = new ArrayList<>(groupExprs.size());
-                for (Expr gExpr : groupExprs) {
-                    gKey.add(evaluator.eval(gExpr, ctx));
-                }
-                groups.computeIfAbsent(gKey, k -> new ArrayList<>()).add(ctx);
-            }
-        }
-
-        List<ProjectedRow> projected = new ArrayList<>();
-        int groupsRead = 0;
-        for (List<RowContext> groupRows : groups.values()) {
-            evaluator.limit().checkAt(++groupsRead);
-            if (groupRows.isEmpty() && !stmt.groupBy().isEmpty()) {
+                groupExprs.add(aliased.isEmpty() ? gExpr : aliased.get(0));
                 continue;
             }
-            if (stmt.having() != null) {
-                Value hv = evaluator.evalAggregateExpr(stmt.having(), groupRows);
+            if (position < 1 || position > expandedItems.size()) {
+                throw new SeonSqlException(SqlState.SYNTAX_ERROR, "GROUP BY position " + position + " is not in select list");
+            }
+            Expr item = expandedItems.get((int) (position - 1)).expr();
+            if (ExprEvaluator.containsAggregate(item)) {
+                throw new SeonSqlException(SqlState.GROUPING_ERROR, "GROUP BY position " + position + " refers to an aggregate");
+            }
+            groupExprs.add(item);
+        }
+        return new Aggregation(stmt, groupExprs, expandedItems, layout, evaluator);
+    }
+
+    private static List<ProjectedRow> projectGroups(Aggregation aggregation, ExprEvaluator evaluator, Transaction tx) {
+        List<ProjectedRow> projected = new ArrayList<>();
+        int groupsRead = 0;
+        for (Aggregation.Group group : aggregation.groups()) {
+            tx.getLimit().checkAt(++groupsRead);
+            if (aggregation.having() != null) {
+                Value hv = evaluator.evalAggregateExpr(aggregation.having(), group);
                 if (hv.isNull() || !hv.asBoolean()) {
                     continue;
                 }
             }
-            Value[] out = new Value[expandedItems.size()];
-            for (int i = 0; i < expandedItems.size(); i++) {
-                out[i] = evaluator.evalAggregateExpr(expandedItems.get(i).expr(), groupRows);
+            Value[] out = new Value[aggregation.items().size()];
+            for (int i = 0; i < out.length; i++) {
+                out[i] = evaluator.evalAggregateExpr(aggregation.items().get(i), group);
             }
-            projected.add(new ProjectedRow(out, groupRows.isEmpty() ? null : groupRows.get(0), groupRows));
+            projected.add(new ProjectedRow(out, group.first(), group));
         }
         return projected;
     }
 
-    private int compareOrderBy(
+    private static int compareOrderBy(
             ProjectedRow a,
             ProjectedRow b,
-            List<Statement.OrderByItem> orderBy,
-            Map<String, Integer> aliasToProjection,
-            ExprEvaluator evaluator,
-            boolean hasAggregate
+            List<OrderKey> keys,
+            ExprEvaluator evaluator
     ) {
-        for (Statement.OrderByItem item : orderBy) {
-            Value va = evalOrderExpr(a, item.expr(), aliasToProjection, evaluator, hasAggregate);
-            Value vb = evalOrderExpr(b, item.expr(), aliasToProjection, evaluator, hasAggregate);
+        for (OrderKey item : keys) {
+            Value va = evalOrderKey(a, item, evaluator);
+            Value vb = evalOrderKey(b, item, evaluator);
             if (va.isNull() && vb.isNull()) {
                 continue;
             }
@@ -2238,27 +2295,11 @@ public final class QueryExecutor {
         return 0;
     }
 
-    private Value evalOrderExpr(
-            ProjectedRow pr,
-            Expr expr,
-            Map<String, Integer> aliasToProjection,
-            ExprEvaluator evaluator,
-            boolean hasAggregate
-    ) {
-        Long position = orderByPosition(expr);
-        if (position != null) {
-            return pr.values[(int) (position - 1)];
+    private static Value evalOrderKey(ProjectedRow pr, OrderKey key, ExprEvaluator evaluator) {
+        if (key.projected() >= 0) {
+            return pr.values[key.projected()];
         }
-        if (expr instanceof Expr.ColumnRef ref && ref.qualifier() == null) {
-            Integer projIdx = aliasToProjection.get(ref.columnName().toLowerCase());
-            if (projIdx != null) {
-                return pr.values[projIdx];
-            }
-        }
-        if (hasAggregate && pr.groupRows != null) {
-            return evaluator.evalAggregateExpr(expr, pr.groupRows);
-        }
-        return evaluator.eval(expr, pr.context);
+        return pr.group != null ? evaluator.evalAggregateExpr(key.expr(), pr.group) : evaluator.eval(key.expr(), pr.context);
     }
 
     /** @return the 1-based select-list position for an INT/BIGINT literal sort key, else null */
@@ -2271,7 +2312,7 @@ public final class QueryExecutor {
         return null;
     }
 
-    private List<Statement.SelectItem> expandSelectItems(List<Statement.SelectItem> items, RowContext.SchemaLayout layout) {
+    private static List<Statement.SelectItem> expandSelectItems(List<Statement.SelectItem> items, RowContext.SchemaLayout layout) {
         List<Statement.SelectItem> expanded = new ArrayList<>();
         for (Statement.SelectItem item : items) {
             if (item.allColumns()) {
@@ -2383,9 +2424,10 @@ public final class QueryExecutor {
     }
 
     /**
-     * Reads a page or a chunk of rows at a time and passes on each row WHERE holds for before it evaluates the next one.
+     * Reads a page at a time and passes on each row WHERE holds for before it evaluates the next one.
+     * @param columns that onMatch needs of a row, null for all
      * @param isUniqueKeySet the caller writes unique keys row by row, so the row order must not change
-     * @param onMatch returns false to stop reading
+     * @param onMatch gets the reader at the match and returns false to stop; row and values may be kept, the reader not
      */
     private void forEachMatch(
             TableMetadata meta,
@@ -2393,30 +2435,36 @@ public final class QueryExecutor {
             RowContext.SchemaLayout layout,
             Expr where,
             ExprEvaluator evaluator,
+            BitSet columns,
             boolean isUniqueKeySet,
-            BiPredicate<RecordId, RowContext> onMatch
+            Predicate<MatchReader> onMatch
     ) {
         IndexPlanner.IndexScan scan = where == null
                 ? null
                 : indexPlanner.plan(new IndexPlanner.Conditions(meta, layout, where, evaluator), isUniqueKeySet);
-        Snapshot snap = tx.activeSnapshot();
+        MatchReader matches = new MatchReader(db.openRows(meta, tx.activeSnapshot()), meta, layout, where, evaluator, columns);
         if (scan == null) {
             db.recordFullScan();
             for (int pageId : meta.getPageIds()) {
                 tx.getLimit().check();
-                if (!passMatches(db.scanVisiblePage(meta, pageId, snap), meta, layout, where, evaluator, onMatch)) {
-                    return;
+                matches.loadPage(pageId);
+                while (matches.next()) {
+                    if (!onMatch.test(matches)) {
+                        return;
+                    }
                 }
             }
             return;
         }
         db.recordIndexHit();
         List<RecordId> rids = scan.rids();
-        for (int from = 0; from < rids.size(); from += READ_CHUNK) {
-            List<RecordId> chunk = rids.subList(from, Math.min(from + READ_CHUNK, rids.size()));
+        for (int next = 0; next < rids.size(); ) {
             tx.getLimit().check();
-            if (!passMatches(db.readVisible(meta, chunk, snap), meta, layout, where, evaluator, onMatch)) {
-                return;
+            next = matches.loadRows(rids, next);
+            while (matches.next()) {
+                if (!onMatch.test(matches)) {
+                    return;
+                }
             }
         }
     }
@@ -2436,13 +2484,14 @@ public final class QueryExecutor {
     ) {
         // what WHERE does to sequences and locks must stay in turn with what onMatch does to them
         if (ExprEvaluator.containsNextValue(where) || needsWriter(where)) {
-            forEachMatch(meta, tx, layout, where, evaluator, isUniqueKeySet, onMatch);
+            forEachMatch(meta, tx, layout, where, evaluator, null, isUniqueKeySet, match -> onMatch.test(match.rid(), match.row()));
             return;
         }
         List<LocatedRow> located = new ArrayList<>();
         RuntimeException failure = null;
         try {
-            forEachMatch(meta, tx, layout, where, evaluator, isUniqueKeySet, (rid, row) -> located.add(new LocatedRow(rid, row)));
+            forEachMatch(meta, tx, layout, where, evaluator, null, isUniqueKeySet,
+                    match -> located.add(new LocatedRow(match.rid(), match.row())));
         } catch (RuntimeException e) {
             // the rows before the failing one may raise an error of their own, which comes first
             failure = e;
@@ -2457,24 +2506,6 @@ public final class QueryExecutor {
         if (failure != null) {
             throw failure;
         }
-    }
-
-    /** @return false when onMatch stopped it */
-    private static boolean passMatches(
-            List<TableHeap.HeapRow> heapRows,
-            TableMetadata meta,
-            RowContext.SchemaLayout layout,
-            Expr where,
-            ExprEvaluator evaluator,
-            BiPredicate<RecordId, RowContext> onMatch
-    ) {
-        for (TableHeap.HeapRow hr : heapRows) {
-            RowContext row = new RowContext(layout, RowCodec.decode(hr.data(), meta.getColumns()), evaluator.scope());
-            if (evaluator.evalBoolean(where, row) && !onMatch.test(hr.rid(), row)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private enum FkScope {
@@ -2560,6 +2591,7 @@ public final class QueryExecutor {
         // Use a fresh latest snapshot so FK checks observe rows committed while waiting for row locks
         Snapshot snap = db.getTransactionManager().takeSnapshot(tx.getTxId());
         try {
+            VisibleRows rows = db.openRows(meta, snap);
             Map<String, BPlusTree> indexes = db.getIndexesForTable(meta.getTableName());
             for (IndexDefinition def : db.collectEffectiveIndexes(meta)) {
                 if (def.getColumns().size() == 1 && def.getColumns().get(0).equalsIgnoreCase(colName)) {
@@ -2570,43 +2602,22 @@ public final class QueryExecutor {
                         BPlusTree.Batch batch = null;
                         do {
                             tx.getLimit().check();
-                            batch = tree.read(range, batch == null ? null : batch.last(), false, READ_CHUNK);
-                            for (RecordId rid : batch.rids()) {
-                                byte[] raw = db.readVisible(meta, rid, snap);
-                                if (raw == null) {
-                                    continue;
+                            batch = tree.read(range, batch == null ? null : batch.last(), false, 64);
+                            for (int next = 0; next < batch.rids().size(); ) {
+                                next = rows.loadRows(batch.rids(), next);
+                                if (findValue(meta, rows, colIdx, val, tx, lockShared)) {
+                                    return true;
                                 }
-                                Value[] row = RowCodec.decode(raw, meta.getColumns());
-                                if (row[colIdx].isNull() || row[colIdx].compareTo(val) != 0) {
-                                    continue;
-                                }
-                                if (lockShared) {
-                                    db.acquireRowLock(tx, meta.getTableName(), rid, RowLockMode.SHARED);
-                                    // Re-check latest committed state after acquiring SHARED row lock so concurrent parent DELETE cannot race
-                                    var latest = MvccVersionStore.latestCommittedOrSelf(
-                                            db.getVersionStore().getHead(meta.getTableName(), rid), tx.getTxId(), db.getTransactionManager());
-                                    if (latest != null && latest.deleted()) {
-                                        continue;
-                                    }
-                                }
-                                return true;
                             }
                         } while (!batch.isLast());
                         return false;
                     }
                 }
             }
-            for (TableHeap.HeapRow hr : scanVisible(meta, snap, tx)) {
-                Value[] row = RowCodec.decode(hr.data(), meta.getColumns());
-                if (!row[colIdx].isNull() && row[colIdx].compareTo(val) == 0) {
-                    if (lockShared) {
-                        db.acquireRowLock(tx, meta.getTableName(), hr.rid(), RowLockMode.SHARED);
-                        var latest = MvccVersionStore.latestCommittedOrSelf(
-                                db.getVersionStore().getHead(meta.getTableName(), hr.rid()), tx.getTxId(), db.getTransactionManager());
-                        if (latest != null && latest.deleted()) {
-                            continue;
-                        }
-                    }
+            for (int pageId : meta.getPageIds()) {
+                tx.getLimit().check();
+                rows.loadPage(pageId);
+                if (findValue(meta, rows, colIdx, val, tx, lockShared)) {
                     return true;
                 }
             }
@@ -2614,6 +2625,28 @@ public final class QueryExecutor {
         } finally {
             db.getTransactionManager().releaseSnapshot(snap);
         }
+    }
+
+    /** @return true when one of the rows just loaded has the value and, with lockShared, is locked and still there */
+    private boolean findValue(TableMetadata meta, VisibleRows rows, int colIdx, Value val, Transaction tx, boolean lockShared) {
+        while (rows.next()) {
+            Value v = rows.row().value(colIdx);
+            if (v.isNull() || v.compareTo(val) != 0) {
+                continue;
+            }
+            if (!lockShared) {
+                return true;
+            }
+            RecordId rid = rows.rid();
+            db.acquireRowLock(tx, meta.getTableName(), rid, RowLockMode.SHARED);
+            // Re-check latest committed state after acquiring SHARED row lock so concurrent parent DELETE cannot race
+            var latest = MvccVersionStore.latestCommittedOrSelf(
+                    db.getVersionStore().getHead(meta.getTableName(), rid), tx.getTxId(), db.getTransactionManager());
+            if (latest == null || !latest.deleted()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static int toIntIdentity(long nextId) {
@@ -2693,14 +2726,50 @@ public final class QueryExecutor {
         return new CheckConstraint(name, chk.sqlText());
     }
 
-    /** @throws SeonSqlException 23514 when a check is FALSE; UNKNOWN passes */
-    private void validateChecks(TableMetadata meta, List<CheckConstraint> checks, RowContext row, ExprEvaluator evaluator) {
-        for (CheckConstraint chk : checks) {
-            Value v = evaluator.eval(checkExpr(chk.sqlText()), row);
-            if (!v.isNull() && !v.asBoolean()) {
-                throw new SeonSqlException(SqlState.CHECK_VIOLATION,
-                        "Check constraint " + chk.name() + " violated on table " + meta.getTableName());
+    /** CHECK constraints of one table for one statement; each is read when the first row reaches it. */
+    private static final class RowChecks {
+        private final TableMetadata meta;
+        private final List<CheckConstraint> checks;
+        private final ExprEvaluator evaluator;
+        /** Filled by the second row, as binding does not pay off for one. */
+        private final Expr[] bound;
+        private RowContext.SchemaLayout layout;
+        private boolean isFirstRow = true;
+
+        RowChecks(TableMetadata meta, List<CheckConstraint> checks, ExprEvaluator evaluator) {
+            this.meta = meta;
+            this.checks = checks;
+            this.evaluator = evaluator;
+            this.bound = new Expr[checks.size()];
+        }
+
+        /** @throws SeonSqlException 23514 when a check is FALSE; UNKNOWN passes */
+        void validate(Value[] row) {
+            if (bound.length == 0) {
+                return;
             }
+            if (layout == null) {
+                // CHECK text qualifies columns by the table name, which the alias of a statement hides
+                layout = new RowContext.SchemaLayout();
+                layout.addTable(meta.getTableName(), null, meta.getColumns());
+            }
+            RowContext context = new RowContext(layout, row);
+            for (int i = 0; i < bound.length; i++) {
+                Expr check = bound[i];
+                if (check == null) {
+                    check = checkExpr(checks.get(i).sqlText());
+                    if (!isFirstRow) {
+                        check = new ColumnBinder(layout, evaluator).bind(check);
+                        bound[i] = check;
+                    }
+                }
+                Value v = evaluator.eval(check, context);
+                if (!v.isNull() && !v.asBoolean()) {
+                    throw new SeonSqlException(SqlState.CHECK_VIOLATION,
+                            "Check constraint " + checks.get(i).name() + " violated on table " + meta.getTableName());
+                }
+            }
+            isFirstRow = false;
         }
     }
 
@@ -2757,6 +2826,14 @@ public final class QueryExecutor {
     private record PendingDelete(SeonDatabase.LockedRow locked, Value[] oldValues) {
     }
 
+    /** One assignment of an UPDATE; slot is -1 for an unknown column, which fails when a row is updated. */
+    private record BoundSet(String columnName, int slot, Expr value) {
+    }
+
+    /** @param projected place in the select list the value comes from, or -1 to evaluate expr */
+    private record OrderKey(int projected, Expr expr, boolean ascending, Boolean nullsFirst) {
+    }
+
     private record EquiJoinKeys(int leftIndex, int rightIndex) {
     }
 
@@ -2764,6 +2841,6 @@ public final class QueryExecutor {
     private record JoinMatches(List<IndexKey> leftKeys, Map<IndexKey, List<RecordId>> ridsByKey, int found) {
     }
 
-    private record ProjectedRow(Value[] values, RowContext context, List<RowContext> groupRows) {
+    private record ProjectedRow(Value[] values, RowContext context, Aggregation.Group group) {
     }
 }

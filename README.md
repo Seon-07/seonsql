@@ -290,7 +290,7 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
   - `REPEATABLE_READ`: 트랜잭션 시작 스냅샷을 커밋까지 고정(Non-Repeatable Read / Phantom 차단). 스냅샷 이후 다른 트랜잭션이 커밋한 행을 수정하려 하면 `SQLTransactionRollbackException`(SQLState `40001`)이 발생합니다. 원격 TCP 연결에서도 동일하게 동작합니다.
   - `READ_UNCOMMITTED` 요청은 `READ_COMMITTED` 로 올려 적용하고, `SERIALIZABLE` / `NONE` 요청은 `SQLFeatureNotSupportedException`(`0A000`)입니다.
 - **시퀀스 & IDENTITY**: 시퀀스(`NEXT VALUE FOR`, `nextval`)와 IDENTITY 값은 롤백해도 되돌아가지 않으며(빈 번호가 생길 수 있고, 번호를 직접 넣은 `INSERT` 도 같습니다), 단독 `NEXT VALUE FOR` 도 WAL(`SEQUENCE_ADVANCE`)에 즉시 기록되어 비정상 종료 뒤에도 번호가 되감기지 않습니다.
-- **WAL Group Commit & MVCC GC**: 동시 커밋 트랜잭션들은 하나의 `fsync` 를 공유(Group Commit)하며, 어떤 활성 스냅샷도 참조하지 않는 과거 버전은 2단계 Epoch 기반 MVCC GC 가 안전하게 회수합니다.
+- **WAL Group Commit & MVCC GC**: 동시 커밋 트랜잭션들은 하나의 `fsync` 를 공유(Group Commit)하며, 어떤 활성 스냅샷도 참조하지 않는 과거 버전은 2단계 Epoch 기반 MVCC GC 가 안전하게 회수합니다. GC 는 커밋한 트랜잭션이 바꾼 자리만 보므로 테이블이 커져도 커밋이 느려지지 않습니다.
 - Savepoint 는 지원하지 않습니다. autocommit 상태의 배치는 항목마다 커밋되므로, 배치를 한꺼번에 반영하려면 트랜잭션 안에서 실행하세요.
 
 ## 데이터 검사 규칙
@@ -330,7 +330,7 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 
 ## 알려진 제약
 
-- 파일 형식이 v3 으로 바뀌었습니다. 이전 버전으로 만든 DB 는 `0A000` 으로 거부하고 파일은 건드리지 않습니다. 이 버전이 만든 DB 도 이전 버전에서 열 수 없습니다. 원격 접속은 서버와 클라이언트가 같은 버전이어야 합니다.
+- 파일 형식이 v4 로 바뀌었습니다. 이전 버전으로 만든 DB(`.db`, `.cat`, `.wal`)는 `0A000` 으로 거부하고 파일은 건드리지 않습니다. 이 버전이 만든 DB 도 이전 버전에서 열 수 없습니다. 원격 접속은 서버와 클라이언트가 같은 버전이어야 합니다.
 - 식, `WHERE`, `GROUP BY`, `ORDER BY` 안의 잘못된 컬럼이나 함수는 행을 계산할 때 오류가 납니다. 대상 행이 없으면 오류 없이 빈 결과가 나오므로, 쿼리는 데이터가 있는 상태에서 확인하세요.
 - FROM 절 서브쿼리, `UNION`, CTE 를 지원하지 않습니다.
 - Hibernate 에서 중복 키는 `ConstraintViolationException`(SQLState `23505`)이지만 `getKind()` 는 `OTHER` 이고, 락 대기 초과(`55P03`)는 `GenericJDBCException` 으로 나옵니다. SQLState 로 구분하세요.
@@ -343,54 +343,62 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 
 | 계층 | 구성 |
 | :--- | :--- |
-| **Storage** | 4KB `SlottedPage`, 슬롯 재사용 & 자동 Compaction, 4KB 초과 레코드용 `OverflowPage` 체인 |
+| **Storage** | 4KB `SlottedPage`, 슬롯 재사용 & 자동 Compaction. 값은 필요한 바이트만큼만 저장하고, 페이지마다 기준 행(`PageTemplate`)을 두어 다른 점만 적음. 3,800B 를 넘는 레코드는 `OverflowPage` 체인 |
 | **Buffer Pool** | Clock 페이지 교체 알고리즘 기반 버퍼풀. 기본 64 MB(힙의 1/8 이하), `-Dseonsql.cacheMb` 로 조절, 메모리는 페이지를 읽을 때 할당 |
-| **Index** | `BPlusTree` 기반 PK / Unique / 보조 인덱스 (단건, 범위, `IN`, 여러 컬럼 앞부분, 정렬 순서 읽기, 조인) |
+| **Index** | `BPlusTree` 기반 PK / Unique / 보조 인덱스 (단건, 범위, `IN`, 여러 컬럼 앞부분, 정렬 순서 읽기, 조인). 키를 담지 않고 행 위치와 2B 구별값만 두며, 구별이 안 될 때만 행을 읽음. 항목 하나에 약 6B |
+| **Scan** | 필요한 컬럼만 페이지 바이트에서 바로 읽고, 집계는 행을 모으지 않고 누적. 페이지마다 숫자와 날짜의 가장 작은 값과 큰 값을 처음 읽을 때 메모리에 기억해 두고, 조건에 맞을 수 없는 페이지는 건너뜀 |
 | **Concurrency** | Out-of-place MVCC (`MvccVersionStore`, `Snapshot`), 행 단위 S/X 락 + Wait-For Graph 데드락 탐지 (`40P01`), 2단계 Epoch MVCC GC |
-| **Durability** | CRC32 체크섬 논리/물리 WAL + WAL Group Commit (`fsync`) + 비정상 종료 시 4-Pass 자동 복구 |
-| **Catalog** | 임시 파일 `fsync` 후 원자적 교체 + 폴더 `fsync` (형식 v3) |
+| **Durability** | 앞 기록에 이어지는 CRC32 체크섬 논리/물리 WAL + WAL Group Commit (`fsync`) + 비정상 종료 시 4-Pass 자동 복구 |
+| **Catalog** | 임시 파일 `fsync` 후 원자적 교체 + 폴더 `fsync` (형식 v4) |
 
 ## 초경량 설계 근거
 
-SeonSQL `2.0.0` 이 "초경량"을 표방하는 객관적 근거는 다음과 같습니다.
+SeonSQL 이 "초경량"을 표방하는 객관적 근거는 다음과 같습니다. 수치는 `2.1.0` 다음 버전의 지금 소스에서 잰 것입니다.
 
-| 항목 | SeonSQL `2.0.0` 실측치 | 비고 |
+| 항목 | 실측치 | 비고 |
 | :--- | :--- | :--- |
-| **배포 JAR 크기** | **462 KB** (`473,409 bytes`) | SQL 파서 · 실행 엔진 · 4KB 슬롯 스토리지 · B+Tree · MVCC · 행 락 · 논리 WAL · TCP 서버 · JDBC 드라이버 전부 포함. 비교: PostgreSQL JDBC 드라이버 단독(`postgresql-42.7.13.jar`)만 **1.2 MB** |
+| **배포 JAR 크기** | **691 KB** (`707,248 bytes`) | SQL 파서 · 실행 엔진 · 4KB 슬롯 스토리지 · B+Tree · MVCC · 행 락 · 논리 WAL · TCP 서버 · JDBC 드라이버 전부 포함. 비교: PostgreSQL JDBC 드라이버 단독(`postgresql-42.7.13.jar`)만 **1.2 MB** |
 | **런타임 의존성** | **0개** | 순수 Java 21 + JDK 표준 라이브러리(`java.sql`, `java.nio` 등)만 사용. 네이티브 바이너리(`.so` / `.dylib` / `.dll`) 없음 |
-| **코드 규모** | **76개 Java 파일** / 약 **20,071줄** / **195개 클래스** | 외부 프레임워크 없이 전체 엔진을 파악·제어 가능한 크기 |
+| **코드 규모** | **101개 Java 파일** / 약 **29,368줄** / **281개 클래스** | 외부 프레임워크 없이 전체 엔진을 파악·제어 가능한 크기 |
 | **운영 오버헤드** | **별도 서버 프로세스 0개** | 컨테이너·데몬·네트워크 왕복 없이 앱 JVM 안에서 인프로세스로 직접 실행 (`server=true` 옵션을 켠 경우에만 TCP 리스너 기동) |
 
-## 성능 벤치마크 (PostgreSQL 17 비교)
+## 성능 벤치마크 (H2, PostgreSQL 비교)
 
 ### 측정 환경
-- **장비**: Apple Silicon macOS (로컬)
-- **비교 대상**:
-  - **PostgreSQL 17**: 로컬 Docker 컨테이너 (`postgres:17`, `postgresql-42.7.13.jar`, TCP loopback)
-  - **SeonSQL `2.0.0` (File+WAL)**: 로컬 파일 영속 모드 (매 커밋 `FileChannel.force(true)` 즉 macOS APFS `F_FULLFSYNC` 적용)
-  - **SeonSQL `2.0.0` (Memory)**: 인메모리 모드 (순수 엔진 + MVCC + 행 단위 락 처리량 확인용)
-- **스키마**: `(id INT PRIMARY KEY, grp INT, val INT, name VARCHAR(64))` + 보조 인덱스 `(grp)`
+- **장비**: Apple Silicon macOS (로컬), Java 21, 2026-12-25
+- **SeonSQL**: `2.1.0` 다음 버전의 지금 소스, 파일 모드
+- **H2 2.3.232**: 내장 파일 모드. 같은 쿼리의 결과를 다시 쓰지 않게 `OPTIMIZE_REUSE_RESULTS=FALSE`
+- **PostgreSQL 18.6**: 같은 장비에서 직접 실행, TCP loopback, 병렬 조회 끔, `shared_buffers=128MB`
+- **데이터**: 주문 30만 행(`BIGINT` 기본 키, 회원 번호, 주문 번호, 상태, 금액, 결제 여부, 날짜, 일시, 메모, `UUID`)과 보조 인덱스 5개
+- 조회와 커밋은 준비 실행 뒤 약 0.7초 동안 반복한 중앙값. 두 번 재서 빠른 쪽을 적음. 모두 작을수록 좋음
 
 ### 결과
 
-| 워크로드 | PostgreSQL 17 (Docker) | SeonSQL `2.0.0` (File+WAL) | SeonSQL `2.0.0` (Memory) |
+| 항목 | SeonSQL | H2 | PostgreSQL |
 | :--- | ---: | ---: | ---: |
-| **1. Bulk INSERT** (10,000건, 1 TX) | 1,387 ms (`7,210/s`) | **119 ms** (`84,034/s`) | **41 ms** (`243,902/s`) |
-| **2. Autocommit INSERT** (1,000건, 1,000 TX) | **159 ms** (`6,289/s`) | 3,774 ms (`265/s`) | **73 ms** (`13,699/s`) |
-| **3. PK Point SELECT** (10,000회) | 1,485 ms (`6,734/s`) | **125 ms** (`80,000/s`) | **23 ms** (`434,783/s`) |
-| **4. Indexed Filter+Agg** (1,000회) | 170 ms (`5,882/s`) | **55 ms** (`18,182/s`) | **24 ms** (`41,667/s`) |
-| **5. Full GROUP BY** (11,000행 × 50회) | **50 ms** (`1,000/s`) | 164 ms (`305/s`) | 96 ms (`521/s`) |
-| **6. PK UPDATE** (2,000건, 1 TX) | 289 ms (`6,920/s`) | **48 ms** (`41,667/s`) | **15 ms** (`133,333/s`) |
-| **7. Concurrent 4W** (4스레드, 1,000 오토커밋 TX) | **93 ms** (`10,753/s`) | 2,149 ms (`465/s`) | **20 ms** (`50,000/s`) |
-| **8. Mixed 4R+4W** (2,000 R + 1,000 W TX) | 150 ms (`20,000/s`) | 2,260 ms (`1,327/s`) | **22 ms** (`136,364/s`) |
-
-#### 8번 혼합 워크로드(4 Readers + 4 Writers) 지연시간
-- **PostgreSQL 17**: Read `p50=0.27ms / p99=0.61ms` | Write `p50=0.51ms / p99=0.99ms`
-- **SeonSQL (File+WAL)**: Read **`p50=0.02ms`** `/ p99=1.75ms` | Write `p50=8.03ms / p99=15.78ms`
-- **SeonSQL (Memory)**: Read **`p50=0.01ms / p99=0.12ms`** | Write **`p50=0.04ms / p99=0.46ms`**
+| 파일 크기 (인덱스 6개 포함) | **16.4 MB** | 61.0 MB | 84.0 MB |
+| 연 직후 힙 | 28.4 MB | **2.4 MB** | - |
+| 여는 시간 | 453 ms | 132 ms | **104 ms** |
+| 30만 행 넣기 | 2.34 s | **0.56 s** | 1.26 s |
+| 인덱스 5개 만들기 | 0.41 s | 1.87 s | **0.32 s** |
+| 기본 키로 한 건 | 1.9 us | **1.6 us** | 20.4 us |
+| 회원 한 명의 50건 | **12.3 us** | 62.3 us | 42.2 us |
+| 인덱스로 이틀 범위 | **0.12 ms** | 1.07 ms | 0.19 ms |
+| 인덱스 순서로 최근 20건 | 4.5 us | **2.3 us** | 24.3 us |
+| 전체 `SUM` | **4.9 ms** | 17.7 ms | 11.8 ms |
+| 전체 `GROUP BY` | **12.5 ms** | 533 ms | 21.6 ms |
+| 인덱스 없는 금액 조건 | **5.2 ms** | 13.6 ms | 10.9 ms |
+| 인덱스 없는 이틀 범위 | **0.14 ms** | 15.2 ms | 0.18 ms |
+| `LIKE` 로 메모 찾기 | 16.3 ms | **12.5 ms** | 14.9 ms |
+| 모든 행 읽기 | 85.5 ms | 87.7 ms | 85.4 ms |
+| 2,000건 조인 | 0.68 ms | 0.41 ms | **0.12 ms** |
+| 8개 스레드의 한 건 조회 (한 건당) | 1.7 us | **1.0 us** | 6.1 us |
+| 한 행 수정하고 커밋 | 4.0 ms | **0.03 ms** | 0.04 ms |
+| 3만 행 한 번에 수정 | 436 ms | 799 ms | **248 ms** |
 
 ### 결과 해석
-- **인프로세스 저지연 이점**: 네트워크 왕복이 없어 단건 PK 조회(`11.9배`), 1 TX 대량 INSERT(`11.7배`), 1 TX UPDATE(`6.0배`)에서 Docker PostgreSQL 대비 크게 빠릅니다.
-- **MVCC 비차단 읽기**: 4개 쓰기 스레드가 동시에 `UPDATE` + `fsync` 를 수행하는 중에도 File+WAL 읽기 `p50` 는 **`0.02 ms`** 로 쓰기 락에 막히지 않습니다.
-- **WAL Group Commit 과 `fsync` 차이**: macOS 호스트의 `FileChannel.force(true)` 는 SSD 물리 플러시(`F_FULLFSYNC`, 1회 약 3.7 ms)를 강제하는 반면 Docker Linux VM 의 `fdatasync` 는 가상 디스크 레이어 버퍼링의 영향을 받습니다. SeonSQL File+WAL 도 동시 쓰기(7번)에서는 여러 커밋이 하나의 `fsync` 를 공유하는 Group Commit 으로 단일 스레드 대비 **1.75배**(`265/s → 465/s`) 처리량이 증가합니다.
-- **대량 스캔 집계**: 11,000행 전체 `GROUP BY`(5번)는 C 기반 해시 집계를 수행하는 PostgreSQL 이 약 3.3배 빠릅니다.
+- **커밋 시간은 보장이 서로 다릅니다.** SeonSQL 은 커밋마다 `FileChannel.force(true)` 로 SSD 물리 플러시(macOS `F_FULLFSYNC`, 약 4 ms)까지 기다립니다. H2 는 기본 설정에서 디스크 기록을 커밋 뒤로 미루고, PostgreSQL 은 macOS 기본 설정에서 물리 플러시까지 기다리지 않습니다.
+- **한 건 조회**: 네트워크 왕복이 없어 PostgreSQL 보다 약 10배 빠릅니다. 스레드를 늘렸을 때 빨라지는 폭은 H2 보다 작습니다.
+- **집계와 숫자, 날짜 조건**: 필요한 컬럼만 페이지에서 바로 읽고 맞을 수 없는 페이지를 건너뛰어 H2 와 PostgreSQL 보다 빠릅니다. 모든 컬럼을 꺼내는 읽기는 셋이 비슷합니다. H2 의 `GROUP BY` 는 `(status, order_dt)` 인덱스를 따라 행을 하나씩 찾는 계획을 골라 느립니다.
+- **H2 보다 느린 것**: 인덱스를 메모리에만 두고 열 때 다시 만들어 여는 시간이 길고, 대량 넣기와 작은 조인도 H2 가 빠릅니다.
+

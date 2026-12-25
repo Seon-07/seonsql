@@ -5,11 +5,9 @@ import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.storage.RecordId;
 
 import java.util.ArrayDeque;
-import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,13 +23,18 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class LockManager {
     public static final int MAX_READERS = 65536;
     public static final long DEFAULT_LOCK_TIMEOUT_MS = 10_000L;
+    private static final long IN_ENTRY = -1L;
 
     private final WriterBarrier writerBarrier = new WriterBarrier();
     private final Map<String, Semaphore> tableLocks = new ConcurrentHashMap<>();
     private final long lockTimeoutMs;
 
     private final ReentrantLock rowGraphLock = new ReentrantLock();
-    private final Map<RowLockKey, RowLockEntry> rowLocks = new HashMap<>();
+    private final RowLockKeys rowLockKeys = new RowLockKeys(RowLockKeys.MAX_TABLES);
+    /** Every locked row: the id of its exclusive holder, or IN_ENTRY when more has to be known. */
+    private final RowLockTable rowLocks = new RowLockTable();
+    /** Rows with shared holders or waiters. */
+    private final Map<Long, RowLockEntry> rowLockEntries = new HashMap<>();
     /** Wait-for graph: waiterTxId -> set of blockerTxIds it is currently waiting on. */
     private final Map<Long, Set<Long>> waitingFor = new HashMap<>();
 
@@ -151,13 +154,17 @@ public final class LockManager {
     /**
      * Acquires a SHARED or EXCLUSIVE lock on one row, detecting wait-for cycles immediately (40P01)
      * and timing out after lockTimeoutMs (55P03).
+     * @return the key of the lock, negative when the transaction already held a lock on the row
      */
-    public RowLockKey acquireRowLock(long txId, String tableName, RecordId rid, RowLockMode mode) {
+    public long acquireRowLock(long txId, String tableName, RecordId rid, RowLockMode mode) {
         return acquireRowLock(txId, tableName, rid, mode, Long.MAX_VALUE, StatementLimit.NONE);
     }
 
-    /** @param maxWaitNanos 0 to fail at once with 55P03 on a lock that is not free; the lock timeout still applies */
-    public RowLockKey acquireRowLock(
+    /**
+     * @param maxWaitNanos 0 to fail at once with 55P03 on a lock that is not free; the lock timeout still applies
+     * @return the key of the lock, negative when the transaction already held a lock on the row
+     */
+    public long acquireRowLock(
             long txId,
             String tableName,
             RecordId rid,
@@ -165,22 +172,24 @@ public final class LockManager {
             long maxWaitNanos,
             StatementLimit limit
     ) {
-        RowLockKey key = RowLockKey.of(tableName, rid);
+        String tableKey = tableName.toLowerCase();
         long waitNanos = Math.min(maxWaitNanos, TimeUnit.MILLISECONDS.toNanos(lockTimeoutMs));
         long deadline = System.nanoTime() + waitNanos;
         rowGraphLock.lock();
         try {
-            RowLockEntry entry = rowLocks.computeIfAbsent(key, k -> new RowLockEntry());
-            if (tryGrantImmediate(entry, txId, mode)) {
-                return key;
+            long key = rowLockKeys.keyOf(tableKey, rid);
+            long granted = tryGrantImmediate(key, txId, mode);
+            if (granted != 0) {
+                return granted;
             }
             if (maxWaitNanos == 0) {
-                cleanupIfEmpty(key, entry);
                 throw new SeonSqlException(SqlState.LOCK_TIMEOUT, "Row " + tableName + " " + rid + " is locked by another transaction");
             }
+            RowLockEntry entry = entryOf(key);
+            boolean isHeld = entry.isHeldBy(txId);
             Set<Long> blockers = blockingTxIds(entry, txId, mode);
             if (canReach(blockers, txId)) {
-                cleanupIfEmpty(key, entry);
+                compact(key, entry);
                 throw new SeonSqlException(SqlState.DEADLOCK_DETECTED,
                         "Deadlock detected while transaction " + txId + " requested " + mode
                                 + " row lock on " + tableName + " " + rid);
@@ -210,7 +219,7 @@ public final class LockManager {
                                 "Interrupted while waiting for row lock on " + tableName + " " + rid, e);
                     }
                 }
-                return key;
+                return isHeld ? -key : key;
             } finally {
                 waitingFor.remove(txId);
             }
@@ -219,44 +228,41 @@ public final class LockManager {
         }
     }
 
-    /** Non-blocking attempt used by MVCC GC so GC never waits on active transactions. */
-    public boolean tryAcquireRowLockNow(long txId, String tableName, RecordId rid, RowLockMode mode) {
-        RowLockKey key = RowLockKey.of(tableName, rid);
+    /**
+     * Non-blocking attempt used by MVCC GC so GC never waits on active transactions.
+     * @return the same as acquireRowLock, or 0 when the lock is not free
+     */
+    public long tryAcquireRowLockNow(long txId, String tableName, RecordId rid, RowLockMode mode) {
+        String tableKey = tableName.toLowerCase();
         rowGraphLock.lock();
         try {
-            RowLockEntry entry = rowLocks.get(key);
-            if (entry == null) {
-                entry = new RowLockEntry();
-                rowLocks.put(key, entry);
-            }
-            if (tryGrantImmediate(entry, txId, mode)) {
-                return true;
-            }
-            cleanupIfEmpty(key, entry);
-            return false;
+            return tryGrantImmediate(rowLockKeys.keyOf(tableKey, rid), txId, mode);
         } finally {
             rowGraphLock.unlock();
         }
     }
 
-    public void releaseRowLock(long txId, RowLockKey key) {
+    public void releaseRowLock(long txId, long key) {
         rowGraphLock.lock();
         try {
             releaseRowLockLocked(txId, key);
+            rowLocks.shrink();
         } finally {
             rowGraphLock.unlock();
         }
     }
 
-    public void releaseRowLocks(long txId, Collection<RowLockKey> keys) {
-        if (keys == null || keys.isEmpty()) {
+    /** @param keys positive ones, up to the first 0 if there is any */
+    public void releaseRowLocks(long txId, long[] keys) {
+        if (keys.length == 0) {
             return;
         }
         rowGraphLock.lock();
         try {
-            for (RowLockKey key : keys) {
-                releaseRowLockLocked(txId, key);
+            for (int i = 0; i < keys.length && keys[i] != 0; i++) {
+                releaseRowLockLocked(txId, keys[i]);
             }
+            rowLocks.shrink();
         } finally {
             rowGraphLock.unlock();
         }
@@ -271,8 +277,12 @@ public final class LockManager {
         }
     }
 
-    private void releaseRowLockLocked(long txId, RowLockKey key) {
-        RowLockEntry entry = rowLocks.get(key);
+    private void releaseRowLockLocked(long txId, long key) {
+        if (rowLocks.remove(key, txId)) {
+            rowLockKeys.countReleased(key);
+            return;
+        }
+        RowLockEntry entry = rowLockEntries.get(key);
         if (entry == null) {
             return;
         }
@@ -288,7 +298,35 @@ public final class LockManager {
             grantWaiters(entry);
             refreshWaitEdges(entry);
         }
-        cleanupIfEmpty(key, entry);
+        compact(key, entry);
+    }
+
+    /** @return the key when the lock is new to the transaction, the negative key when it held one, 0 when it must wait */
+    private long tryGrantImmediate(long key, long txId, RowLockMode mode) {
+        long holder = mode == RowLockMode.EXCLUSIVE ? rowLocks.putIfAbsent(key, txId) : rowLocks.get(key);
+        if (holder == txId) {
+            return -key;
+        }
+        if (holder == 0) {
+            if (mode == RowLockMode.SHARED) {
+                RowLockEntry entry = new RowLockEntry();
+                entry.sharedHolders.add(txId);
+                rowLockEntries.put(key, entry);
+                rowLocks.putIfAbsent(key, IN_ENTRY);
+            }
+            rowLockKeys.countLocked(key);
+            return key;
+        }
+        if (holder != IN_ENTRY) {
+            return 0;
+        }
+        RowLockEntry entry = rowLockEntries.get(key);
+        boolean isHeld = entry.isHeldBy(txId);
+        if (!tryGrantImmediate(entry, txId, mode)) {
+            return 0;
+        }
+        compact(key, entry);
+        return isHeld ? -key : key;
     }
 
     private boolean tryGrantImmediate(RowLockEntry entry, long txId, RowLockMode mode) {
@@ -454,17 +492,37 @@ public final class LockManager {
         return false;
     }
 
-    private void removeWaiter(RowLockKey key, RowLockEntry entry, RowWaiter waiter) {
+    private void removeWaiter(long key, RowLockEntry entry, RowWaiter waiter) {
         entry.waiters.remove(waiter);
         waitingFor.remove(waiter.txId);
         grantWaiters(entry);
         refreshWaitEdges(entry);
-        cleanupIfEmpty(key, entry);
+        compact(key, entry);
     }
 
-    private void cleanupIfEmpty(RowLockKey key, RowLockEntry entry) {
-        if (entry.exclusiveHolder == -1L && entry.sharedHolders.isEmpty() && entry.waiters.isEmpty()) {
-            rowLocks.remove(key);
+    /** @return the entry of a locked row, made for this call when an exclusive holder was all there was to know */
+    private RowLockEntry entryOf(long key) {
+        RowLockEntry entry = rowLockEntries.get(key);
+        if (entry == null) {
+            entry = new RowLockEntry();
+            entry.exclusiveHolder = rowLocks.get(key);
+            rowLockEntries.put(key, entry);
+            rowLocks.replace(key, IN_ENTRY);
+        }
+        return entry;
+    }
+
+    /** Drops an entry without shared holders and waiters, and with it the lock when it has no holder at all. */
+    private void compact(long key, RowLockEntry entry) {
+        if (!entry.sharedHolders.isEmpty() || !entry.waiters.isEmpty()) {
+            return;
+        }
+        rowLockEntries.remove(key);
+        if (entry.exclusiveHolder != -1L) {
+            rowLocks.replace(key, entry.exclusiveHolder);
+        } else {
+            rowLocks.remove(key, IN_ENTRY);
+            rowLockKeys.countReleased(key);
         }
     }
 
@@ -506,9 +564,13 @@ public final class LockManager {
     }
 
     private static final class RowLockEntry {
-        final Set<Long> sharedHolders = new LinkedHashSet<>();
+        final Set<Long> sharedHolders = new HashSet<>(2);
         long exclusiveHolder = -1L;
-        final Deque<RowWaiter> waiters = new ArrayDeque<>();
+        final Deque<RowWaiter> waiters = new ArrayDeque<>(1);
+
+        boolean isHeldBy(long txId) {
+            return exclusiveHolder == txId || sharedHolders.contains(txId);
+        }
     }
 
     private static final class RowWaiter {

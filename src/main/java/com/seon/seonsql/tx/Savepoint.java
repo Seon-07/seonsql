@@ -1,8 +1,6 @@
 package com.seon.seonsql.tx;
 
 import com.seon.seonsql.catalog.CatalogManager;
-import com.seon.seonsql.storage.RecordId;
-import com.seon.seonsql.tx.MvccVersionStore.VersionNode;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -10,18 +8,16 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
-/** Restore point of a transaction or statement: page and version images, catalog marks, index journal mark. */
+/** Restore point of a transaction or statement: page and version images, catalog marks. */
 public final class Savepoint {
     private final Map<String, TableMark> tableMarks;
-    private final int indexJournalMark;
     private CatalogManager.Snapshot catalogImage;
     private final Map<Integer, PageImage> pageImages = new LinkedHashMap<>();
     private final Set<Integer> newPages = new HashSet<>();
     private final Map<String, VersionImage> versionImages = new LinkedHashMap<>();
 
-    public Savepoint(Map<String, TableMark> tableMarks, int indexJournalMark) {
+    public Savepoint(Map<String, TableMark> tableMarks) {
         this.tableMarks = Map.copyOf(tableMarks);
-        this.indexJournalMark = indexJournalMark;
     }
 
     /** @return catalog state taken right before the first DDL of this scope, or null if none */
@@ -37,10 +33,6 @@ public final class Savepoint {
 
     public Map<String, TableMark> getTableMarks() {
         return tableMarks;
-    }
-
-    public int getIndexJournalMark() {
-        return indexJournalMark;
     }
 
     public Map<Integer, PageImage> getPageImages() {
@@ -84,7 +76,7 @@ public final class Savepoint {
     }
 
     /** @param rowUndoMark size of the row undo log when taken; the image already holds the changes before that */
-    public record VersionImage(Map<RecordId, VersionNode> versions, int rowUndoMark) {
+    public record VersionImage(Map<Integer, PageVersions> versions, int rowUndoMark) {
     }
 
     /** Page count and auto-increment counter of a table when the scope began. */

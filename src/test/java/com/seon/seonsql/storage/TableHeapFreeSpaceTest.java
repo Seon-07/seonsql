@@ -1,6 +1,12 @@
 package com.seon.seonsql.storage;
 
+import com.seon.seonsql.catalog.ColumnDefinition;
 import com.seon.seonsql.catalog.TableMetadata;
+import com.seon.seonsql.support.RandomRows;
+import com.seon.seonsql.type.DataType;
+import com.seon.seonsql.type.RowCodec;
+import com.seon.seonsql.type.Value;
+import com.seon.seonsql.type.RowReader;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -15,7 +21,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 
+import static com.seon.seonsql.support.RandomRows.textRow;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -25,7 +34,7 @@ class TableHeapFreeSpaceTest {
     private static final int MAX_PAGES_PER_INSERT = 4;
 
     private final CountingDisk disk = new CountingDisk();
-    private final TableMetadata table = new TableMetadata("t", List.of(), List.of(), List.of(), List.of(), List.of(), 1);
+    private final TableMetadata table = new TableMetadata("t", List.of(RandomRows.column(DataType.VARCHAR, 0)), List.of(), List.of(), List.of(), List.of(), 1);
     private final BufferPoolManager buffer = new BufferPoolManager(disk, POOL_SIZE);
     private final TableHeap heap = new TableHeap(buffer, table);
 
@@ -34,7 +43,7 @@ class TableHeapFreeSpaceTest {
     void insertReadsFewPages() {
         // given
         for (int i = 0; i < 300; i++) {
-            heap.insert(new byte[3000]);
+            heap.insert(textRow(i, 3000));
         }
         assertEquals(300, table.pageCount());
 
@@ -42,7 +51,7 @@ class TableHeapFreeSpaceTest {
         int most = 0;
         for (int i = 0; i < 50; i++) {
             disk.reads.set(0);
-            heap.insert(new byte[2000]);
+            heap.insert(textRow(i, 2000));
             most = Math.max(most, disk.reads.get());
         }
 
@@ -56,12 +65,12 @@ class TableHeapFreeSpaceTest {
     void shortRowsFillRoomLeftByLongRows() {
         // given
         for (int i = 0; i < 100; i++) {
-            heap.insert(new byte[3000]);
+            heap.insert(textRow(i, 3000));
         }
 
         // when
         for (int i = 0; i < 200; i++) {
-            heap.insert(new byte[500]);
+            heap.insert(textRow(i, 500));
         }
 
         // then
@@ -74,7 +83,7 @@ class TableHeapFreeSpaceTest {
         // given
         List<RecordId> rids = new ArrayList<>();
         for (int i = 0; i < 400; i++) {
-            rids.add(heap.insert(new byte[900]));
+            rids.add(heap.insert(textRow(i, 900)));
         }
         int pages = table.pageCount();
         for (int i = 0; i < 400; i += 2) {
@@ -83,17 +92,18 @@ class TableHeapFreeSpaceTest {
 
         // when
         for (int i = 0; i < 100; i++) {
-            heap.insert(new byte[900]);
+            heap.insert(textRow(i, 900));
         }
         buffer.flushAll();
         TableHeap reopened = new TableHeap(new BufferPoolManager(disk, POOL_SIZE), table);
-        int rowsBefore = reopened.scanAll(true).size();
+        int[] rowsBefore = new int[1];
+        reopened.rescan(new RowReader(), new int[0], page -> rowsBefore[0] += page.size());
         for (int i = 0; i < 100; i++) {
-            reopened.insert(new byte[900]);
+            reopened.insert(textRow(i, 900));
         }
 
         // then
-        assertEquals(300, rowsBefore);
+        assertEquals(300, rowsBefore[0]);
         assertEquals(pages, table.pageCount());
         assertEquals(400, reopened.scanAll().size());
     }
@@ -104,7 +114,7 @@ class TableHeapFreeSpaceTest {
         // given
         List<RecordId> rids = new ArrayList<>();
         for (int i = 0; i < 60; i++) {
-            rids.add(heap.insert(new byte[3500]));
+            rids.add(heap.insert(textRow(i, 3500)));
         }
         rids.forEach(heap::deletePhysical);
         table.resetTo(10, 1);
@@ -115,7 +125,7 @@ class TableHeapFreeSpaceTest {
         int most = 0;
         for (int i = 0; i < 40; i++) {
             disk.reads.set(0);
-            RecordId rid = heap.insert(new byte[3500]);
+            RecordId rid = heap.insert(textRow(i, 3500));
             most = Math.max(most, disk.reads.get());
             used.add(rid.pageId());
             assertNotNull(heap.read(rid));
@@ -134,7 +144,7 @@ class TableHeapFreeSpaceTest {
         // given
         List<RecordId> rids = new ArrayList<>();
         for (int i = 0; i < 60; i++) {
-            rids.add(heap.insert(new byte[3500]));
+            rids.add(heap.insert(textRow(i, 3500)));
         }
         rids.forEach(heap::deletePhysical);
         for (int i = 0; i < 60; i += 2) {
@@ -144,7 +154,7 @@ class TableHeapFreeSpaceTest {
 
         // when
         for (int i = 0; i < 30; i++) {
-            heap.insert(new byte[3500]);
+            heap.insert(textRow(i, 3500));
         }
 
         // then
@@ -167,13 +177,12 @@ class TableHeapFreeSpaceTest {
         try {
             List<Callable<Void>> work = new ArrayList<>();
             for (int t = 0; t < threads; t++) {
-                byte tag = (byte) (t + 1);
+                int thread = t;
                 work.add(() -> {
                     for (int i = 0; i < rowsPerThread; i++) {
-                        byte[] row = new byte[300];
-                        row[0] = tag;
+                        byte[] row = textRow(thread * rowsPerThread + i, 300);
                         RecordId rid = shared.insert(row);
-                        assertEquals(tag, shared.read(rid)[0]);
+                        assertArrayEquals(row, shared.read(rid));
                         if (i % 2 == 0) {
                             assertTrue(shared.deletePhysical(rid));
                         } else {
@@ -197,6 +206,47 @@ class TableHeapFreeSpaceTest {
         int rowsPerPage = (DiskManager.PAGE_SIZE - SlottedPage.HEADER_SIZE) / (300 + SlottedPage.SLOT_SIZE);
         int fullPages = kept.size() / rowsPerPage;
         assertTrue(table.pageCount() <= fullPages + 2 * threads, table.pageCount() + " pages for " + fullPages + " full ones");
+    }
+
+    @Test
+    @DisplayName("Threads that only insert open at most one page each more than a single thread")
+    void concurrentInsertsOpenFewPages() throws Exception {
+        // given
+        int threads = 8;
+        int rows = 8000;
+        List<ColumnDefinition> columns = table.getColumns();
+        TableMetadata alone = new TableMetadata("a", columns, List.of(), List.of(), List.of(), List.of(), 1);
+        TableMetadata together = new TableMetadata("b", columns, List.of(), List.of(), List.of(), List.of(), 1);
+        BufferPoolManager large = new BufferPoolManager(disk, 512);
+        TableHeap first = new TableHeap(large, alone);
+        TableHeap second = new TableHeap(large, together);
+        IntFunction<byte[]> row = id -> RowCodec.encode(
+                new Value[] {Value.ofVarchar("ORD-2026-" + RandomRows.text(id, 10 + id % 40))}, columns);
+        for (int id = 0; id < rows; id++) {
+            first.insert(row.apply(id));
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+
+        // when
+        try {
+            AtomicInteger next = new AtomicInteger();
+            List<Callable<Void>> work = Collections.nCopies(threads, () -> {
+                for (int id = next.getAndIncrement(); id < rows; id = next.getAndIncrement()) {
+                    second.insert(row.apply(id));
+                }
+                return null;
+            });
+            for (Future<Void> done : pool.invokeAll(work, 60, TimeUnit.SECONDS)) {
+                done.get();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        // then
+        assertEquals(rows, second.scanAll().size());
+        assertTrue(alone.pageCount() > 50, "precondition: many pages, " + alone.pageCount());
+        assertTrue(together.pageCount() <= alone.pageCount() + threads, together.pageCount() + " pages, alone " + alone.pageCount());
     }
 
     private static Set<Integer> union(Set<Integer> a, Set<Integer> b) {

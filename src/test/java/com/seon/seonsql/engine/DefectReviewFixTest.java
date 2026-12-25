@@ -13,10 +13,10 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.math.BigDecimal;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static com.seon.seonsql.engine.EngineTestSupport.autocommit;
@@ -129,9 +129,11 @@ class DefectReviewFixTest {
         autocommit(db, "CREATE TABLE t (id INT PRIMARY KEY, d DECIMAL)");
         autocommit(db, "INSERT INTO t (id, d) VALUES (1, 1.5)");
         TableMetadata meta = db.getCatalog().getTable("t");
-        byte[] row = RowCodec.encode(new Value[]{Value.ofInt(2), Value.ofDecimal(BigDecimal.ONE)}, meta.getColumns());
-        // the DECIMAL is the last field: scale, length, one unscaled byte
-        ByteBuffer.wrap(row).putInt(row.length - 9, -(Value.MAX_DECIMAL_EXPONENT + 5));
+        byte[] whole = RowCodec.encode(new Value[]{Value.ofInt(2), Value.ofDecimal(new BigDecimal("0.1"))}, meta.getColumns());
+        // the DECIMAL is the last field: length, scale, one unscaled byte
+        byte[] row = Arrays.copyOf(whole, whole.length + 1);
+        int at = RowCodec.putVarint(row, whole.length - 2, 2 * (Value.MAX_DECIMAL_EXPONENT + 5) - 1);
+        row[at] = 1;
         db.getTableHeap("t").insert(row);
         db.close();
 

@@ -3,22 +3,28 @@ package com.seon.seonsql.catalog;
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.Objects;
+import java.util.RandomAccess;
 
 public final class TableMetadata {
     private final String tableName;
     private final List<ColumnDefinition> columns;
     private final Map<String, Integer> columnIndexMap;
     private final List<String> primaryKeyColumns;
-    private final List<Integer> pageIds;
-    /** Same content as pageIds, for lookups that must not grow with the table. */
-    private final Set<Integer> pageIdSet;
+    /** The first pageCount elements are the pages in scan order. */
+    private int[] pageIds;
+    private int pageCount;
+    /** Same pages in ascending order for lookups, or null while pageIds is ascending itself. */
+    private int[] sortedPageIds;
+    /** True once getPageIds() has handed out pageIds: from then on it may only be appended to. */
+    private boolean isPageArrayShared;
     private final List<ForeignKeyDefinition> foreignKeys;
     private final List<IndexDefinition> indexes;
     private final List<CheckConstraint> checks;
@@ -54,8 +60,9 @@ public final class TableMetadata {
         this.foreignKeys = new ArrayList<>(foreignKeys);
         this.indexes = new ArrayList<>(indexes);
         this.checks = new ArrayList<>(checks);
-        this.pageIds = new ArrayList<>(pageIds);
-        this.pageIdSet = new HashSet<>(pageIds);
+        this.pageIds = pageIds.stream().mapToInt(Integer::intValue).toArray();
+        this.pageCount = this.pageIds.length;
+        sortPageIds();
         this.autoIncrementCounter = autoIncrementCounter;
     }
 
@@ -84,47 +91,95 @@ public final class TableMetadata {
         return Collections.unmodifiableList(primaryKeyColumns);
     }
 
+    /** @return the pages of this moment in scan order; later changes of the table do not show in the list */
     public synchronized List<Integer> getPageIds() {
-        return List.copyOf(pageIds);
+        isPageArrayShared = true;
+        return new PageIdList(pageIds, pageCount);
     }
 
     public synchronized int pageCount() {
-        return pageIds.size();
+        return pageCount;
     }
 
     public synchronized int pageIdAt(int index) {
-        return pageIds.get(index);
+        return pageIds[Objects.checkIndex(index, pageCount)];
     }
 
     /** @return the page added last, or -1 while the table has none */
     public synchronized int lastPageId() {
-        return pageIds.isEmpty() ? -1 : pageIds.get(pageIds.size() - 1);
+        return pageCount == 0 ? -1 : pageIds[pageCount - 1];
     }
 
     /** Rolls the page list and auto-increment counter back to a savepoint mark; pages are only ever appended. */
     public synchronized void resetTo(int pageCount, long autoIncrementCounter) {
-        if (pageIds.size() > pageCount) {
-            List<Integer> dropped = pageIds.subList(pageCount, pageIds.size());
-            dropped.forEach(pageIdSet::remove);
-            dropped.clear();
+        if (this.pageCount > pageCount) {
+            this.pageIds = Arrays.copyOf(pageIds, pageCount);
+            this.pageCount = pageCount;
+            this.isPageArrayShared = false;
+            sortPageIds();
         }
         this.autoIncrementCounter = autoIncrementCounter;
     }
 
     public synchronized void addPageId(int pageId) {
-        if (pageIdSet.add(pageId)) {
-            pageIds.add(pageId);
+        int found = searchPageId(pageId);
+        if (found >= 0) {
+            return;
         }
+        int[] extended = insertAt(pageIds, pageCount, pageId);
+        if (sortedPageIds == null && -found - 1 < pageCount) {
+            sortedPageIds = Arrays.copyOf(pageIds, pageCount);
+        }
+        if (sortedPageIds != null) {
+            sortedPageIds = insertAt(sortedPageIds, -found - 1, pageId);
+        }
+        isPageArrayShared &= extended == pageIds;
+        pageIds = extended;
+        pageCount++;
     }
 
     public synchronized boolean hasPageId(int pageId) {
-        return pageIdSet.contains(pageId);
+        return searchPageId(pageId) >= 0;
     }
 
     public synchronized void removePageId(int pageId) {
-        if (pageIdSet.remove(pageId)) {
-            pageIds.remove(Integer.valueOf(pageId));
+        int found = searchPageId(pageId);
+        if (found < 0) {
+            return;
         }
+        int at = found;
+        if (sortedPageIds != null) {
+            at = pageCount - 1;
+            while (pageIds[at] != pageId) {
+                at--;
+            }
+            System.arraycopy(sortedPageIds, found + 1, sortedPageIds, found, pageCount - found - 1);
+        }
+        if (isPageArrayShared) {
+            pageIds = pageIds.clone();
+            isPageArrayShared = false;
+        }
+        System.arraycopy(pageIds, at + 1, pageIds, at, pageCount - at - 1);
+        pageCount--;
+    }
+
+    /** @return the position in the ascending order, or -(position to insert at) - 1 */
+    private int searchPageId(int pageId) {
+        return Arrays.binarySearch(sortedPageIds == null ? pageIds : sortedPageIds, 0, pageCount, pageId);
+    }
+
+    /** @return ids itself when it had room, so that a list handed out keeps its elements when at is the end */
+    private int[] insertAt(int[] ids, int at, int pageId) {
+        int[] target = pageCount < ids.length ? ids : Arrays.copyOf(ids, Math.max(4, pageCount + pageCount / 2));
+        System.arraycopy(target, at, target, at + 1, pageCount - at);
+        target[at] = pageId;
+        return target;
+    }
+
+    private void sortPageIds() {
+        int[] sorted = Arrays.copyOf(pageIds, pageCount);
+        Arrays.sort(sorted);
+        sortedPageIds = Arrays.equals(sorted, 0, pageCount, pageIds, 0, pageCount) ? null : sorted;
     }
 
     public List<ForeignKeyDefinition> getForeignKeys() {
@@ -224,6 +279,27 @@ public final class TableMetadata {
     public synchronized void advanceAutoIncrement(long value) {
         if (value > autoIncrementCounter) {
             autoIncrementCounter = value;
+        }
+    }
+
+    /** The first pages of an array of which only later elements still change. */
+    private static final class PageIdList extends AbstractList<Integer> implements RandomAccess {
+        private final int[] ids;
+        private final int size;
+
+        PageIdList(int[] ids, int size) {
+            this.ids = ids;
+            this.size = size;
+        }
+
+        @Override
+        public Integer get(int index) {
+            return ids[Objects.checkIndex(index, size)];
+        }
+
+        @Override
+        public int size() {
+            return size;
         }
     }
 }

@@ -136,6 +136,9 @@ public sealed interface Statement permits
             boolean forUpdate,
             LockWait lockWait
     ) implements Statement {
+        public SelectStmt withoutWhere() {
+            return new SelectStmt(distinct, items, from, joins, null, groupBy, having, orderBy, limit, offset, forUpdate, lockWait);
+        }
     }
 
     record SetClause(String columnName, Expr value) {

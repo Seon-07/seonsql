@@ -3,12 +3,16 @@ package com.seon.seonsql.storage;
 import com.seon.seonsql.catalog.TableMetadata;
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
+import com.seon.seonsql.type.RowReader;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
-import java.util.function.IntConsumer;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
+/** Rows of a table in the form that needs no template; inside a page they are packed with the template of that page. */
 public final class TableHeap {
     /** Pages one insert looks at before it opens a new one: the last page, then pages remembered to have room. */
     private static final int MAX_PAGES_PER_INSERT = 4;
@@ -16,20 +20,35 @@ public final class TableHeap {
     private final BufferPoolManager bufferPool;
     private final TableMetadata metadata;
     private final FreeSpaceHints freeSpace;
+    private final PageBounds bounds;
+    /** Of the page that takes most inserts; null until one looked at it. */
+    private volatile KnownTemplate lastTemplate;
+    /** For readColumns, null while a thread uses it; all indexes of the table share it, for it takes about 1 KB. */
+    private final AtomicReference<RowReader> spareReader = new AtomicReference<>();
 
     public TableHeap(BufferPoolManager bufferPool, TableMetadata metadata) {
-        this(bufferPool, metadata, new FreeSpaceHints());
+        this(bufferPool, metadata, new FreeSpaceHints(), new PageBounds());
     }
 
-    private TableHeap(BufferPoolManager bufferPool, TableMetadata metadata, FreeSpaceHints freeSpace) {
+    private TableHeap(BufferPoolManager bufferPool, TableMetadata metadata, FreeSpaceHints freeSpace, PageBounds bounds) {
         this.bufferPool = bufferPool;
         this.metadata = metadata;
         this.freeSpace = freeSpace;
+        this.bounds = bounds;
     }
 
     /** @return a heap over an earlier definition of the same table that still knows which pages have room */
     public TableHeap withMetadata(TableMetadata restored) {
-        return new TableHeap(bufferPool, restored, freeSpace);
+        return new TableHeap(bufferPool, restored, freeSpace, bounds);
+    }
+
+    public PageBounds getBounds() {
+        return bounds;
+    }
+
+    /** Must run when pages or columns of the table were replaced other than by an insert or update of this heap. */
+    public void forgetBounds() {
+        bounds.clear();
     }
 
     public TableMetadata getMetadata() {
@@ -42,12 +61,12 @@ public final class TableHeap {
 
     /**
      * Inserts a row using per-page frame synchronization.
-     * When callbacks are provided, onPageInit fires before the new page is used and beforeSlotWrite fires
-     * with the exact target (pageId, slotId) before mutating the SlottedPage so WAL-before-page-modify holds.
+     * When callbacks are provided, onPageInit fires with the page and its template before the new page is used and
+     * beforeSlotWrite with the exact target (pageId, slotId) before mutating the SlottedPage so WAL-before-page-modify holds.
      */
     public RecordId insertLogical(
             byte[] recordBytes,
-            IntConsumer onPageInit,
+            BiConsumer<Integer, byte[]> onPageInit,
             BiConsumer<Integer, Integer> beforeSlotWrite
     ) {
         boolean overflow = recordBytes.length > SlottedPage.MAX_INLINE_SIZE;
@@ -58,25 +77,80 @@ public final class TableHeap {
     public byte[] read(RecordId rid) {
         BufferFrame frame = bufferPool.fetchPage(rid.pageId());
         try {
-            boolean isOverflow;
-            int[] ptr = null;
-            byte[] inline = null;
+            int[] pointer;
             synchronized (frame) {
                 SlottedPage page = new SlottedPage(frame.getData());
                 if (!page.isSlotAlive(rid.slotId())) {
                     return null;
                 }
-                isOverflow = page.isOverflowSlot(rid.slotId());
-                if (isOverflow) {
-                    ptr = page.readOverflowPointer(rid.slotId());
-                } else {
-                    inline = page.readInline(rid.slotId());
+                if (!page.isOverflowSlot(rid.slotId())) {
+                    RowReader reader = new RowReader();
+                    page.readTemplate(reader);
+                    page.readRow(rid.slotId(), reader);
+                    return reader.standalone();
                 }
+                pointer = page.readOverflowPointer(rid.slotId());
             }
-            return isOverflow ? readOverflowChain(ptr[0], ptr[1]) : inline;
+            return readOverflowChain(pointer[0], pointer[1], pointer[1]);
         } finally {
             bufferPool.unpinPage(rid.pageId(), false);
         }
+    }
+
+    /**
+     * Reads some columns of a row where it lies, without the rest of a long row when they are at its beginning.
+     * @param read runs while a page is locked, so it must neither touch another page nor keep the reader
+     * @return what read returns, or null when no row is there
+     */
+    public <T> T readColumns(RecordId rid, int[] columns, Function<RowReader, T> read) {
+        RowReader reader = spareReader.getAndSet(null);
+        if (reader == null || !reader.isFor(metadata.getColumns())) {
+            reader = new RowReader(metadata.getColumns());
+        }
+        BufferFrame frame = bufferPool.fetchPage(rid.pageId());
+        try {
+            int[] pointer;
+            synchronized (frame) {
+                SlottedPage page = new SlottedPage(frame.getData());
+                if (!page.isSlotAlive(rid.slotId())) {
+                    return null;
+                }
+                if (!page.isOverflowSlot(rid.slotId())) {
+                    page.readTemplate(reader);
+                    page.readRow(rid.slotId(), reader);
+                    return read.apply(reader);
+                }
+                pointer = page.readOverflowPointer(rid.slotId());
+            }
+            readLongRow(pointer, reader, columns);
+            return read.apply(reader);
+        } finally {
+            bufferPool.unpinPage(rid.pageId(), false);
+            reader.clear();
+            spareReader.set(reader);
+        }
+    }
+
+    /**
+     * Sends reader to a row outside of its page.
+     * @param columns those to be read, for which the first chunk may do, or null for all
+     */
+    void readLongRow(int[] pointer, RowReader reader, int[] columns) {
+        int length = pointer[1];
+        // the codes of this many columns take half of a chunk
+        boolean isFewColumns = metadata.getColumns().size() <= OverflowPage.MAX_CHUNK_SIZE;
+        if (columns != null && length > OverflowPage.MAX_CHUNK_SIZE && isFewColumns) {
+            byte[] first = readOverflowChain(pointer[0], length, OverflowPage.MAX_CHUNK_SIZE);
+            reader.row(first, 0, first.length);
+            boolean isEnough = true;
+            for (int column : columns) {
+                isEnough &= reader.isWithin(column);
+            }
+            if (isEnough) {
+                return;
+            }
+        }
+        reader.row(readOverflowChain(pointer[0], length, length), 0, length);
     }
 
     public RecordId update(RecordId rid, byte[] newBytes) {
@@ -86,6 +160,7 @@ public final class TableHeap {
         BufferFrame frame = bufferPool.fetchPage(rid.pageId());
         try {
             boolean updatedInPlace;
+            byte[] packed = overflow ? null : templateOf(frame).toPage(newBytes);
             synchronized (frame) {
                 SlottedPage page = new SlottedPage(frame.getData());
                 if (!page.isSlotAlive(rid.slotId())) {
@@ -93,9 +168,10 @@ public final class TableHeap {
                     return null;
                 }
                 bufferPool.captureBeforeModify(rid.pageId(), frame.getData());
+                bounds.forget(rid.pageId());
                 updatedInPlace = overflow
                         ? page.updateOverflowPointer(rid.slotId(), firstOverflowPageId, newBytes.length)
-                        : page.updateInline(rid.slotId(), newBytes);
+                        : page.updateInline(rid.slotId(), packed);
                 if (!updatedInPlace) {
                     page.deleteSlot(rid.slotId());
                     trackFreeSpace(rid.pageId(), page);
@@ -116,58 +192,97 @@ public final class TableHeap {
             byte[] recordBytes,
             boolean overflow,
             int firstOverflowPageId,
-            IntConsumer onPageInit,
+            BiConsumer<Integer, byte[]> onPageInit,
             BiConsumer<Integer, Integer> beforeSlotWrite
     ) {
-        int needed = overflow ? SlottedPage.OVERFLOW_POINTER_SIZE : recordBytes.length;
-        int pageId = metadata.lastPageId();
-        for (int checked = 0; pageId != -1 && checked < MAX_PAGES_PER_INSERT; checked++) {
+        int needed = overflow ? SlottedPage.OVERFLOW_POINTER_SIZE : 0;
+        int lastPageId = metadata.lastPageId();
+        int pageId = lastPageId;
+        int checked = 0;
+        PageTemplate template;
+        while (true) {
+            if (pageId == -1 || checked == MAX_PAGES_PER_INSERT) {
+                PageTemplate previous = PageTemplate.EMPTY;
+                List<byte[]> previousRows = new ArrayList<>();
+                if (lastPageId != -1) {
+                    BufferFrame frame = bufferPool.fetchPage(lastPageId);
+                    SlottedPage page;
+                    try {
+                        previous = templateOf(frame);
+                        synchronized (frame) {
+                            page = new SlottedPage(frame.getData().clone());
+                        }
+                    } finally {
+                        bufferPool.unpinPage(lastPageId, false);
+                    }
+                    for (int slotId = 0; slotId < page.getSlotCount(); slotId++) {
+                        byte[] row = page.readInline(slotId);
+                        if (row != null) {
+                            previousRows.add(row);
+                        }
+                    }
+                }
+                template = PageTemplate.create(recordBytes, metadata.getColumns(), previous, previousRows);
+                // another thread may have opened a page meanwhile, or a rollback may have dropped the last one
+                pageId = metadata.lastPageId();
+                if (pageId == lastPageId || pageId == -1) {
+                    break;
+                }
+                lastPageId = pageId;
+                checked = MAX_PAGES_PER_INSERT - 1;
+            }
             BufferFrame frame = bufferPool.fetchPage(pageId);
             int slotId = -1;
             try {
+                byte[] packed = overflow ? null : templateOf(frame).toPage(recordBytes);
+                int length = overflow ? SlottedPage.OVERFLOW_POINTER_SIZE : packed.length;
                 synchronized (frame) {
                     SlottedPage page = new SlottedPage(frame.getData());
                     // a rollback may have dropped the page from the table since it was picked
-                    if (page.canInsert(needed) && metadata.hasPageId(pageId)) {
+                    if (page.canInsert(length) && metadata.hasPageId(pageId)) {
                         int candidateSlot = page.peekNextSlotId();
                         if (beforeSlotWrite != null) {
                             beforeSlotWrite.accept(pageId, candidateSlot);
                         } else {
                             bufferPool.captureBeforeModify(pageId, frame.getData());
                         }
+                        bounds.forget(pageId);
                         slotId = overflow
                                 ? page.insertOverflowPointer(firstOverflowPageId, recordBytes.length)
-                                : page.insertInline(recordBytes);
+                                : page.insertInline(packed);
                     }
                     // rows that keep fitting into the last page need no hint until it refuses one
                     if (checked > 0 || slotId == -1) {
                         trackFreeSpace(pageId, page);
                     }
                 }
+                needed = Math.max(needed, length);
             } finally {
                 bufferPool.unpinPage(pageId, slotId != -1);
             }
             if (slotId != -1) {
                 return new RecordId(pageId, slotId);
             }
+            checked++;
             pageId = freeSpace.findPage(needed);
         }
+        byte[] packed = overflow ? null : template.toPage(recordBytes);
         BufferFrame newFrame = bufferPool.newPage();
         int newPageId = newFrame.getPageId();
         boolean dirty = false;
         try {
             int slotId;
             synchronized (newFrame) {
-                SlottedPage newPage = SlottedPage.init(newFrame.getData());
+                SlottedPage newPage = SlottedPage.init(newFrame.getData(), template);
                 if (onPageInit != null) {
-                    onPageInit.accept(newPageId);
+                    onPageInit.accept(newPageId, template.bytes());
                 }
                 if (beforeSlotWrite != null) {
                     beforeSlotWrite.accept(newPageId, 0);
                 }
                 slotId = overflow
                         ? newPage.insertOverflowPointer(firstOverflowPageId, recordBytes.length)
-                        : newPage.insertInline(recordBytes);
+                        : newPage.insertInline(packed);
                 dirty = true;
                 metadata.addPageId(newPageId);
                 // now, because it may stop being the last page before it ever refuses a row
@@ -221,6 +336,23 @@ public final class TableHeap {
         }
     }
 
+    /** The caller has pinned the page. Rows are packed without its lock, for the template never changes. */
+    private PageTemplate templateOf(BufferFrame frame) {
+        int pageId = frame.getPageId();
+        KnownTemplate known = lastTemplate;
+        if (known != null && known.pageId() == pageId) {
+            return known.template();
+        }
+        PageTemplate template;
+        synchronized (frame) {
+            template = new SlottedPage(frame.getData()).readTemplate();
+        }
+        if (pageId == metadata.lastPageId()) {
+            lastTemplate = new KnownTemplate(pageId, template);
+        }
+        return template;
+    }
+
     /** Must run while the caller holds the lock of the page, so the last change of a page is also its last record. */
     private void trackFreeSpace(int pageId, SlottedPage page) {
         freeSpace.record(pageId, metadata.hasPageId(pageId) ? page.getInsertableBytes() : 0);
@@ -232,123 +364,61 @@ public final class TableHeap {
     }
 
     public List<HeapRow> scanAll() {
-        return scanAll(false);
-    }
-
-    /** @param isFreeSpaceRefreshed true to learn the room of every page anew, as after opening or restored pages */
-    public List<HeapRow> scanAll(boolean isFreeSpaceRefreshed) {
-        if (isFreeSpaceRefreshed) {
-            freeSpace.clear();
-        }
+        HeapCursor cursor = newCursor(new RowReader());
         List<HeapRow> results = new ArrayList<>();
         for (int pageId : metadata.getPageIds()) {
-            scanPage(pageId, isFreeSpaceRefreshed, results);
+            cursor.loadPage(pageId);
+            for (int i = 0; i < cursor.size(); i++) {
+                results.add(new HeapRow(cursor.rid(i), cursor.read(i).standalone()));
+            }
         }
         return results;
     }
 
-    public List<HeapRow> scanPage(int pageId) {
-        List<HeapRow> results = new ArrayList<>();
-        scanPage(pageId, false, results);
-        return results;
+    /**
+     * Learns the room of every page anew, as after opening or restored pages.
+     * @param columns those that visit reads
+     * @param visit gets the cursor each time it has loaded the next page
+     */
+    public void rescan(RowReader reader, int[] columns, Consumer<HeapCursor> visit) {
+        freeSpace.clear();
+        HeapCursor cursor = new HeapCursor(this, reader, columns);
+        for (int pageId : metadata.getPageIds()) {
+            cursor.loadPage(pageId, true, null);
+            visit.accept(cursor);
+        }
     }
 
-    private void scanPage(int pageId, boolean isFreeSpaceRefreshed, List<HeapRow> results) {
+    /** @param reader of the columns to read, or one without columns when only whole rows are wanted */
+    public HeapCursor newCursor(RowReader reader) {
+        return new HeapCursor(this, reader, null);
+    }
+
+    /** @return the ticket of the box that was opened for the page in measured, 0 without one */
+    long copyPage(int pageId, byte[] copy, boolean isFreeSpaceRefreshed, PageBounds.Column measured) {
         BufferFrame frame = bufferPool.fetchPage(pageId);
-        List<int[]> overflowPtrs = null;
-        List<RecordId> overflowRids = null;
         try {
             synchronized (frame) {
-                SlottedPage page = new SlottedPage(frame.getData());
+                System.arraycopy(frame.getData(), 0, copy, 0, DiskManager.PAGE_SIZE);
                 if (isFreeSpaceRefreshed) {
-                    trackFreeSpace(pageId, page);
+                    trackFreeSpace(pageId, new SlottedPage(copy));
                 }
-                int slotCount = page.getSlotCount();
-                for (int slotId = 0; slotId < slotCount; slotId++) {
-                    if (!page.isSlotAlive(slotId)) {
-                        continue;
-                    }
-                    if (page.isOverflowSlot(slotId)) {
-                        if (overflowPtrs == null) {
-                            overflowPtrs = new ArrayList<>();
-                            overflowRids = new ArrayList<>();
-                        }
-                        overflowPtrs.add(page.readOverflowPointer(slotId));
-                        overflowRids.add(new RecordId(pageId, slotId));
-                    } else {
-                        results.add(new HeapRow(new RecordId(pageId, slotId), page.readInline(slotId)));
-                    }
-                }
+                return measured == null ? 0 : measured.open(pageId);
             }
         } finally {
             bufferPool.unpinPage(pageId, false);
         }
-        if (overflowPtrs != null) {
-            for (int i = 0; i < overflowPtrs.size(); i++) {
-                int[] ptr = overflowPtrs.get(i);
-                results.add(new HeapRow(overflowRids.get(i), readOverflowChain(ptr[0], ptr[1])));
-            }
-        }
     }
 
-    /** Reads rows in the order of rids without those gone from their slot; neighbours on one page share one access. */
-    public List<HeapRow> readAll(List<RecordId> rids) {
-        List<HeapRow> rows = new ArrayList<>(rids.size());
-        int next = 0;
-        while (next < rids.size()) {
-            next = readNeighbours(rids, next, rows);
-        }
-        return rows;
-    }
-
-    /** @return the position of the first rid after from that is on another page */
-    private int readNeighbours(List<RecordId> rids, int from, List<HeapRow> rows) {
-        int pageId = rids.get(from).pageId();
-        int next = from;
-        List<int[]> overflows = null;
-        BufferFrame frame = bufferPool.fetchPage(pageId);
+    /** Loads the cursor with one row, without a copy of its whole page. */
+    void copyRow(RecordId rid, HeapCursor into) {
+        BufferFrame frame = bufferPool.fetchPage(rid.pageId());
         try {
             synchronized (frame) {
-                SlottedPage page = new SlottedPage(frame.getData());
-                for (; next < rids.size() && rids.get(next).pageId() == pageId; next++) {
-                    RecordId rid = rids.get(next);
-                    if (!page.isSlotAlive(rid.slotId())) {
-                        continue;
-                    }
-                    if (page.isOverflowSlot(rid.slotId())) {
-                        int[] ptr = page.readOverflowPointer(rid.slotId());
-                        overflows = overflows == null ? new ArrayList<>() : overflows;
-                        overflows.add(new int[]{rows.size(), ptr[0], ptr[1]});
-                        rows.add(new HeapRow(rid, null));
-                    } else {
-                        rows.add(new HeapRow(rid, page.readInline(rid.slotId())));
-                    }
-                }
+                into.loadLone(new SlottedPage(frame.getData()), rid.slotId());
             }
-            for (int i = 0; overflows != null && i < overflows.size(); i++) {
-                int[] overflow = overflows.get(i);
-                rows.set(overflow[0], new HeapRow(rows.get(overflow[0]).rid(), readOverflowChain(overflow[1], overflow[2])));
-            }
-            return next;
         } finally {
-            bufferPool.unpinPage(pageId, false);
-        }
-    }
-
-    public void compactAllPages() {
-        for (int pageId : metadata.getPageIds()) {
-            BufferFrame frame = bufferPool.fetchPage(pageId);
-            try {
-                synchronized (frame) {
-                    bufferPool.captureBeforeModify(pageId, frame.getData());
-                    SlottedPage page = new SlottedPage(frame.getData());
-                    page.compact();
-                }
-                bufferPool.unpinPage(pageId, true);
-            } catch (RuntimeException e) {
-                bufferPool.unpinPage(pageId, false);
-                throw e;
-            }
+            bufferPool.unpinPage(rid.pageId(), false);
         }
     }
 
@@ -374,12 +444,15 @@ public final class TableHeap {
         return nextPageId;
     }
 
-    /** @throws SeonSqlException HY000 when a page of the chain is not the next full chunk of the row */
-    private byte[] readOverflowChain(int firstOverflowPageId, int totalLength) {
-        byte[] result = new byte[totalLength];
+    /**
+     * @param length of the part to read from the beginning: whole chunks or totalLength
+     * @throws SeonSqlException HY000 when a page of the chain is not the next full chunk of the row
+     */
+    private byte[] readOverflowChain(int firstOverflowPageId, int totalLength, int length) {
+        byte[] result = new byte[length];
         int written = 0;
         int currentPageId = firstOverflowPageId;
-        while (written < totalLength) {
+        while (written < length) {
             BufferFrame frame = bufferPool.fetchPage(currentPageId);
             try {
                 synchronized (frame) {
@@ -403,5 +476,8 @@ public final class TableHeap {
     }
 
     public record HeapRow(RecordId rid, byte[] data) {
+    }
+
+    private record KnownTemplate(int pageId, PageTemplate template) {
     }
 }

@@ -30,13 +30,22 @@ public final class BufferPoolManager {
         this.listener = listener;
     }
 
-    public synchronized BufferFrame fetchPage(int pageId) {
+    /** @return the pinned frame of a page that is in memory already, or null */
+    public synchronized BufferFrame fetchIfCached(int pageId) {
         Integer frameIndex = pageTable.get(pageId);
-        if (frameIndex != null) {
-            BufferFrame frame = frames[frameIndex];
-            frame.pin();
-            frame.setReferenced(true);
-            return frame;
+        if (frameIndex == null) {
+            return null;
+        }
+        BufferFrame frame = frames[frameIndex];
+        frame.pin();
+        frame.setReferenced(true);
+        return frame;
+    }
+
+    public synchronized BufferFrame fetchPage(int pageId) {
+        BufferFrame cached = fetchIfCached(pageId);
+        if (cached != null) {
+            return cached;
         }
         // read first: a failure must not cost another page its frame
         return replaceVictim(pageId, diskManager.readPage(pageId));

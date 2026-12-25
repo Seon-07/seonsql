@@ -80,6 +80,10 @@ public abstract sealed class Value implements Comparable<Value> {
         return unscaled.bitLength() <= 63 ? new DecimalValue(unscaled.longValue(), v.scale()) : new BigDecimalValue(v);
     }
 
+    static Value ofStoredDecimal(long unscaled, int scale) {
+        return new DecimalValue(unscaled, scale);
+    }
+
     /** @param unscaled big-endian two's complement, at least one byte */
     static Value ofStoredDecimal(byte[] unscaled, int scale) {
         if (unscaled.length > 8) {
@@ -570,6 +574,37 @@ public abstract sealed class Value implements Comparable<Value> {
             return a == b;
         }
         return family(a) == family(b);
+    }
+
+    /**
+     * A long in the order of {@link #compareTo} among values of one type; not for NULL and VARCHAR.
+     * @param scale digits a DECIMAL keeps after the point, rounded down; one beyond a long becomes the nearest long
+     */
+    public final long toOrderedLong(int scale) {
+        return switch (this) {
+            case IntValue i -> i.v;
+            case BigIntValue i -> i.v;
+            case BooleanValue b -> b.v ? 1 : 0;
+            case DateValue d -> d.days;
+            case TimestampValue t -> t.micros;
+            case DoubleValue d -> {
+                long bits = Double.doubleToLongBits(d.v == 0 ? 0.0 : d.v);
+                yield bits ^ (bits >> 63 & Long.MAX_VALUE);
+            }
+            case DecimalValue d when d.scale == scale -> d.unscaled;
+            case DecimalValue d -> orderedLong(BigDecimal.valueOf(d.unscaled, d.scale), scale);
+            case BigDecimalValue d -> orderedLong(d.v, scale);
+            case VarcharValue v -> throw v.cannotConvert("BIGINT");
+            case NullValue v -> throw v.cannotConvert("BIGINT");
+        };
+    }
+
+    private static long orderedLong(BigDecimal d, int scale) {
+        BigInteger digits = d.setScale(scale, RoundingMode.FLOOR).unscaledValue();
+        if (digits.bitLength() > 63) {
+            return digits.signum() < 0 ? Long.MIN_VALUE : Long.MAX_VALUE;
+        }
+        return digits.longValue();
     }
 
     /** Compares values that are not both of the same class. */

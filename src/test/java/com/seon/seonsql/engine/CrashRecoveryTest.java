@@ -3,6 +3,7 @@ package com.seon.seonsql.engine;
 import com.seon.seonsql.catalog.CatalogManager;
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.storage.DiskManager;
+import com.seon.seonsql.storage.PageTemplate;
 import com.seon.seonsql.storage.RecordId;
 import com.seon.seonsql.storage.SlottedPage;
 import com.seon.seonsql.tx.Transaction;
@@ -19,7 +20,6 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -33,6 +33,7 @@ import static com.seon.seonsql.engine.EngineTestSupport.insertRange;
 import static com.seon.seonsql.engine.EngineTestSupport.payload;
 import static com.seon.seonsql.engine.EngineTestSupport.pkRid;
 import static com.seon.seonsql.engine.EngineTestSupport.rows;
+import static com.seon.seonsql.support.RandomRows.textRow;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -290,9 +291,9 @@ class CrashRecoveryTest {
         db.close();
         try (WalManager wal = new WalManager(dir.resolve("db.wal"))) {
             wal.append(0L, WalRecordType.PAGE_INIT, newPage, null, false);
-            wal.append(1L, WalRecordType.ROW_INSERT, goodPage, rowPayload(1, 9000), false);
-            wal.append(1L, WalRecordType.ROW_INSERT, fullPage, rowPayload(1, 3000), false);
-            wal.append(1L, WalRecordType.ROW_INSERT, fullPage, rowPayload(2, 2000), false);
+            wal.append(1L, WalRecordType.ROW_INSERT, goodPage, 1, textRow(1, 9000), false);
+            wal.append(1L, WalRecordType.ROW_INSERT, fullPage, 1, textRow(1, 3000), false);
+            wal.append(1L, WalRecordType.ROW_INSERT, fullPage, 2, textRow(2, 2000), false);
             wal.append(1L, WalRecordType.CATALOG_SNAPSHOT, -1, new byte[] {1}, false);
             wal.append(1L, WalRecordType.COMMIT, -1, null, true);
         }
@@ -423,7 +424,7 @@ class CrashRecoveryTest {
         int pageId = pkRid(db, "p", 1).pageId();
         db.close();
         try (WalManager wal = new WalManager(dir.resolve("db.wal"))) {
-            wal.append(1L, WalRecordType.ROW_INSERT, pageId, rowPayload(1, 2000), false);
+            wal.append(1L, WalRecordType.ROW_INSERT, pageId, 1, textRow(1, 2000), false);
             wal.append(1L, WalRecordType.CATALOG_SNAPSHOT, -1, new byte[] {1}, false);
             wal.append(1L, WalRecordType.COMMIT, -1, null, true);
         }
@@ -536,20 +537,20 @@ class CrashRecoveryTest {
             switch (crowded) {
                 case IMAGE_IN_NO_TABLE -> {
                     byte[] image = new byte[DiskManager.PAGE_SIZE];
-                    SlottedPage.init(image).insertInline(new byte[3000]);
+                    SlottedPage.init(image, PageTemplate.EMPTY).insertInline(textRow(1, 3000));
                     wal.append(1L, WalRecordType.PAGE_AFTER, newPage, image, false);
                 }
-                case ADDED_TO_MISSING_TABLE -> wal.append(0L, WalRecordType.TABLE_ADD_PAGE, newPage, tableName("gone"), false);
+                case ADDED_TO_MISSING_TABLE -> wal.append(0L, WalRecordType.TABLE_ADD_PAGE, newPage, "gone".getBytes(StandardCharsets.UTF_8), false);
                 case ADDED_TO_TABLE, GONE_FROM_LATER_CATALOG ->
-                        wal.append(0L, WalRecordType.TABLE_ADD_PAGE, newPage, tableName("p"), false);
+                        wal.append(0L, WalRecordType.TABLE_ADD_PAGE, newPage, "p".getBytes(StandardCharsets.UTF_8), false);
                 case ONLY_IN_LOGGED_CATALOG -> catalog.getTable("p").addPageId(newPage);
                 case OF_DROPPED_TABLE -> catalog.dropTable("p");
                 default -> {
                 }
             }
-            wal.append(1L, WalRecordType.ROW_INSERT, goodPage, rowPayload(1, row), false);
-            wal.append(1L, WalRecordType.ROW_INSERT, pageId, rowPayload(1, 3000), false);
-            wal.append(1L, WalRecordType.ROW_INSERT, pageId, rowPayload(2, 2000), false);
+            wal.append(1L, WalRecordType.ROW_INSERT, goodPage, 1, row, false);
+            wal.append(1L, WalRecordType.ROW_INSERT, pageId, 1, textRow(1, 3000), false);
+            wal.append(1L, WalRecordType.ROW_INSERT, pageId, 2, textRow(2, 2000), false);
             if (crowded != CrowdedPage.ADDED_TO_TABLE && crowded != CrowdedPage.ADDED_TO_MISSING_TABLE) {
                 wal.append(1L, WalRecordType.CATALOG_SNAPSHOT, -1, catalog.serializeToBytes(), false);
             }
@@ -572,11 +573,6 @@ class CrashRecoveryTest {
         }
     }
 
-    private static byte[] tableName(String name) {
-        byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
-        return ByteBuffer.allocate(4 + bytes.length).putInt(bytes.length).put(bytes).array();
-    }
-
     private static void seed(SeonDatabase db) {
         autocommit(db, "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(200))");
         Transaction tx = db.beginTransaction();
@@ -586,14 +582,6 @@ class CrashRecoveryTest {
 
     private static void insertSized(SeonDatabase db, int id, int length) {
         autocommit(db, "INSERT INTO p (id, v) VALUES (" + id + ", '" + "x".repeat(length) + "')");
-    }
-
-    private static byte[] rowPayload(int slotId, int length) {
-        return ByteBuffer.allocate(8 + length).putInt(slotId).putInt(length).array();
-    }
-
-    private static byte[] rowPayload(int slotId, byte[] row) {
-        return ByteBuffer.allocate(8 + row.length).putInt(slotId).putInt(row.length).put(row).array();
     }
 
     private static List<String> seedRows() {

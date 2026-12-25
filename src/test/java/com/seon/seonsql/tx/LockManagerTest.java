@@ -4,7 +4,6 @@ import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.storage.RecordId;
 import com.seon.seonsql.tx.LockManager.LockHandle;
-import com.seon.seonsql.tx.LockManager.RowLockKey;
 import com.seon.seonsql.tx.LockManager.RowLockMode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -194,7 +193,7 @@ class LockManagerTest {
         RecordId first = new RecordId(1, 1);
         RecordId second = new RecordId(1, 2);
         locks.acquireRowLock(1, "t", first, RowLockMode.EXCLUSIVE);
-        RowLockKey held = locks.acquireRowLock(2, "t", second, RowLockMode.EXCLUSIVE);
+        long held = locks.acquireRowLock(2, "t", second, RowLockMode.EXCLUSIVE);
         Thread waiter = startAndAwaitWaiting(() -> locks.acquireRowLock(1, "t", second, RowLockMode.EXCLUSIVE));
 
         // when

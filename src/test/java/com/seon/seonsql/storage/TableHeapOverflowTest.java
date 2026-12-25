@@ -1,8 +1,14 @@
 package com.seon.seonsql.storage;
 
+import com.seon.seonsql.catalog.ColumnDefinition;
 import com.seon.seonsql.catalog.TableMetadata;
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
+import com.seon.seonsql.support.RandomRows;
+import com.seon.seonsql.type.DataType;
+import com.seon.seonsql.type.RowCodec;
+import com.seon.seonsql.type.RowReader;
+import com.seon.seonsql.type.Value;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -12,10 +18,11 @@ import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -25,7 +32,7 @@ class TableHeapOverflowTest {
     private static final int LENGTH_OFFSET = 8;
 
     private final BufferPoolManager pool = new BufferPoolManager(new MemoryDiskManager(), 16);
-    private final TableHeap heap = new TableHeap(pool, new TableMetadata("t", List.of(), List.of(), List.of(), List.of(), List.of(), 1));
+    private final TableHeap heap = new TableHeap(pool, new TableMetadata("t", List.of(RandomRows.column(DataType.VARCHAR, 0)), List.of(), List.of(), List.of(), List.of(), 1));
 
     private enum Damage {
         ZERO_LENGTH, SHORT_LENGTH, TOO_LONG, CYCLE, ENDS_EARLY, CONTINUES_AFTER_END, ZEROED_PAGE, DATA_PAGE, MISSING_PAGE
@@ -36,7 +43,7 @@ class TableHeapOverflowTest {
     @DisplayName("A damaged overflow chain fails at once instead of looping or returning wrong bytes")
     void damagedChainFails(Damage damage) {
         // given
-        RecordId rid = heap.insert(new byte[3 * OverflowPage.MAX_CHUNK_SIZE]);
+        RecordId rid = heap.insert(RandomRows.textRow(1, 3 * OverflowPage.MAX_CHUNK_SIZE));
         int first = firstOverflowPage(rid);
         byte[] page = pool.fetchPage(first).getData();
         ByteBuffer header = ByteBuffer.wrap(page);
@@ -52,7 +59,7 @@ class TableHeapOverflowTest {
             case ENDS_EARLY -> header.putInt(NEXT_PAGE_OFFSET, -1);
             case CONTINUES_AFTER_END -> ByteBuffer.wrap(pool.fetchPage(third).getData()).putInt(NEXT_PAGE_OFFSET, first);
             case ZEROED_PAGE -> Arrays.fill(page, (byte) 0);
-            case DATA_PAGE -> SlottedPage.init(page);
+            case DATA_PAGE -> SlottedPage.init(page, PageTemplate.EMPTY);
             case MISSING_PAGE -> header.putInt(NEXT_PAGE_OFFSET, 9999);
         }
 
@@ -67,15 +74,34 @@ class TableHeapOverflowTest {
     }
 
     @Test
+    @DisplayName("A cursor says that it read a long row only until other rows are loaded, one alone too")
+    void longRowIsForgottenWithItsPage() {
+        // given
+        RecordId small = heap.insert(RandomRows.textRow(1, 10));
+        RecordId big = heap.insert(RandomRows.textRow(2, OverflowPage.MAX_CHUNK_SIZE));
+        HeapCursor cursor = heap.newCursor(new RowReader());
+        assertEquals(small.pageId(), big.pageId());
+
+        for (List<RecordId> next : List.of(List.of(small), List.of(small, small))) {
+            // when
+            cursor.loadPage(big.pageId());
+            cursor.read(1);
+            assertTrue(cursor.isOverflowRead());
+            cursor.loadRows(next, 0);
+            cursor.read(0);
+
+            // then
+            assertFalse(cursor.isOverflowRead());
+        }
+    }
+
+    @Test
     @DisplayName("Long rows of every length around the chunk size are read back unchanged")
     void intactChainsAreReadBack() {
-        // given
-        Random random = new Random(7);
-
         for (int length : new int[] {SlottedPage.MAX_INLINE_SIZE + 1, OverflowPage.MAX_CHUNK_SIZE, OverflowPage.MAX_CHUNK_SIZE + 1,
                 2 * OverflowPage.MAX_CHUNK_SIZE, 5 * OverflowPage.MAX_CHUNK_SIZE - 1}) {
-            byte[] row = new byte[length];
-            random.nextBytes(row);
+            // given
+            byte[] row = RandomRows.textRow(7, length);
 
             // when
             RecordId rid = heap.insert(row);
@@ -83,6 +109,33 @@ class TableHeapOverflowTest {
             // then
             assertArrayEquals(row, heap.read(rid), "length " + length);
         }
+    }
+
+    @Test
+    @DisplayName("Columns at the beginning of a long row are read without the rest of its chain, others with it")
+    void readsOnlyTheChunksItNeeds() {
+        // given
+        List<ColumnDefinition> columns = RandomRows.named(List.of(RandomRows.column(DataType.VARCHAR, 0),
+                RandomRows.column(DataType.VARCHAR, 0), RandomRows.column(DataType.VARCHAR, 0), RandomRows.column(DataType.INT, 0)));
+        TableHeap wide = new TableHeap(pool, new TableMetadata("w", columns, List.of(), List.of(), List.of(), List.of(), 1));
+        Value[] row = {Value.ofVarchar("first"), Value.ofVarchar(RandomRows.text(3, 20_000)), Value.ofVarchar("last"), Value.ofInt(7)};
+        RecordId rid = wide.insert(RowCodec.encode(row, columns));
+        for (int column = 0; column < row.length; column++) {
+            int c = column;
+            assertEquals(row[c], wide.readColumns(rid, new int[] {c}, reader -> reader.value(c)));
+        }
+
+        // when
+        ByteBuffer.wrap(pool.fetchPage(firstOverflowPage(rid)).getData()).putInt(NEXT_PAGE_OFFSET, 9999);
+
+        // then
+        assertEquals(row[0], wide.readColumns(rid, new int[] {0, 3}, reader -> reader.value(0)));
+        assertEquals(row[3], wide.readColumns(rid, new int[] {0, 3}, reader -> reader.value(3)));
+        for (int[] behind : new int[][] {{1}, {2}, {0, 2}}) {
+            assertEquals(SqlState.INTERNAL_ERROR, assertThrows(SeonSqlException.class,
+                    () -> wide.readColumns(rid, behind, reader -> reader.value(0))).getSqlState());
+        }
+        assertNull(wide.readColumns(new RecordId(rid.pageId(), rid.slotId() + 1), new int[] {0}, reader -> reader.value(0)));
     }
 
     private int firstOverflowPage(RecordId rid) {

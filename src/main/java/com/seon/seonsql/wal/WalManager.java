@@ -1,22 +1,40 @@
 package com.seon.seonsql.wal;
 
+import com.seon.seonsql.catalog.CatalogManager;
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
+import com.seon.seonsql.type.Varint;
 
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
+import java.io.EOFException;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.CRC32;
 
+/**
+ * Append-only log: a header (magic, format, random salt) and records of
+ * length, CRC, type, transaction id, page id + 1, slot of a row and payload; all but the CRC and the type are varints.
+ * @implNote a CRC covers its record and the CRC before it, the first one the salt, so no byte of an older log fits in
+ */
 public final class WalManager implements AutoCloseable {
-    private static final int FIXED_BODY_HEADER = 21;
+    private static final int MAGIC = 0x5357414C;
+    private static final int HEADER_SIZE = 12;
+    private static final int CRC_SIZE = 4;
+    /** Type, transaction id and page id. */
+    private static final int MIN_BODY_SIZE = 3;
+    private static final byte[] NO_PAYLOAD = {};
     private static final AtomicReference<Fault> FAULT_FOR_TEST = new AtomicReference<>();
 
     private final Path walPath;
@@ -24,11 +42,14 @@ public final class WalManager implements AutoCloseable {
     private final FileChannel channel;
     private final Object appendLock = new Object();
     private final Object syncLock = new Object();
-    private final AtomicLong lsnCounter = new AtomicLong(0);
     private volatile long writtenSize;
     private volatile long syncedSize;
     private volatile boolean broken;
+    /** CRC of the record that ends at writtenSize; unused while the log is empty. */
+    private int lastCrc;
+    private boolean isLastCrcKnown = true;
 
+    /** @throws SeonSqlException 0A000 when the file holds something else than a log of the current format */
     public WalManager(Path walPath) {
         this.walPath = walPath;
         if (walPath == null) {
@@ -41,14 +62,35 @@ public final class WalManager implements AutoCloseable {
             if (parent != null && !Files.exists(parent)) {
                 Files.createDirectories(parent);
             }
+            boolean hasHeader = Files.exists(walPath) && hasHeader(walPath);
             this.file = new RandomAccessFile(walPath.toFile(), "rw");
             // channel only for force(): its reads and writes would close the file when the caller is interrupted
             this.channel = file.getChannel();
-            this.writtenSize = file.length();
-            this.syncedSize = this.writtenSize;
+            if (hasHeader) {
+                this.writtenSize = file.length();
+                this.syncedSize = this.writtenSize;
+                this.isLastCrcKnown = false;
+            }
         } catch (IOException e) {
             throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to open WAL file: " + walPath, e);
         }
+    }
+
+    /** @return false when no record was ever completed: the header is written together with the first one */
+    private static boolean hasHeader(Path walPath) throws IOException {
+        byte[] head;
+        try (InputStream in = new FileInputStream(walPath.toFile())) {
+            head = in.readNBytes(HEADER_SIZE);
+        }
+        if (head.length < HEADER_SIZE || Arrays.equals(head, new byte[HEADER_SIZE])) {
+            return false;
+        }
+        ByteBuffer header = ByteBuffer.wrap(head);
+        if (header.getInt() != MAGIC || header.getInt() != CatalogManager.VERSION) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "The WAL " + walPath + " does not have file format "
+                    + CatalogManager.VERSION + ", the only one this version of SeonSQL opens; the file was not changed");
+        }
+        return true;
     }
 
     public boolean isEnabled() {
@@ -60,52 +102,54 @@ public final class WalManager implements AutoCloseable {
         return broken;
     }
 
+    /** Appends one record that is not about a single row. */
+    public long append(long txId, WalRecordType type, int pageId, byte[] payload, boolean sync) {
+        return append(txId, type, pageId, -1, payload, sync);
+    }
+
     /**
-     * Appends one record; a partially written frame is cut off again so later records stay readable.
+     * Appends one record; a partially written one is cut off again so later records stay readable.
      * Supports group commit: appendLock and syncLock are separated so concurrent commits share one fsync.
+     * @return the size of the log up to and including this record, to be passed to syncTo
      * @throws SeonSqlException DATABASE_POISONED when the file could not be repaired or forced
      */
-    public long append(long txId, WalRecordType type, int pageId, byte[] payload, boolean sync) {
-        return appendInternal(txId, type, pageId, payload, sync, null);
-    }
+    public long append(long txId, WalRecordType type, int pageId, int slotId, byte[] payload, boolean sync) {
+        if (channel == null) {
+            return 0;
+        }
+        byte[] data = payload == null ? NO_PAYLOAD : payload;
+        int bodySize = 1 + Varint.size(txId) + Varint.size(pageId + 1L) + (type.hasSlot() ? Varint.size(slotId) : 0) + data.length;
+        // starts with room for the header, which only the first record of the log writes
+        ByteBuffer frame = ByteBuffer.allocate(HEADER_SIZE + Varint.size(bodySize) + CRC_SIZE + bodySize).position(HEADER_SIZE);
+        Varint.write(frame, bodySize);
+        int crcAt = frame.position();
+        frame.putInt(0).put(type.getCode());
+        Varint.write(frame, txId);
+        Varint.write(frame, pageId + 1L);
+        if (type.hasSlot()) {
+            Varint.write(frame, slotId);
+        }
+        frame.put(data);
 
-    /** Appends one record without syncing and returns the WAL end offset covering this record. */
-    public long appendNoSyncAndGetPos(long txId, WalRecordType type, int pageId, byte[] payload) {
-        long[] endPos = new long[1];
-        appendInternal(txId, type, pageId, payload, false, endPos);
-        return endPos[0];
-    }
-
-    private long appendInternal(long txId, WalRecordType type, int pageId, byte[] payload, boolean sync, long[] outEndPos) {
-        long lsn;
         long recordEndPos;
         boolean injectedForceFailure;
         synchronized (appendLock) {
-            lsn = lsnCounter.incrementAndGet();
-            if (channel == null) {
-                if (outEndPos != null) {
-                    outEndPos[0] = 0L;
-                }
-                return lsn;
-            }
             if (broken) {
                 throw brokenError(null);
             }
-            byte[] data = payload == null ? new byte[0] : payload;
-            int bodyLen = FIXED_BODY_HEADER + data.length;
-            ByteBuffer body = ByteBuffer.allocate(bodyLen);
-            body.putLong(lsn);
-            body.putLong(txId);
-            body.put(type.getCode());
-            body.putInt(pageId);
-            body.put(data);
-            byte[] bodyBytes = body.array();
-
-            CRC32 crc = new CRC32();
-            crc.update(bodyBytes);
-            long checksum = crc.getValue();
-
-            byte[] frame = ByteBuffer.allocate(4 + bodyLen + 8).putInt(bodyLen).put(bodyBytes).putLong(checksum).array();
+            if (!isLastCrcKnown) {
+                readRecordsSinceLastCheckpoint();
+            }
+            int start = HEADER_SIZE;
+            int previousCrc = lastCrc;
+            if (writtenSize == 0) {
+                start = 0;
+                previousCrc = ThreadLocalRandom.current().nextInt();
+                frame.putInt(0, MAGIC).putInt(4, CatalogManager.VERSION).putInt(8, previousCrc);
+            }
+            int crc = crcOf(frame.putInt(crcAt, previousCrc).array(), HEADER_SIZE);
+            frame.putInt(crcAt, crc);
+            int length = frame.capacity() - start;
 
             Fault fault = FAULT_FOR_TEST.get();
             if (fault == null || fault.type() != type || !FAULT_FOR_TEST.compareAndSet(fault, null)) {
@@ -115,11 +159,12 @@ public final class WalManager implements AutoCloseable {
             injectedForceFailure = fault != null && fault.kind() == FaultKind.FORCE_FAILURE;
             try {
                 file.seek(writtenSize);
-                file.write(frame, 0, tornWrite ? frame.length / 2 : frame.length);
+                file.write(frame.array(), start, tornWrite ? length / 2 : length);
                 if (tornWrite) {
                     throw new IOException("Injected torn WAL write");
                 }
-                writtenSize += frame.length;
+                writtenSize += length;
+                lastCrc = crc;
                 recordEndPos = writtenSize;
             } catch (IOException e) {
                 try {
@@ -135,13 +180,16 @@ public final class WalManager implements AutoCloseable {
                 throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to write WAL record", e);
             }
         }
-        if (outEndPos != null) {
-            outEndPos[0] = recordEndPos;
-        }
         if (sync) {
             syncToInternal(recordEndPos, injectedForceFailure);
         }
-        return lsn;
+        return recordEndPos;
+    }
+
+    private static int crcOf(byte[] frame, int start) {
+        CRC32 crc = new CRC32();
+        crc.update(frame, start, frame.length - start);
+        return (int) crc.getValue();
     }
 
     /** Forces appended but not yet durable records to disk; no-op when everything is already synced. */
@@ -204,6 +252,7 @@ public final class WalManager implements AutoCloseable {
                 try {
                     file.setLength(syncedSize);
                     writtenSize = syncedSize;
+                    isLastCrcKnown = writtenSize == 0;
                 } catch (IOException e) {
                     throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to truncate WAL", e);
                 }
@@ -220,6 +269,7 @@ public final class WalManager implements AutoCloseable {
         FAULT_FOR_TEST.set(null);
     }
 
+    /** Reads up to the first record that is cut off or damaged; the next append goes there. */
     public List<WalRecord> readRecordsSinceLastCheckpoint() {
         synchronized (appendLock) {
             synchronized (syncLock) {
@@ -229,69 +279,54 @@ public final class WalManager implements AutoCloseable {
     }
 
     private List<WalRecord> readRecordsSinceLastCheckpointLocked() {
-        List<WalRecord> all = new ArrayList<>();
-        if (channel == null) {
-            return all;
+        List<WalRecord> records = new ArrayList<>();
+        if (writtenSize == 0) {
+            return records;
         }
-        try {
-            long fileSize = file.length();
-            long pos = 0;
-            int lastCheckpointIdx = -1;
-            long maxLsn = 0;
-
-            while (pos + 4 <= fileSize) {
-                ByteBuffer lenBuf = ByteBuffer.allocate(4);
-                if (readFully(lenBuf, pos) < 4) {
+        long end = HEADER_SIZE;
+        int crc = 0;
+        // a stream of its own: reading through the channel would close the file when the caller is interrupted
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(walPath.toFile()), 1 << 16))) {
+            in.skipNBytes(HEADER_SIZE - CRC_SIZE);
+            crc = in.readInt();
+            while (end < writtenSize) {
+                long bodySize = Varint.read(in);
+                int lengthSize = Varint.size(bodySize);
+                long left = Math.min(writtenSize - end, Integer.MAX_VALUE) - lengthSize - CRC_SIZE;
+                if (bodySize < MIN_BODY_SIZE || bodySize > left) {
                     break;
                 }
-                lenBuf.flip();
-                int bodyLen = lenBuf.getInt();
-                if (bodyLen < FIXED_BODY_HEADER || pos + 4L + bodyLen + 8L > fileSize) {
+                ByteBuffer frame = ByteBuffer.allocate(lengthSize + CRC_SIZE + (int) bodySize);
+                Varint.write(frame, bodySize);
+                frame.putInt(crc);
+                int storedCrc = in.readInt();
+                in.readFully(frame.array(), frame.position(), (int) bodySize);
+                WalRecordType type = WalRecordType.fromCode(frame.get());
+                if (type == null || crcOf(frame.array(), 0) != storedCrc) {
                     break;
                 }
-                ByteBuffer rest = ByteBuffer.allocate(bodyLen + 8);
-                if (readFully(rest, pos + 4) < bodyLen + 8) {
-                    break;
-                }
-                rest.flip();
-                byte[] bodyBytes = new byte[bodyLen];
-                rest.get(bodyBytes);
-                long storedCrc = rest.getLong();
-
-                CRC32 crc = new CRC32();
-                crc.update(bodyBytes);
-                if (crc.getValue() != storedCrc) {
-                    break;
-                }
-
-                ByteBuffer body = ByteBuffer.wrap(bodyBytes);
-                long lsn = body.getLong();
-                long txId = body.getLong();
-                WalRecordType type = WalRecordType.fromCode(body.get());
-                int pageId = body.getInt();
-                if (type == null) {
-                    break;
-                }
-                byte[] payload = new byte[bodyLen - FIXED_BODY_HEADER];
-                body.get(payload);
-
-                if (lsn > maxLsn) {
-                    maxLsn = lsn;
-                }
-                all.add(new WalRecord(lsn, txId, type, pageId, payload));
+                long txId = Varint.read(frame);
+                int pageId = (int) (Varint.read(frame) - 1);
+                int slotId = type.hasSlot() ? (int) Varint.read(frame) : -1;
                 if (type == WalRecordType.CHECKPOINT) {
-                    lastCheckpointIdx = all.size() - 1;
+                    records.clear();
+                } else {
+                    records.add(new WalRecord(txId, type, pageId, slotId,
+                            Arrays.copyOfRange(frame.array(), frame.position(), frame.limit())));
                 }
-                pos += 4L + bodyLen + 8L;
+                crc = storedCrc;
+                end += frame.capacity();
             }
-            lsnCounter.set(maxLsn);
-            if (lastCheckpointIdx >= 0) {
-                return new ArrayList<>(all.subList(lastCheckpointIdx + 1, all.size()));
-            }
-            return all;
+        } catch (EOFException | IllegalArgumentException e) {
+            // the length itself is cut off or damaged: the log ends before it
         } catch (IOException e) {
             throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to read WAL", e);
         }
+        lastCrc = crc;
+        isLastCrcKnown = true;
+        writtenSize = end;
+        syncedSize = Math.min(syncedSize, end);
+        return records;
     }
 
     public void truncate() {
@@ -308,6 +343,7 @@ public final class WalManager implements AutoCloseable {
                     fsync();
                     writtenSize = 0;
                     syncedSize = 0;
+                    isLastCrcKnown = true;
                 } catch (IOException e) {
                     // file length and the tracked sizes no longer agree, so the next append could leave a hole
                     broken = true;
@@ -315,20 +351,6 @@ public final class WalManager implements AutoCloseable {
                 }
             }
         }
-    }
-
-    private int readFully(ByteBuffer buf, long offset) throws IOException {
-        file.seek(offset);
-        int total = 0;
-        while (buf.hasRemaining()) {
-            int n = file.read(buf.array(), buf.position(), buf.remaining());
-            if (n < 0) {
-                break;
-            }
-            buf.position(buf.position() + n);
-            total += n;
-        }
-        return total;
     }
 
     /** force() lowers a pending interrupt first: an interrupted force closes the channel and with it the WAL file. */

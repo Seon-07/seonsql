@@ -4,12 +4,13 @@ import com.seon.seonsql.catalog.TableMetadata;
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.storage.BufferFrame;
+import com.seon.seonsql.storage.HeapCursor;
 import com.seon.seonsql.storage.RecordId;
-import com.seon.seonsql.storage.TableHeap;
 import com.seon.seonsql.tx.LockManager.RowLockMode;
 import com.seon.seonsql.tx.Transaction;
 import com.seon.seonsql.tx.TransactionManager;
 import com.seon.seonsql.type.RowCodec;
+import com.seon.seonsql.type.RowReader;
 import com.seon.seonsql.type.Value;
 import com.seon.seonsql.wal.WalManager;
 import com.seon.seonsql.wal.WalRecordType;
@@ -159,7 +160,8 @@ class ConcurrentDmlDefectTest {
         exec(db, writer, "UPDATE t SET v = 11 WHERE id = 1");
 
         // when
-        List<TableHeap.HeapRow> scanned = db.getTableHeap("t").scanAll();
+        HeapCursor scanned = db.getTableHeap("t").newCursor(new RowReader());
+        scanned.loadPage(db.getCatalog().getTable("t").lastPageId());
         db.rollback(writer);
         List<String> seen = resolve(db, reader, scanned);
 
@@ -179,10 +181,10 @@ class ConcurrentDmlDefectTest {
         Transaction reader = db.beginTransaction(Connection.TRANSACTION_REPEATABLE_READ);
         exec(db, reader, "SELECT id FROM t");
         Transaction writer = db.beginTransaction();
-        List<TableHeap.HeapRow> scanned = new ArrayList<>();
+        HeapCursor scanned = db.getTableHeap("t").newCursor(new RowReader());
         SeonDatabase.crashHookForTest(point -> {
             if ("restore.begin".equals(point)) {
-                scanned.addAll(db.getTableHeap("t").scanAll());
+                scanned.loadPage(db.getCatalog().getTable("t").lastPageId());
             }
         });
 
@@ -699,12 +701,15 @@ class ConcurrentDmlDefectTest {
         }
     }
 
-    private static List<String> resolve(SeonDatabase db, Transaction reader, List<TableHeap.HeapRow> scanned) {
+    private static List<String> resolve(SeonDatabase db, Transaction reader, HeapCursor scanned) {
         TableMetadata meta = db.getCatalog().getTable("t");
         List<String> seen = new ArrayList<>();
-        for (TableHeap.HeapRow row : db.getVersionStore().resolveVisibleFromScan("t", scanned, reader.getTxSnapshot())) {
-            Value[] values = RowCodec.decode(row.data(), meta.getColumns());
-            seen.add(values[0].asString() + ":" + values[1].asString());
+        boolean[] isHidden = db.getVersionStore().findHidden("t", scanned, reader.getTxSnapshot());
+        for (int i = 0; i < scanned.size(); i++) {
+            if (isHidden == null || !isHidden[i]) {
+                Value[] values = RowCodec.decode(scanned.read(i).standalone(), meta.getColumns());
+                seen.add(values[0].asString() + ":" + values[1].asString());
+            }
         }
         return seen;
     }

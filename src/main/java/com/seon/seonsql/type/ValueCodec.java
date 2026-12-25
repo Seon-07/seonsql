@@ -10,7 +10,7 @@ import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
-/** Network form of a Value: a tag byte and a payload whose integers and lengths are zigzag varints, seven bits a byte, lowest first. */
+/** Network form of a Value: a tag byte and a payload whose integers and lengths are zigzag varints. */
 public final class ValueCodec {
     private static final int NULL_FLAG = 0x80;
     /** On a TIMESTAMP: the nanoseconds after its last microsecond follow. */
@@ -56,15 +56,7 @@ public final class ValueCodec {
     }
 
     private static void writeVarint(DataOutput out, long n) throws IOException {
-        byte[] bytes = new byte[10];
-        int length = 0;
-        long rest = n << 1 ^ n >> 63;
-        while (rest >>> 7 != 0) {
-            bytes[length++] = (byte) (rest | 0x80);
-            rest >>>= 7;
-        }
-        bytes[length++] = (byte) rest;
-        out.write(bytes, 0, length);
+        Varint.write(out, Varint.zigzag(n));
     }
 
     /**
@@ -110,18 +102,12 @@ public final class ValueCodec {
 
     /** @throws SeonSqlException 08P01 for a number outside [min, max], over 64 bits, or not in its shortest form */
     private static long readVarint(ByteBuffer in, long min, long max) {
-        long raw = 0;
-        int shift = 0;
-        byte b;
-        do {
-            b = in.get();
-            if ((shift == 63 && b != 1) || (b == 0 && shift > 0)) {
-                throw malformed(null);
-            }
-            raw |= (long) (b & 0x7F) << shift;
-            shift += 7;
-        } while (b < 0);
-        long n = raw >>> 1 ^ -(raw & 1);
+        long n;
+        try {
+            n = Varint.unzigzag(Varint.read(in));
+        } catch (IllegalArgumentException e) {
+            throw malformed(e);
+        }
         if (n < min || n > max) {
             throw malformed(null);
         }

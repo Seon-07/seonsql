@@ -1,7 +1,5 @@
 package com.seon.seonsql.index;
 
-import com.seon.seonsql.exception.SeonSqlException;
-import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.storage.RecordId;
 import com.seon.seonsql.type.Value;
 import org.junit.jupiter.api.DisplayName;
@@ -19,7 +17,6 @@ import java.util.TreeMap;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -29,9 +26,9 @@ class BPlusTreeTest {
     @Test
     @DisplayName("작은 order 에 무작위 순서로 넣어 분할을 일으켜도 모든 키를 찾는다")
     void insertAndSearchAfterSplits() {
-        BPlusTree tree = new BPlusTree(4, false);
+        KeyedTree tree = new KeyedTree(4, false);
         for (int k : shuffledKeys(KEY_COUNT, 1L)) {
-            tree.insert(key(k), rid(k));
+            tree.insertUnchecked(key(k), rid(k));
         }
 
         assertEquals(KEY_COUNT, tree.size());
@@ -45,9 +42,9 @@ class BPlusTreeTest {
     @Test
     @DisplayName("scanAll 은 리프 연결을 따라 키 오름차순으로 돌려준다")
     void scanAllIsOrdered() {
-        BPlusTree tree = new BPlusTree(4, false);
+        KeyedTree tree = new KeyedTree(4, false);
         for (int k : shuffledKeys(KEY_COUNT, 2L)) {
-            tree.insert(key(k), rid(k));
+            tree.insertUnchecked(key(k), rid(k));
         }
 
         assertEquals(ridsOf(0, KEY_COUNT - 1), tree.scanAll());
@@ -56,10 +53,10 @@ class BPlusTreeTest {
     @Test
     @DisplayName("오름차순 순차 삽입으로 기본 order 에서도 분할이 일어나고 정렬이 유지된다")
     void sequentialInsertWithDefaultOrder() {
-        BPlusTree tree = new BPlusTree(true);
+        KeyedTree tree = new KeyedTree(true);
         int n = 10_000;
         for (int k = 0; k < n; k++) {
-            tree.insert(key(k), rid(k));
+            tree.insertUnchecked(key(k), rid(k));
         }
 
         assertEquals(n, tree.size());
@@ -71,9 +68,9 @@ class BPlusTreeTest {
     @Test
     @DisplayName("rangeScan 은 포함/제외 경계와 열린 경계를 지킨다")
     void rangeScanBounds() {
-        BPlusTree tree = new BPlusTree(4, false);
+        KeyedTree tree = new KeyedTree(4, false);
         for (int k : shuffledKeys(KEY_COUNT, 3L)) {
-            tree.insert(key(k), rid(k));
+            tree.insertUnchecked(key(k), rid(k));
         }
 
         assertEquals(ridsOf(100, 200), tree.rangeScan(key(100), true, key(200), true));
@@ -87,9 +84,9 @@ class BPlusTreeTest {
     @Test
     @DisplayName("키 사이 값으로 범위를 주면 존재하는 키만 낸다")
     void rangeScanWithGaps() {
-        BPlusTree tree = new BPlusTree(4, false);
+        KeyedTree tree = new KeyedTree(4, false);
         for (int k = 0; k < 500; k += 10) {
-            tree.insert(key(k), rid(k));
+            tree.insertUnchecked(key(k), rid(k));
         }
 
         List<RecordId> expected = List.of(rid(50), rid(60), rid(70));
@@ -99,37 +96,36 @@ class BPlusTreeTest {
     @Test
     @DisplayName("비유일 트리는 같은 키에 여러 rid 를 큰 것부터 담고 같은 rid 는 한 번만 센다")
     void nonUniqueDuplicates() {
-        BPlusTree tree = new BPlusTree(4, false);
-        tree.insert(key(7), new RecordId(1, 1));
-        tree.insert(key(7), new RecordId(1, 2));
-        tree.insert(key(7), new RecordId(1, 2));
+        KeyedTree tree = new KeyedTree(4, false);
+        tree.insertUnchecked(key(7), new RecordId(1, 1));
+        tree.insertUnchecked(key(7), new RecordId(1, 2));
+        tree.insertUnchecked(key(7), new RecordId(1, 2));
 
         assertEquals(2, tree.size());
         assertEquals(List.of(new RecordId(1, 2), new RecordId(1, 1)), tree.get(key(7)));
     }
 
     @Test
-    @DisplayName("유일 트리는 중복 키를 UNIQUE_VIOLATION 으로 거부하지만 NULL 키는 허용한다")
+    @DisplayName("유일 트리는 중복 키를 넣지 않고 부딪힌 행을 알려 주지만 NULL 키는 허용한다")
     void uniqueViolation() {
-        BPlusTree tree = new BPlusTree(4, true);
-        tree.insert(key(1), rid(1));
+        KeyedTree tree = new KeyedTree(4, true);
+        tree.insertUnchecked(key(1), rid(1));
 
-        SeonSqlException ex = assertThrows(SeonSqlException.class, () -> tree.insert(key(1), rid(2)));
-        assertEquals(SqlState.UNIQUE_VIOLATION, ex.getSqlState());
+        assertEquals(rid(1), tree.insertUniqueChecking(key(1), rid(2), other -> true));
         assertEquals(1, tree.size());
 
         IndexKey nullKey = new IndexKey(Value.NULL);
-        tree.insert(nullKey, rid(10));
-        tree.insert(nullKey, rid(11));
+        assertNull(tree.insertUniqueChecking(nullKey, rid(10), other -> true));
+        assertNull(tree.insertUniqueChecking(nullKey, rid(11), other -> true));
         assertEquals(3, tree.size());
     }
 
     @Test
     @DisplayName("delete 후 검색과 범위 조회가 남은 키만 낸다")
     void deleteAfterSplits() {
-        BPlusTree tree = new BPlusTree(4, false);
+        KeyedTree tree = new KeyedTree(4, false);
         for (int k : shuffledKeys(KEY_COUNT, 4L)) {
-            tree.insert(key(k), rid(k));
+            tree.insertUnchecked(key(k), rid(k));
         }
 
         for (int k = 0; k < KEY_COUNT; k += 2) {
@@ -152,9 +148,9 @@ class BPlusTreeTest {
     @Test
     @DisplayName("모든 키를 지운 뒤 다시 넣어도 동작한다")
     void deleteAllThenReinsert() {
-        BPlusTree tree = new BPlusTree(4, false);
+        KeyedTree tree = new KeyedTree(4, false);
         for (int k = 0; k < 200; k++) {
-            tree.insert(key(k), rid(k));
+            tree.insertUnchecked(key(k), rid(k));
         }
         for (int k = 0; k < 200; k++) {
             tree.delete(key(k), rid(k));
@@ -163,7 +159,7 @@ class BPlusTreeTest {
         assertTrue(tree.scanAll().isEmpty());
 
         for (int k : shuffledKeys(200, 5L)) {
-            tree.insert(key(k), rid(k));
+            tree.insertUnchecked(key(k), rid(k));
         }
         assertEquals(ridsOf(0, 199), tree.scanAll());
     }
@@ -171,10 +167,10 @@ class BPlusTreeTest {
     @Test
     @DisplayName("복합 키는 앞 컬럼부터 비교한다")
     void compositeKeyOrdering() {
-        BPlusTree tree = new BPlusTree(4, false);
-        tree.insert(new IndexKey(Value.ofInt(2), Value.ofVarchar("a")), rid(3));
-        tree.insert(new IndexKey(Value.ofInt(1), Value.ofVarchar("b")), rid(2));
-        tree.insert(new IndexKey(Value.ofInt(1), Value.ofVarchar("a")), rid(1));
+        KeyedTree tree = new KeyedTree(4, false);
+        tree.insertUnchecked(new IndexKey(Value.ofInt(2), Value.ofVarchar("a")), rid(3));
+        tree.insertUnchecked(new IndexKey(Value.ofInt(1), Value.ofVarchar("b")), rid(2));
+        tree.insertUnchecked(new IndexKey(Value.ofInt(1), Value.ofVarchar("a")), rid(1));
 
         assertEquals(List.of(rid(1), rid(2), rid(3)), tree.scanAll());
         assertEquals(List.of(rid(2)), tree.get(new IndexKey(Value.ofInt(1), Value.ofVarchar("b"))));
@@ -183,9 +179,9 @@ class BPlusTreeTest {
     @Test
     @DisplayName("clear 는 트리를 비운다")
     void clear() {
-        BPlusTree tree = new BPlusTree(4, false);
+        KeyedTree tree = new KeyedTree(4, false);
         for (int k = 0; k < 100; k++) {
-            tree.insert(key(k), rid(k));
+            tree.insertUnchecked(key(k), rid(k));
         }
         tree.clear();
 
@@ -222,7 +218,7 @@ class BPlusTreeTest {
     @Test
     @DisplayName("read 는 앞부분 키 경계를 뒤 컬럼과 상관없이 지킨다")
     void readWithPrefixBounds() {
-        BPlusTree tree = new BPlusTree(8, false);
+        KeyedTree tree = new KeyedTree(8, false);
         for (int a = 0; a < 20; a++) {
             for (int b = 0; b < 20; b++) {
                 tree.insertUnchecked(new IndexKey(Value.ofInt(a), Value.ofInt(b)), new RecordId(a, b));
@@ -242,7 +238,7 @@ class BPlusTreeTest {
     @DisplayName("나눠 읽는 사이 키가 늘고 줄어도 남아 있던 키는 한 번씩만 나온다")
     void readInBatchesWhileKeysChange() {
         for (boolean isDescending : new boolean[]{false, true}) {
-            BPlusTree tree = new BPlusTree(8, false);
+            KeyedTree tree = new KeyedTree(8, false);
             for (int k = 0; k < 2000; k += 2) {
                 tree.insertUnchecked(new IndexKey(Value.ofInt(k)), new RecordId(k, 0));
             }
@@ -277,7 +273,7 @@ class BPlusTreeTest {
     @Test
     @DisplayName("read 는 삭제로 비어 있는 리프를 양쪽 방향 모두 건너뛴다")
     void readSkipsEmptyLeaves() {
-        BPlusTree tree = new BPlusTree(8, false);
+        KeyedTree tree = new KeyedTree(8, false);
         for (int k = 0; k < 1000; k++) {
             tree.insertUnchecked(new IndexKey(Value.ofInt(k)), new RecordId(k, 0));
         }
@@ -293,7 +289,7 @@ class BPlusTreeTest {
     @DisplayName("무작위로 넣고 지운 뒤에도 내용, 항목 수, NULL 유무, 순서가 기준 목록과 같다")
     void matchesModelUnderRandomChanges() {
         for (boolean isUnique : new boolean[]{false, true}) {
-            BPlusTree tree = new BPlusTree(5, isUnique);
+            KeyedTree tree = new KeyedTree(5, isUnique);
             TreeMap<IndexKey, List<RecordId>> model = new TreeMap<>();
             Random random = new Random(11);
             for (int i = 0; i < 30_000; i++) {
@@ -301,21 +297,21 @@ class BPlusTreeTest {
                 boolean isGrowing = i / 3000 % 2 == 0;
                 Value first = random.nextInt(3) == 0 ? Value.NULL : Value.ofInt(random.nextInt(6));
                 IndexKey key = new IndexKey(first, random.nextInt(4) == 0 ? Value.NULL : Value.ofInt(random.nextInt(3)));
-                RecordId rid = new RecordId(random.nextInt(8), random.nextInt(6));
+                RecordId rid = new RecordId(random.nextInt(8), random.nextInt(60));
+                // a row that is in the tree has one key
+                key = tree.rows.getOrDefault(rid, key);
                 List<RecordId> bucket = model.computeIfAbsent(key, k -> new ArrayList<>());
                 if (random.nextInt(4) == 0 == isGrowing) {
                     assertEquals(bucket.remove(rid), tree.delete(key, rid));
                 } else if (!bucket.contains(rid)) {
-                    boolean isDead = random.nextInt(4) == 0;
-                    bucket.add(isDead ? bucket.size() : 0, rid);
-                    if (isDead) {
-                        tree.insertDead(key, rid);
+                    bucket.add(0, rid);
+                    if (random.nextInt(4) == 0) {
+                        tree.insertUnchecked(key, rid);
                     } else {
                         assertNull(tree.insertUniqueChecking(key, rid, other -> false));
                     }
                 } else {
                     tree.insertUnchecked(key, rid);
-                    tree.insertDead(key, rid);
                 }
                 if (!isUnique || key.hasNull()) {
                     bucket.sort(Comparator.reverseOrder());
@@ -344,7 +340,7 @@ class BPlusTreeTest {
     void readInBatchesInsideOneKey() {
         for (IndexKey key : List.of(key(1), new IndexKey(Value.NULL))) {
             for (boolean isDescending : new boolean[]{false, true}) {
-                BPlusTree tree = new BPlusTree(8, key.hasNull());
+                KeyedTree tree = new KeyedTree(8, key.hasNull());
                 for (int i = 0; i < 2000; i += 2) {
                     tree.insertUnchecked(key, rid(i));
                 }
@@ -373,19 +369,18 @@ class BPlusTreeTest {
     }
 
     @Test
-    @DisplayName("유일 키는 새 버전을 앞에, 죽은 버전을 뒤에 두고 나눠 읽어도 한 키를 끊지 않는다")
+    @DisplayName("유일 키는 늦게 온 버전을 앞에 두고, 나눠 읽어도 한 키를 끊지 않는다")
     void uniqueKeyKeepsNewestFirst() {
-        BPlusTree tree = new BPlusTree(4, true);
+        KeyedTree tree = new KeyedTree(4, true);
         List<RecordId> expected = new ArrayList<>();
         for (int k = 0; k < 40; k++) {
             RecordId rid = rid(k * 37 % 40);
             if (k % 4 == 3) {
-                tree.insertDead(key(5), rid);
-                expected.add(rid);
+                tree.insertUnchecked(key(5), rid);
             } else {
                 assertNull(tree.insertUniqueChecking(key(5), rid, other -> false));
-                expected.add(0, rid);
             }
+            expected.add(0, rid);
             tree.insertUnchecked(key(k < 20 ? k - 30 : k), rid(100 + k));
         }
         assertEquals(expected, tree.get(key(5)));
@@ -412,19 +407,20 @@ class BPlusTreeTest {
     @DisplayName("유일 키의 지난 버전이 앞 리프에만 남아 있어도 같은 키를 다시 넣지 못함")
     void uniqueKeyLeftInTheLeafBefore() {
         for (int deleted = 0; deleted <= 12; deleted++) {
-            BPlusTree tree = new BPlusTree(4, true);
+            KeyedTree tree = new KeyedTree(4, true);
             for (int i = 0; i < 12; i++) {
-                tree.insertDead(key(1), rid(i));
+                tree.insertUnchecked(key(1), rid(11 - i));
             }
             tree.insertUnchecked(key(5), rid(50));
             for (int i = 0; i < deleted; i++) {
                 assertTrue(tree.delete(key(1), rid(11 - i)));
             }
+            assertEquals(deleted < 12, tree.containsKey(key(1)));
             if (deleted < 12) {
-                assertThrows(SeonSqlException.class, () -> tree.insert(key(1), rid(99)));
+                assertEquals(rid(0), tree.insertUniqueChecking(key(1), rid(99), other -> true));
                 assertEquals(13 - deleted, tree.size());
             } else {
-                tree.insert(key(1), rid(99));
+                assertNull(tree.insertUniqueChecking(key(1), rid(99), other -> true));
                 assertEquals(List.of(rid(99)), tree.get(key(1)));
             }
         }
@@ -434,9 +430,9 @@ class BPlusTreeTest {
     @DisplayName("한 키에 행이 아주 많아도 넣기와 지우기가 행 수의 제곱으로 느려지지 않는다")
     void manyRowsOfOneKey() {
         int n = 300_000;
-        BPlusTree tree = new BPlusTree(false);
-        tree.insertUnchecked(key(0), rid(0));
-        tree.insertUnchecked(key(2), rid(0));
+        KeyedTree tree = new KeyedTree(false);
+        tree.insertUnchecked(key(0), rid(n));
+        tree.insertUnchecked(key(2), rid(n + 1));
         // takes about a second; with a list per key, or with the emptied leaves left in place, it takes minutes
         assertTimeoutPreemptively(Duration.ofSeconds(20), () -> {
             for (int i = 0; i < n; i++) {
@@ -453,7 +449,7 @@ class BPlusTreeTest {
         assertEquals(2, tree.size());
     }
 
-    private static List<RecordId> readAll(BPlusTree tree, BPlusTree.KeyRange range, boolean isDescending, int enough) {
+    private static List<RecordId> readAll(KeyedTree tree, BPlusTree.KeyRange range, boolean isDescending, int enough) {
         List<RecordId> rids = new ArrayList<>();
         BPlusTree.Batch batch = tree.read(range, null, isDescending, enough);
         rids.addAll(batch.rids());

@@ -1,10 +1,20 @@
 package com.seon.seonsql.storage;
 
+import com.seon.seonsql.catalog.ColumnDefinition;
+import com.seon.seonsql.support.RandomRows;
+import com.seon.seonsql.type.DataType;
+import com.seon.seonsql.type.RowCodec;
+import com.seon.seonsql.type.RowReader;
+import com.seon.seonsql.type.Value;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -15,11 +25,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class SlottedPageTest {
     private static final int PAGE_SIZE = DiskManager.PAGE_SIZE;
 
+    private static final List<ColumnDefinition> COLUMNS = List.of(RandomRows.column(DataType.INT, 0), RandomRows.column(DataType.VARCHAR, 0));
+    private static final PageTemplate TEMPLATE = PageTemplate.create(row(1, "ORD-2026-0001"), COLUMNS, PageTemplate.EMPTY, List.of());
+
     private SlottedPage page;
 
     @BeforeEach
     void setUp() {
-        page = SlottedPage.init(new byte[PAGE_SIZE]);
+        page = SlottedPage.init(new byte[PAGE_SIZE], PageTemplate.EMPTY);
     }
 
     @Test
@@ -29,7 +42,7 @@ class SlottedPageTest {
         assertEquals(0, page.getSlotCount());
         assertEquals(SlottedPage.HEADER_SIZE, page.getFreeStart());
         assertEquals(PAGE_SIZE, page.getFreeEnd());
-        assertEquals(-1, page.getNextPageId());
+        assertEquals(0, page.readTemplate().bytes().length);
         assertEquals(0, page.getLiveRowCount());
     }
 
@@ -76,7 +89,7 @@ class SlottedPageTest {
     void insertFailsWhenFull() {
         int inserted = fillWith100ByteRecords();
 
-        // (4096 - 20) / (100 + 4) = 39
+        // (4096 - 10) / (100 + 3) = 39
         assertEquals(39, inserted);
         assertEquals(-1, page.insertInline(record(100, 'z')));
         assertEquals(39, page.getSlotCount());
@@ -172,15 +185,123 @@ class SlottedPageTest {
     @DisplayName("기존 바이트 배열로 감싸면 헤더와 레코드를 그대로 읽는다")
     void wrapExistingBytes() {
         byte[] raw = new byte[PAGE_SIZE];
-        SlottedPage first = SlottedPage.init(raw);
+        SlottedPage first = SlottedPage.init(raw, TEMPLATE);
         first.insertInline(record(30, 'q'));
-        first.setNextPageId(7);
 
         SlottedPage reopened = new SlottedPage(raw.clone());
 
         assertEquals(1, reopened.getSlotCount());
-        assertEquals(7, reopened.getNextPageId());
+        assertArrayEquals(TEMPLATE.bytes(), reopened.readTemplate().bytes());
         assertArrayEquals(record(30, 'q'), reopened.readInline(0));
+    }
+
+    @Test
+    @DisplayName("The template lies between header and slots, stays as it was and packs the rows of the page")
+    void templateSharesWhatRowsHaveInCommon() {
+        // given
+        SlottedPage packed = SlottedPage.init(new byte[PAGE_SIZE], TEMPLATE);
+        assertTrue(TEMPLATE.bytes().length > 0, "precondition: rows of these columns share something");
+        assertEquals(SlottedPage.HEADER_SIZE + TEMPLATE.bytes().length, packed.getFreeStart());
+
+        // when
+        int rows = 0;
+        while (packed.insertInline(packed.readTemplate().toPage(row(rows, "ORD-2026-" + (1000 + rows)))) >= 0) {
+            rows++;
+        }
+        for (int slot = 0; slot < rows; slot += 3) {
+            packed.deleteSlot(slot);
+        }
+        packed.compact();
+
+        // then
+        int plainRows = (PAGE_SIZE - SlottedPage.HEADER_SIZE) / (row(100, "ORD-2026-1000").length + SlottedPage.SLOT_SIZE);
+        assertTrue(rows > plainRows * 1.5, rows + " rows, " + plainRows + " without a template");
+        assertArrayEquals(TEMPLATE.bytes(), packed.readTemplate().bytes());
+        RowReader reader = new RowReader();
+        packed.readTemplate(reader);
+        for (int slot = 0; slot < rows; slot++) {
+            assertEquals(slot % 3 != 0, packed.isSlotAlive(slot));
+            if (slot % 3 != 0) {
+                packed.readRow(slot, reader);
+                assertArrayEquals(row(slot, "ORD-2026-" + (1000 + slot)), reader.standalone(), "slot " + slot);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Rows of one byte fill exactly the slots a page can have")
+    void mostSlots() {
+        for (int slot = 0; slot < SlottedPage.MAX_SLOTS; slot++) {
+            assertEquals(slot, page.insertInline(new byte[] {(byte) slot}));
+        }
+        assertEquals(-1, page.insertInline(new byte[] {1}));
+        assertEquals(SlottedPage.MAX_SLOTS, page.getLiveRowCount());
+        assertArrayEquals(new byte[] {(byte) 1000}, page.readInline(1000));
+        assertFalse(page.putInlineAtSlot(SlottedPage.MAX_SLOTS, new byte[] {1}));
+    }
+
+    @Test
+    @DisplayName("Random inserts, updates and deletes keep every payload and every number the page reports")
+    void randomChangesMatchModel() {
+        Random random = new Random(20261225);
+        for (int round = 0; round < 60; round++) {
+            PageTemplate template = round % 2 == 0 ? PageTemplate.EMPTY : TEMPLATE;
+            page = SlottedPage.init(new byte[PAGE_SIZE], template);
+            int start = SlottedPage.HEADER_SIZE + template.bytes().length;
+            int longest = new int[] {4, 60, 900, SlottedPage.MAX_INLINE_SIZE}[round / 2 % 4];
+            TreeMap<Integer, byte[]> model = new TreeMap<>();
+            int slots = 0;
+            for (int step = 0; step < 1500; step++) {
+                int slot = random.nextInt(slots + 1);
+                boolean isAlive = model.containsKey(slot);
+                int kind = random.nextInt(7);
+                boolean isPointer = kind == 0 || kind == 1;
+                byte[] payload = new byte[isPointer ? SlottedPage.OVERFLOW_POINTER_SIZE : 1 + random.nextInt(longest)];
+                random.nextBytes(payload);
+                ByteBuffer pointer = ByteBuffer.wrap(payload);
+                int live = model.values().stream().mapToInt(bytes -> bytes.length).sum();
+                int lowest = 0;
+                while (model.containsKey(lowest)) {
+                    lowest++;
+                }
+                if (kind >= 5) {
+                    assertEquals(isAlive, page.deleteSlot(slot));
+                    model.remove(slot);
+                } else if (kind == 0 || kind >= 3) {
+                    int room = PAGE_SIZE - start - 3 * Math.max(slots, lowest + 1) - live;
+                    boolean isFitting = payload.length <= room;
+                    assertEquals(room, page.getInsertableBytes());
+                    assertEquals(isFitting, page.canInsert(payload.length));
+                    assertEquals(lowest, page.peekNextSlotId());
+                    int given = isPointer ? page.insertOverflowPointer(pointer.getInt(), pointer.getInt()) : page.insertInline(payload);
+                    assertEquals(isFitting ? lowest : -1, given);
+                    if (isFitting) {
+                        model.put(lowest, payload);
+                        slots = Math.max(slots, lowest + 1);
+                    }
+                } else {
+                    boolean isFitting = isAlive && payload.length <= PAGE_SIZE - start - 3 * slots - live + model.get(slot).length;
+                    assertEquals(isFitting, isPointer
+                            ? page.updateOverflowPointer(slot, pointer.getInt(), pointer.getInt()) : page.updateInline(slot, payload));
+                    if (isFitting) {
+                        model.put(slot, payload);
+                    }
+                }
+                assertEquals(slots, page.getSlotCount());
+                assertEquals(model.size(), page.getLiveRowCount());
+            }
+            for (int slot = 0; slot < slots; slot++) {
+                byte[] expected = model.get(slot);
+                assertEquals(expected != null, page.isSlotAlive(slot));
+                if (expected != null && page.isOverflowSlot(slot)) {
+                    ByteBuffer pointer = ByteBuffer.wrap(expected);
+                    assertArrayEquals(new int[] {pointer.getInt(), pointer.getInt()}, page.readOverflowPointer(slot));
+                } else {
+                    assertArrayEquals(expected, page.readInline(slot));
+                }
+            }
+            assertArrayEquals(template.bytes(), page.readTemplate().bytes());
+        }
     }
 
     private int fillWith100ByteRecords() {
@@ -193,6 +314,10 @@ class SlottedPageTest {
             assertEquals(count, slot);
             count++;
         }
+    }
+
+    private static byte[] row(int id, String text) {
+        return RowCodec.encode(new Value[] {Value.ofInt(id), Value.ofVarchar(text)}, COLUMNS);
     }
 
     private static byte[] record(int length, char fill) {

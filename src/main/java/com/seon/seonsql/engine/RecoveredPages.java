@@ -4,6 +4,7 @@ import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.storage.DiskManager;
 import com.seon.seonsql.storage.OverflowPage;
+import com.seon.seonsql.storage.PageTemplate;
 import com.seon.seonsql.storage.SlottedPage;
 
 import java.util.ArrayList;
@@ -35,20 +36,27 @@ final class RecoveredPages {
         pages.put(pageId, new PageState(image));
     }
 
-    /** Keeps the rows of an existing data page; any other content becomes an empty data page. */
-    void ensureDataPage(int pageId) {
-        PageState state = load(pageId);
-        if (!state.isDataPage()) {
-            byte[] fresh = new byte[DiskManager.PAGE_SIZE];
-            SlottedPage.init(fresh);
-            state = new PageState(fresh);
-        }
-        pages.put(pageId, state);
+    /**
+     * Starts a page from the log alone, whatever is on the disk: its first write may have been cut off halfway.
+     * @implNote loses no row: page numbers are not used twice, and the log is emptied only after all pages were written
+     */
+    void initPage(int pageId, byte[] template) {
+        pages.put(pageId, emptyDataPage(PageTemplate.read(template, 0, template.length)));
     }
 
     void putRow(int pageId, int slotId, byte[] rowBytes) {
-        ensureDataPage(pageId);
-        pages.get(pageId).rows.put(slotId, rowBytes);
+        PageState state = load(pageId);
+        if (!state.isDataPage()) {
+            state = emptyDataPage(PageTemplate.EMPTY);
+        }
+        state.rows.put(slotId, rowBytes);
+        pages.put(pageId, state);
+    }
+
+    private static PageState emptyDataPage(PageTemplate template) {
+        byte[] image = new byte[DiskManager.PAGE_SIZE];
+        SlottedPage.init(image, template);
+        return new PageState(image);
     }
 
     /** Does nothing on a page that holds no rows, such as an overflow page. */
@@ -61,7 +69,7 @@ final class RecoveredPages {
     }
 
     /**
-     * Turns every page into its final bytes without writing anything; leaves out a page of no table that does not fit.
+     * Turns every page into its final bytes without writing anything; leaves out a page of no table that cannot be built.
      * @param isTablePage whether a table of the recovered catalog has the page
      * @throws SeonSqlException when the final rows of a table page do not fit into it
      */
@@ -74,57 +82,65 @@ final class RecoveredPages {
             if (state.rows.isEmpty()) {
                 continue;
             }
-            String misfit = null;
             List<OverflowRow> pageOverflowRows = new ArrayList<>();
             int overflowEnd = nextOverflowPageId;
-            SlottedPage old = new SlottedPage(state.image);
-            byte[] image = new byte[DiskManager.PAGE_SIZE];
-            SlottedPage page = SlottedPage.init(image);
-            page.setNextPageId(old.getNextPageId());
-            page.setLsn(old.getLsn());
-            int slotCount = Math.max(old.getSlotCount(), state.rows.lastKey() + 1);
-            for (int slotId = 0; slotId < slotCount && misfit == null; slotId++) {
-                byte[] inline = null;
-                int[] pointer = null;
-                if (state.rows.containsKey(slotId)) {
-                    inline = state.rows.get(slotId);
-                    if (inline != null && inline.length > SlottedPage.MAX_INLINE_SIZE) {
-                        OverflowRow row = new OverflowRow(overflowEnd, inline);
-                        pageOverflowRows.add(row);
-                        overflowEnd += row.chunkCount();
-                        pointer = new int[] {row.firstPageId(), inline.length};
-                    }
-                } else if (old.isSlotAlive(slotId)) {
-                    if (old.isOverflowSlot(slotId)) {
-                        pointer = old.readOverflowPointer(slotId);
-                    } else {
-                        inline = old.readInline(slotId);
+            try {
+                // before the loop over all slots: a damaged number could be huge
+                for (int slotId : new int[] {state.rows.firstKey(), state.rows.lastKey()}) {
+                    if (slotId < 0 || slotId >= SlottedPage.MAX_SLOTS) {
+                        throw new SeonSqlException(SqlState.INTERNAL_ERROR, "no page has a slot " + slotId);
                     }
                 }
-                if (inline == null && pointer == null) {
-                    continue;
+                SlottedPage old = new SlottedPage(state.image);
+                PageTemplate template = old.readTemplate();
+                byte[] image = new byte[DiskManager.PAGE_SIZE];
+                SlottedPage page = SlottedPage.init(image, template);
+                int slotCount = Math.max(old.getSlotCount(), state.rows.lastKey() + 1);
+                for (int slotId = 0; slotId < slotCount; slotId++) {
+                    byte[] packed = null;
+                    int[] pointer = null;
+                    if (state.rows.containsKey(slotId)) {
+                        byte[] row = state.rows.get(slotId);
+                        if (row != null && row.length > SlottedPage.MAX_INLINE_SIZE) {
+                            OverflowRow overflow = new OverflowRow(overflowEnd, row);
+                            pageOverflowRows.add(overflow);
+                            overflowEnd += overflow.chunkCount();
+                            pointer = new int[] {overflow.firstPageId(), row.length};
+                        } else if (row != null) {
+                            packed = template.toPage(row);
+                        }
+                    } else if (old.isSlotAlive(slotId)) {
+                        if (old.isOverflowSlot(slotId)) {
+                            pointer = old.readOverflowPointer(slotId);
+                        } else {
+                            packed = old.readInline(slotId);
+                        }
+                    }
+                    if (packed == null && pointer == null) {
+                        continue;
+                    }
+                    boolean isPlaced = pointer != null
+                            ? page.putOverflowPointerAtSlot(slotId, pointer[0], pointer[1])
+                            : page.putInlineAtSlot(slotId, packed);
+                    if (!isPlaced) {
+                        int needed = pointer != null ? SlottedPage.OVERFLOW_POINTER_SIZE : packed.length;
+                        int left = page.getContiguousFreeSpace() - (slotId + 1 - page.getSlotCount()) * SlottedPage.SLOT_SIZE;
+                        throw new SeonSqlException(SqlState.INTERNAL_ERROR, "slot " + slotId + " needs " + needed
+                                + " bytes but only " + Math.max(0, left) + " are left");
+                    }
                 }
-                boolean isPlaced = pointer != null
-                        ? page.putOverflowPointerAtSlot(slotId, pointer[0], pointer[1])
-                        : page.putInlineAtSlot(slotId, inline);
-                if (!isPlaced) {
-                    int needed = pointer != null ? SlottedPage.OVERFLOW_POINTER_SIZE : inline.length;
-                    int left = DiskManager.PAGE_SIZE - SlottedPage.HEADER_SIZE - (slotId + 1) * SlottedPage.SLOT_SIZE
-                            - page.getTotalLivePayloadBytes();
-                    misfit = "Cannot recover page " + entry.getKey() + " from the WAL: slot " + slotId + " needs " + needed
-                            + " bytes but only " + Math.max(0, left) + " are left; the database files were not changed";
-                }
-            }
-            if (misfit == null) {
                 entry.setValue(new PageState(image));
-                overflowRows.addAll(pageOverflowRows);
-                nextOverflowPageId = overflowEnd;
-            } else if (isTablePage.test(entry.getKey())) {
-                throw new SeonSqlException(SqlState.INTERNAL_ERROR, misfit);
-            } else {
+            } catch (SeonSqlException e) {
+                if (isTablePage.test(entry.getKey())) {
+                    throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Cannot recover page " + entry.getKey()
+                            + " from the WAL: " + e.getMessage() + "; the database files were not changed", e);
+                }
                 // nobody reads it, and its log can be incomplete: ALTER TABLE logs the pages it adds only when it commits
                 remaining.remove();
+                continue;
             }
+            overflowRows.addAll(pageOverflowRows);
+            nextOverflowPageId = overflowEnd;
         }
     }
 

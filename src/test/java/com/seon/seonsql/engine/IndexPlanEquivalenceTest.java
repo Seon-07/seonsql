@@ -263,25 +263,25 @@ class IndexPlanEquivalenceTest {
     @Test
     @DisplayName("여러 페이지를 읽어도 WHERE 는 행마다 한 번만, 한 행의 SET 은 다음 행의 WHERE 보다 먼저 평가된다")
     void whereRunsOncePerRow() throws SQLException {
-        createPair(900, 20);
+        createPair(2400, 20);
         assertTrue(db.getCatalog().getTable("pt").pageCount() > 5);
         execute(conn, "CREATE SEQUENCE ws");
-        String where = " WHERE NEXT VALUE FOR ws > 0 AND id IN (3, 450, 899)";
-        assertEquals(List.of("3", "450", "899"), rows(conn, "SELECT id FROM pt" + where));
-        assertEquals(List.of("901"), rows(conn, "SELECT NEXT VALUE FOR ws"));
+        String where = " WHERE NEXT VALUE FOR ws > 0 AND id IN (3, 1200, 2399)";
+        assertEquals(List.of("3", "1200", "2399"), rows(conn, "SELECT id FROM pt" + where));
+        assertEquals(List.of("2401"), rows(conn, "SELECT NEXT VALUE FOR ws"));
         assertEquals(List.of("3"), rows(conn, "SELECT COUNT(*) FROM pt" + where));
-        assertEquals(List.of("1802"), rows(conn, "SELECT NEXT VALUE FOR ws"));
-        assertEquals(List.of("3", "450", "899"), rows(conn, "SELECT id FROM pt" + where + " FOR UPDATE"));
-        assertEquals(List.of("2703"), rows(conn, "SELECT NEXT VALUE FOR ws"));
-        assertEquals(List.of("3", "450", "899"), rows(conn, "SELECT id FROM it" + where));
-        assertEquals(List.of("2707"), rows(conn, "SELECT NEXT VALUE FOR ws"));
+        assertEquals(List.of("4802"), rows(conn, "SELECT NEXT VALUE FOR ws"));
+        assertEquals(List.of("3", "1200", "2399"), rows(conn, "SELECT id FROM pt" + where + " FOR UPDATE"));
+        assertEquals(List.of("7203"), rows(conn, "SELECT NEXT VALUE FOR ws"));
+        assertEquals(List.of("3", "1200", "2399"), rows(conn, "SELECT id FROM it" + where));
+        assertEquals(List.of("7207"), rows(conn, "SELECT NEXT VALUE FOR ws"));
         execute(conn, "DELETE FROM pt" + where);
-        assertEquals(List.of("3608"), rows(conn, "SELECT NEXT VALUE FOR ws"));
-        assertEquals(List.of("897"), rows(conn, "SELECT COUNT(*) FROM pt"));
+        assertEquals(List.of("9608"), rows(conn, "SELECT NEXT VALUE FOR ws"));
+        assertEquals(List.of("2397"), rows(conn, "SELECT COUNT(*) FROM pt"));
 
         execute(conn, "CREATE SEQUENCE us");
         execute(conn, "UPDATE pt SET n = NEXT VALUE FOR us WHERE NEXT VALUE FOR us > 0");
-        assertEquals(List.of("897:2:1794"), rows(conn, "SELECT COUNT(DISTINCT n), MIN(n), MAX(n) FROM pt"));
+        assertEquals(List.of("2397:2:4794"), rows(conn, "SELECT COUNT(DISTINCT n), MIN(n), MAX(n) FROM pt"));
 
         String update = "UPDATE pt SET a = CASE WHEN id = 5 THEN NULL ELSE 1 END WHERE 10 / (id - ?) < 100";
         params = List.of(700);
@@ -353,9 +353,10 @@ class IndexPlanEquivalenceTest {
         execute(conn, "CREATE TABLE un (id INT PRIMARY KEY, x INT, y INT)");
         execute(conn, "CREATE UNIQUE INDEX ux_x ON un (x)");
         execute(conn, "CREATE UNIQUE INDEX ux_yid ON un (y, id)");
-        for (int id = 0; id < 400; id++) {
-            execute(conn, "INSERT INTO un VALUES (" + id + ", " + (id % 3 == 0 ? id * 7 % 400 : "NULL") + ", " + id % 4 + ")");
+        for (int id = 0; id < 1200; id++) {
+            execute(conn, "INSERT INTO un VALUES (" + id + ", " + (id % 3 == 0 ? id * 7 % 1200 : "NULL") + ", " + id % 4 + ")");
         }
+        assertTrue(db.getCatalog().getTable("un").pageCount() > 1);
         for (String sort : List.of("ORDER BY x", "ORDER BY x DESC", "ORDER BY x NULLS LAST", "ORDER BY y", "ORDER BY y DESC",
                 "WHERE y = 1 ORDER BY id DESC", "WHERE x > 5 ORDER BY x", "WHERE id > 9 ORDER BY x")) {
             assertPagesComplete("un " + sort, 0);

@@ -3,7 +3,6 @@ package com.seon.seonsql.engine;
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.storage.RecordId;
-import com.seon.seonsql.tx.LockManager.RowLockKey;
 import com.seon.seonsql.tx.LockManager.RowLockMode;
 import com.seon.seonsql.tx.Transaction;
 import org.junit.jupiter.api.AfterEach;
@@ -367,7 +366,7 @@ class AlterTableDefectTest {
             RecordId last = pkRid(db, "t", 2);
             RecordId next = new RecordId(last.pageId(), last.slotId() + 1);
             Transaction holder = db.beginTransaction();
-            db.getLockManager().acquireRowLock(holder.getTxId(), "t", next, RowLockMode.EXCLUSIVE);
+            long held = db.getLockManager().acquireRowLock(holder.getTxId(), "t", next, RowLockMode.EXCLUSIVE);
             Transaction tx = db.beginTransaction();
             AtomicReference<Thread> thread = new AtomicReference<>();
             Future<SqlState> outcome = pool.submit(() -> {
@@ -384,7 +383,7 @@ class AlterTableDefectTest {
             // when
             thread.get().interrupt();
             SqlState failure = outcome.get(5, TimeUnit.SECONDS);
-            db.getLockManager().releaseRowLocks(holder.getTxId(), List.of(RowLockKey.of("t", next)));
+            db.getLockManager().releaseRowLock(holder.getTxId(), held);
             db.rollback(holder);
             if ("commit".equals(end)) {
                 db.commit(tx);

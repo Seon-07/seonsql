@@ -36,6 +36,8 @@ final class ErrorFreeCheck {
                 }
                 yield evaluator.isOuterReference(ref, layout) ? constantType(ref) : null;
             }
+            case Expr.BoundColumn c when c.slot() < 0 -> constantType(c);
+            case Expr.BoundColumn c -> c.slot() < slotLimit ? layout.getSlots().get(c.slot()).type() : null;
             case Expr.Unary u when "NOT".equalsIgnoreCase(u.op()) -> booleanIf(isCondition(u.expr()));
             case Expr.Unary u -> u.expr() instanceof Expr.Literal || u.expr() instanceof Expr.Parameter ? constantType(u) : null;
             case Expr.CastExpr c -> c.expr() instanceof Expr.Literal || c.expr() instanceof Expr.Parameter ? constantType(c) : null;

@@ -1,107 +1,115 @@
 package com.seon.seonsql.storage;
 
+import com.seon.seonsql.type.RowReader;
+
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
+/**
+ * Header, template, slots, room, rows. A slot is 12 bits of position and 12 bits of length: 0 while it is free,
+ * and with the length 0xFFF for a pointer to an overflow chain.
+ */
 public final class SlottedPage {
-    public static final byte TYPE_DATA = 1;
-    public static final int HEADER_SIZE = 20;
-    public static final int SLOT_SIZE = 4;
-    public static final int OVERFLOW_MARKER = -1;
+    public static final byte TYPE_DATA = 3;
+    public static final int HEADER_SIZE = 10;
+    public static final int SLOT_SIZE = 3;
     public static final int OVERFLOW_POINTER_SIZE = 8;
     public static final int MAX_INLINE_SIZE = 3800;
+    /** A slot is added only while every other one holds a row of at least one byte. */
+    public static final int MAX_SLOTS = (DiskManager.PAGE_SIZE - HEADER_SIZE) / (SLOT_SIZE + 1);
+
+    private static final int SLOT_COUNT_AT = 2;
+    private static final int FREE_END_AT = 4;
+    private static final int TEMPLATE_LENGTH_AT = 6;
+    private static final int FREE_SLOTS_AT = 8;
+    private static final int OVERFLOW_LENGTH = 0xFFF;
 
     private final byte[] data;
-    private final ByteBuffer buf;
 
     public SlottedPage(byte[] data) {
         this.data = data;
-        this.buf = ByteBuffer.wrap(data);
     }
 
-    public static SlottedPage init(byte[] data) {
+    public static SlottedPage init(byte[] data, PageTemplate template) {
+        byte[] bytes = template.bytes();
         Arrays.fill(data, (byte) 0);
+        data[0] = TYPE_DATA;
+        System.arraycopy(bytes, 0, data, HEADER_SIZE, bytes.length);
         SlottedPage page = new SlottedPage(data);
-        page.setPageType(TYPE_DATA);
-        page.setSlotCount(0);
-        page.setFreeStart(HEADER_SIZE);
-        page.setFreeEnd(DiskManager.PAGE_SIZE);
-        page.setNextPageId(-1);
-        page.setLsn(0L);
+        page.setShort(FREE_END_AT, DiskManager.PAGE_SIZE);
+        page.setShort(TEMPLATE_LENGTH_AT, bytes.length);
         return page;
+    }
+
+    private int getShort(int at) {
+        return (data[at] & 0xFF) << 8 | data[at + 1] & 0xFF;
+    }
+
+    private void setShort(int at, int value) {
+        data[at] = (byte) (value >> 8);
+        data[at + 1] = (byte) value;
     }
 
     public byte getPageType() {
         return data[0];
     }
 
-    public void setPageType(byte type) {
-        data[0] = type;
+    /** Never changes after init, so whoever has read it once may keep it for as long as the page exists. */
+    public PageTemplate readTemplate() {
+        return PageTemplate.read(data, HEADER_SIZE, getShort(TEMPLATE_LENGTH_AT));
     }
 
     public int getSlotCount() {
-        return Short.toUnsignedInt(buf.getShort(2));
+        return getShort(SLOT_COUNT_AT);
     }
 
-    public void setSlotCount(int count) {
-        buf.putShort(2, (short) count);
+    public int getLiveRowCount() {
+        return getSlotCount() - getShort(FREE_SLOTS_AT);
     }
 
+    /** @return the position after the last slot */
     public int getFreeStart() {
-        return Short.toUnsignedInt(buf.getShort(4));
+        return slotAt(getSlotCount());
     }
 
-    public void setFreeStart(int freeStart) {
-        buf.putShort(4, (short) freeStart);
-    }
-
+    /** @return the position of the first row */
     public int getFreeEnd() {
-        return Short.toUnsignedInt(buf.getShort(6));
+        return getShort(FREE_END_AT);
     }
 
-    public void setFreeEnd(int freeEnd) {
-        buf.putShort(6, (short) freeEnd);
+    private int slotAt(int slotId) {
+        return HEADER_SIZE + getShort(TEMPLATE_LENGTH_AT) + slotId * SLOT_SIZE;
     }
 
-    public int getNextPageId() {
-        return buf.getInt(8);
+    private int getSlot(int slotId) {
+        int at = slotAt(slotId);
+        return (data[at] & 0xFF) << 16 | (data[at + 1] & 0xFF) << 8 | data[at + 2] & 0xFF;
     }
 
-    public void setNextPageId(int nextPageId) {
-        buf.putInt(8, nextPageId);
-    }
-
-    public long getLsn() {
-        return buf.getLong(12);
-    }
-
-    public void setLsn(long lsn) {
-        buf.putLong(12, lsn);
+    private void setSlot(int slotId, int slot) {
+        int freed = (slot == 0 ? 1 : 0) - (getSlot(slotId) == 0 ? 1 : 0);
+        setShort(FREE_SLOTS_AT, getShort(FREE_SLOTS_AT) + freed);
+        int at = slotAt(slotId);
+        data[at] = (byte) (slot >> 16);
+        data[at + 1] = (byte) (slot >> 8);
+        data[at + 2] = (byte) slot;
     }
 
     public int getSlotOffset(int slotId) {
-        return Short.toUnsignedInt(buf.getShort(HEADER_SIZE + slotId * SLOT_SIZE));
+        return getSlot(slotId) >> 12;
     }
 
-    public int getSlotLength(int slotId) {
-        return buf.getShort(HEADER_SIZE + slotId * SLOT_SIZE + 2);
-    }
-
-    private void setSlot(int slotId, int offset, int length) {
-        int pos = HEADER_SIZE + slotId * SLOT_SIZE;
-        buf.putShort(pos, (short) offset);
-        buf.putShort(pos + 2, (short) length);
+    private static int payloadLength(int slot) {
+        int length = slot & OVERFLOW_LENGTH;
+        return length == OVERFLOW_LENGTH ? OVERFLOW_POINTER_SIZE : length;
     }
 
     public boolean isSlotAlive(int slotId) {
-        if (slotId < 0 || slotId >= getSlotCount()) {
-            return false;
-        }
-        return getSlotLength(slotId) != 0;
+        return slotId >= 0 && slotId < getSlotCount() && getSlot(slotId) != 0;
     }
 
     public boolean isOverflowSlot(int slotId) {
-        return getSlotLength(slotId) == OVERFLOW_MARKER;
+        return (getSlot(slotId) & OVERFLOW_LENGTH) == OVERFLOW_LENGTH;
     }
 
     public int getContiguousFreeSpace() {
@@ -112,255 +120,165 @@ public final class SlottedPage {
         int slotCount = getSlotCount();
         int live = 0;
         for (int i = 0; i < slotCount; i++) {
-            int len = getSlotLength(i);
-            if (len > 0) {
-                live += len;
-            } else if (len == OVERFLOW_MARKER) {
-                live += OVERFLOW_POINTER_SIZE;
-            }
+            live += payloadLength(getSlot(i));
         }
         return live;
     }
 
-    public int insertInline(byte[] record) {
-        return insertPayload(record, record.length);
-    }
-
-    public int insertOverflowPointer(int firstOverflowPageId, int totalLength) {
-        byte[] ptr = new byte[OVERFLOW_POINTER_SIZE];
-        ByteBuffer pbuf = ByteBuffer.wrap(ptr);
-        pbuf.putInt(firstOverflowPageId);
-        pbuf.putInt(totalLength);
-        return insertPayload(ptr, OVERFLOW_MARKER);
-    }
-
     /** @return true when a payload of this length fits, after a compaction if needed; never changes the page */
     public boolean canInsert(int payloadLength) {
-        int slotOverhead = findReusableSlot() == -1 ? SLOT_SIZE : 0;
-        if (getContiguousFreeSpace() >= payloadLength + slotOverhead) {
-            return true;
-        }
-        return getInsertableBytes() >= payloadLength;
+        int slotOverhead = getShort(FREE_SLOTS_AT) == 0 ? SLOT_SIZE : 0;
+        return getContiguousFreeSpace() >= payloadLength + slotOverhead || getInsertableBytes() >= payloadLength;
     }
 
     /** @return length of the longest payload canInsert accepts; negative when not even a new slot fits */
     public int getInsertableBytes() {
-        int slotOverhead = findReusableSlot() == -1 ? SLOT_SIZE : 0;
-        return DiskManager.PAGE_SIZE - (HEADER_SIZE + getSlotCount() * SLOT_SIZE + slotOverhead) - getTotalLivePayloadBytes();
-    }
-
-    private int findReusableSlot() {
-        int slotCount = getSlotCount();
-        for (int i = 0; i < slotCount; i++) {
-            if (getSlotLength(i) == 0) {
-                return i;
-            }
-        }
-        return -1;
+        int slotOverhead = getShort(FREE_SLOTS_AT) == 0 ? SLOT_SIZE : 0;
+        return DiskManager.PAGE_SIZE - getFreeStart() - slotOverhead - getTotalLivePayloadBytes();
     }
 
     /** @return the slot index that the next insert would assign on this page, without modifying the page */
     public int peekNextSlotId() {
-        int reusable = findReusableSlot();
-        return reusable != -1 ? reusable : getSlotCount();
-    }
-
-    /** Places an inline record at an exact slot index (used by logical WAL recovery and undo). */
-    public boolean putInlineAtSlot(int slotId, byte[] record) {
-        return putPayloadAtSlot(slotId, record, record.length);
-    }
-
-    /** Places an overflow pointer at an exact slot index (used by logical WAL recovery and undo). */
-    public boolean putOverflowPointerAtSlot(int slotId, int firstOverflowPageId, int totalLength) {
-        byte[] ptr = new byte[OVERFLOW_POINTER_SIZE];
-        ByteBuffer pbuf = ByteBuffer.wrap(ptr);
-        pbuf.putInt(firstOverflowPageId);
-        pbuf.putInt(totalLength);
-        return putPayloadAtSlot(slotId, ptr, OVERFLOW_MARKER);
-    }
-
-    private boolean putPayloadAtSlot(int slotId, byte[] payload, int storedLengthField) {
-        if (slotId < 0) {
-            return false;
-        }
-        int oldSlotCount = getSlotCount();
-        int newSlotCount = Math.max(oldSlotCount, slotId + 1);
-        int extraSlotBytes = (newSlotCount - oldSlotCount) * SLOT_SIZE;
-        int oldLen = slotId < oldSlotCount ? getSlotLength(slotId) : 0;
-        int actualOldLen = oldLen == OVERFLOW_MARKER ? OVERFLOW_POINTER_SIZE : Math.max(0, oldLen);
-
-        int liveWithoutThis = getTotalLivePayloadBytes() - actualOldLen;
-        int available = DiskManager.PAGE_SIZE - (HEADER_SIZE + newSlotCount * SLOT_SIZE) - liveWithoutThis;
-        if (available < payload.length) {
-            return false;
-        }
-        if (slotId < oldSlotCount && oldLen != 0) {
-            setSlot(slotId, 0, 0);
-        }
-        if (getContiguousFreeSpace() < payload.length + extraSlotBytes) {
-            compact();
-        }
-        if (newSlotCount > oldSlotCount) {
-            for (int i = oldSlotCount; i < newSlotCount; i++) {
-                setSlot(i, 0, 0);
-            }
-            setSlotCount(newSlotCount);
-            setFreeStart(HEADER_SIZE + newSlotCount * SLOT_SIZE);
-        }
-        int freeEnd = getFreeEnd() - payload.length;
-        System.arraycopy(payload, 0, data, freeEnd, payload.length);
-        setFreeEnd(freeEnd);
-        setSlot(slotId, freeEnd, storedLengthField);
-        return true;
-    }
-
-    private int insertPayload(byte[] payload, int storedLengthField) {
-        if (!canInsert(payload.length)) {
-            return -1;
-        }
         int slotCount = getSlotCount();
-        int reusableSlot = findReusableSlot();
-        if (getContiguousFreeSpace() < payload.length + (reusableSlot == -1 ? SLOT_SIZE : 0)) {
-            compact();
+        if (getShort(FREE_SLOTS_AT) > 0) {
+            for (int i = 0; i < slotCount; i++) {
+                if (getSlot(i) == 0) {
+                    return i;
+                }
+            }
         }
-        int freeEnd = getFreeEnd() - payload.length;
-        System.arraycopy(payload, 0, data, freeEnd, payload.length);
-        setFreeEnd(freeEnd);
-        int targetSlot;
-        if (reusableSlot != -1) {
-            targetSlot = reusableSlot;
-        } else {
-            targetSlot = slotCount;
-            setSlotCount(slotCount + 1);
-            setFreeStart(HEADER_SIZE + (slotCount + 1) * SLOT_SIZE);
-        }
-        setSlot(targetSlot, freeEnd, storedLengthField);
-        return targetSlot;
+        return slotCount;
     }
 
-    public byte[] readInline(int slotId) {
-        int len = getSlotLength(slotId);
-        if (len <= 0) {
-            return null;
-        }
-        int offset = getSlotOffset(slotId);
-        byte[] result = new byte[len];
-        System.arraycopy(data, offset, result, 0, len);
-        return result;
+    /** @return the slot of the payload, or -1 when it does not fit */
+    public int insertInline(byte[] payload) {
+        int slotId = peekNextSlotId();
+        return put(slotId, payload, payload.length) ? slotId : -1;
     }
 
-    public int[] readOverflowPointer(int slotId) {
-        int offset = getSlotOffset(slotId);
-        return new int[]{buf.getInt(offset), buf.getInt(offset + 4)};
+    /** @return the slot of the pointer, or -1 when it does not fit */
+    public int insertOverflowPointer(int firstOverflowPageId, int totalLength) {
+        int slotId = peekNextSlotId();
+        return putOverflowPointerAtSlot(slotId, firstOverflowPageId, totalLength) ? slotId : -1;
     }
 
-    public boolean updateInline(int slotId, byte[] newRecord) {
-        if (!isSlotAlive(slotId)) {
-            return false;
-        }
-        int oldLen = getSlotLength(slotId);
-        int actualOldLen = oldLen == OVERFLOW_MARKER ? OVERFLOW_POINTER_SIZE : oldLen;
-        if (newRecord.length <= actualOldLen) {
-            int offset = getSlotOffset(slotId);
-            System.arraycopy(newRecord, 0, data, offset, newRecord.length);
-            setSlot(slotId, offset, newRecord.length);
-            return true;
-        }
-        if (getContiguousFreeSpace() >= newRecord.length) {
-            int newOffset = getFreeEnd() - newRecord.length;
-            System.arraycopy(newRecord, 0, data, newOffset, newRecord.length);
-            setFreeEnd(newOffset);
-            setSlot(slotId, newOffset, newRecord.length);
-            return true;
-        }
-        int liveWithoutThis = getTotalLivePayloadBytes() - actualOldLen;
-        int available = DiskManager.PAGE_SIZE - getFreeStart() - liveWithoutThis;
-        if (available < newRecord.length) {
-            return false;
-        }
-        setSlot(slotId, 0, 0);
-        compact();
-        int newOffset = getFreeEnd() - newRecord.length;
-        System.arraycopy(newRecord, 0, data, newOffset, newRecord.length);
-        setFreeEnd(newOffset);
-        setSlot(slotId, newOffset, newRecord.length);
-        return true;
+    /** Fills an exact slot, adding those before it that are missing; used by recovery. */
+    public boolean putInlineAtSlot(int slotId, byte[] payload) {
+        return put(slotId, payload, payload.length);
+    }
+
+    /** Fills an exact slot, adding those before it that are missing; used by recovery. */
+    public boolean putOverflowPointerAtSlot(int slotId, int firstOverflowPageId, int totalLength) {
+        byte[] pointer = ByteBuffer.allocate(OVERFLOW_POINTER_SIZE).putInt(firstOverflowPageId).putInt(totalLength).array();
+        return put(slotId, pointer, OVERFLOW_LENGTH);
+    }
+
+    public boolean updateInline(int slotId, byte[] payload) {
+        return isSlotAlive(slotId) && put(slotId, payload, payload.length);
     }
 
     public boolean updateOverflowPointer(int slotId, int firstOverflowPageId, int totalLength) {
-        byte[] ptr = new byte[OVERFLOW_POINTER_SIZE];
-        ByteBuffer pbuf = ByteBuffer.wrap(ptr);
-        pbuf.putInt(firstOverflowPageId);
-        pbuf.putInt(totalLength);
-        if (!isSlotAlive(slotId)) {
-            return false;
+        return isSlotAlive(slotId) && putOverflowPointerAtSlot(slotId, firstOverflowPageId, totalLength);
+    }
+
+    /** @return false, with the page unchanged, when the payload does not fit instead of what the slot holds */
+    private boolean put(int slotId, byte[] payload, int storedLength) {
+        int slotCount = getSlotCount();
+        int slot = slotId < slotCount ? getSlot(slotId) : 0;
+        int offset = slot >> 12;
+        if (slot == 0 || payload.length > payloadLength(slot)) {
+            int newSlots = Math.max(0, slotId + 1 - slotCount);
+            int needed = payload.length + newSlots * SLOT_SIZE;
+            if (getContiguousFreeSpace() < needed) {
+                int live = getTotalLivePayloadBytes() - payloadLength(slot);
+                if (DiskManager.PAGE_SIZE - getFreeStart() - live < needed) {
+                    return false;
+                }
+                if (slot != 0) {
+                    setSlot(slotId, 0);
+                }
+                compact();
+            }
+            Arrays.fill(data, slotAt(slotCount), slotAt(slotCount + newSlots), (byte) 0);
+            setShort(SLOT_COUNT_AT, slotCount + newSlots);
+            setShort(FREE_SLOTS_AT, getShort(FREE_SLOTS_AT) + newSlots);
+            offset = getFreeEnd() - payload.length;
+            setShort(FREE_END_AT, offset);
         }
-        int oldLen = getSlotLength(slotId);
-        int actualOldLen = oldLen == OVERFLOW_MARKER ? OVERFLOW_POINTER_SIZE : oldLen;
-        if (OVERFLOW_POINTER_SIZE <= actualOldLen) {
-            int offset = getSlotOffset(slotId);
-            System.arraycopy(ptr, 0, data, offset, OVERFLOW_POINTER_SIZE);
-            setSlot(slotId, offset, OVERFLOW_MARKER);
-            return true;
-        }
-        if (getContiguousFreeSpace() >= OVERFLOW_POINTER_SIZE) {
-            int newOffset = getFreeEnd() - OVERFLOW_POINTER_SIZE;
-            System.arraycopy(ptr, 0, data, newOffset, OVERFLOW_POINTER_SIZE);
-            setFreeEnd(newOffset);
-            setSlot(slotId, newOffset, OVERFLOW_MARKER);
-            return true;
-        }
-        int liveWithoutThis = getTotalLivePayloadBytes() - actualOldLen;
-        int available = DiskManager.PAGE_SIZE - getFreeStart() - liveWithoutThis;
-        if (available < OVERFLOW_POINTER_SIZE) {
-            return false;
-        }
-        setSlot(slotId, 0, 0);
-        compact();
-        int newOffset = getFreeEnd() - OVERFLOW_POINTER_SIZE;
-        System.arraycopy(ptr, 0, data, newOffset, OVERFLOW_POINTER_SIZE);
-        setFreeEnd(newOffset);
-        setSlot(slotId, newOffset, OVERFLOW_MARKER);
+        System.arraycopy(payload, 0, data, offset, payload.length);
+        setSlot(slotId, offset << 12 | storedLength);
         return true;
+    }
+
+    /** @return the bytes as stored, to be read with the template of the page; null for a free or an overflow slot */
+    public byte[] readInline(int slotId) {
+        int slot = getSlot(slotId);
+        int length = slot & OVERFLOW_LENGTH;
+        if (slot == 0 || length == OVERFLOW_LENGTH) {
+            return null;
+        }
+        byte[] payload = new byte[length];
+        System.arraycopy(data, slot >> 12, payload, 0, length);
+        return payload;
+    }
+
+    /** Prepares a reader for the rows of this page, whose bytes must not change while it reads them. */
+    public void readTemplate(RowReader reader) {
+        reader.template(data, HEADER_SIZE, getShort(TEMPLATE_LENGTH_AT));
+    }
+
+    /** Sends a reader with the template of this page to the row of an inline slot. */
+    public void readRow(int slotId, RowReader reader) {
+        int slot = getSlot(slotId);
+        reader.row(data, slot >> 12, slot & OVERFLOW_LENGTH);
+    }
+
+    public int[] readOverflowPointer(int slotId) {
+        return readOverflowPointer(data, getSlotOffset(slotId));
+    }
+
+    static int[] readOverflowPointer(byte[] bytes, int at) {
+        ByteBuffer pointer = ByteBuffer.wrap(bytes, at, OVERFLOW_POINTER_SIZE);
+        return new int[]{pointer.getInt(), pointer.getInt()};
+    }
+
+    int getTemplateLength() {
+        return getShort(TEMPLATE_LENGTH_AT);
+    }
+
+    int getPayloadLength(int slotId) {
+        return payloadLength(getSlot(slotId));
+    }
+
+    /** Copies the template and behind it the payload of a slot to the start of an array that has room for both. */
+    void copyRow(int slotId, byte[] into) {
+        System.arraycopy(data, HEADER_SIZE, into, 0, getTemplateLength());
+        System.arraycopy(data, getSlotOffset(slotId), into, getTemplateLength(), getPayloadLength(slotId));
     }
 
     public boolean deleteSlot(int slotId) {
         if (!isSlotAlive(slotId)) {
             return false;
         }
-        setSlot(slotId, 0, 0);
+        setSlot(slotId, 0);
         return true;
     }
 
+    /** Moves the rows together at the end of the page without changing a byte of them. */
     public void compact() {
         int slotCount = getSlotCount();
-        byte[] temp = new byte[DiskManager.PAGE_SIZE];
-        int writePos = DiskManager.PAGE_SIZE;
+        byte[] old = data.clone();
+        int end = DiskManager.PAGE_SIZE;
         for (int i = 0; i < slotCount; i++) {
-            int len = getSlotLength(i);
-            if (len == 0) {
-                continue;
-            }
-            int byteLen = len == OVERFLOW_MARKER ? OVERFLOW_POINTER_SIZE : len;
-            int oldOffset = getSlotOffset(i);
-            writePos -= byteLen;
-            System.arraycopy(data, oldOffset, temp, writePos, byteLen);
-            setSlot(i, writePos, len);
-        }
-        int freeStart = getFreeStart();
-        Arrays.fill(data, freeStart, writePos, (byte) 0);
-        System.arraycopy(temp, writePos, data, writePos, DiskManager.PAGE_SIZE - writePos);
-        setFreeEnd(writePos);
-    }
-
-    public int getLiveRowCount() {
-        int count = 0;
-        int slotCount = getSlotCount();
-        for (int i = 0; i < slotCount; i++) {
-            if (getSlotLength(i) != 0) {
-                count++;
+            int slot = getSlot(i);
+            if (slot != 0) {
+                int length = payloadLength(slot);
+                end -= length;
+                System.arraycopy(old, slot >> 12, data, end, length);
+                setSlot(i, end << 12 | slot & OVERFLOW_LENGTH);
             }
         }
-        return count;
+        Arrays.fill(data, getFreeStart(), end, (byte) 0);
+        setShort(FREE_END_AT, end);
     }
 }

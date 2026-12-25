@@ -118,7 +118,7 @@ public final class TransactionManager {
         }
     }
 
-    /** Drops committed markers strictly below horizon; safe once GC has cleaned versions below horizon. */
+    /** Drops committed markers strictly below horizon: these have all ended, and a rolled back one leaves no version. */
     public void pruneCommittedBefore(long horizon) {
         synchronized (lock) {
             if (horizon <= prunedHorizon) {

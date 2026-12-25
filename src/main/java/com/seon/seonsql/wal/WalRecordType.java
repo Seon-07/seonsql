@@ -11,7 +11,6 @@ public enum WalRecordType {
     SEQUENCE_ADVANCE(8),
     PAGE_INIT(9),
     ROW_INSERT(10),
-    ROW_UPDATE(11),
     ROW_DELETE(12),
     TABLE_ADD_PAGE(13),
     AUTO_INC_ADVANCE(14);
@@ -24,6 +23,11 @@ public enum WalRecordType {
 
     public byte getCode() {
         return code;
+    }
+
+    /** @return true when the record is about one row and so names its slot */
+    boolean hasSlot() {
+        return this == ROW_INSERT || this == ROW_DELETE;
     }
 
     public static WalRecordType fromCode(byte code) {

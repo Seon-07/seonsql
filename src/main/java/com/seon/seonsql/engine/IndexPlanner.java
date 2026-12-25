@@ -55,7 +55,7 @@ final class IndexPlanner {
         int countUpTo(int limit) {
             int found = 0;
             for (KeyRange range : ranges) {
-                found += tree.read(range, null, false, limit - found + 1).rids().size();
+                found += tree.countUpTo(range, limit - found);
                 if (found > limit) {
                     return limit + 1;
                 }

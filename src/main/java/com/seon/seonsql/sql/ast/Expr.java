@@ -10,6 +10,7 @@ public sealed interface Expr permits
         Expr.DefaultExpr,
         Expr.Parameter,
         Expr.ColumnRef,
+        Expr.BoundColumn,
         Expr.Binary,
         Expr.Unary,
         Expr.IsNull,
@@ -37,6 +38,14 @@ public sealed interface Expr permits
     record ColumnRef(String qualifier, String columnName) implements Expr {
     }
 
+    /**
+     * A column whose name is looked up already; only in expressions made for evaluation.
+     * @param slot place in the row, or -1 for a column of an enclosing query
+     */
+    record BoundColumn(ColumnRef ref, int slot) implements Expr {
+    }
+
+    /** @param op in upper case */
     record Binary(String op, Expr left, Expr right) implements Expr {
     }
 
@@ -67,6 +76,7 @@ public sealed interface Expr permits
     record Like(Expr expr, Expr pattern, Expr escape, boolean negated, boolean caseInsensitive) implements Expr {
     }
 
+    /** @param name in upper case */
     record FunctionCall(String name, List<Expr> args, boolean distinct, boolean star) implements Expr {
     }
 

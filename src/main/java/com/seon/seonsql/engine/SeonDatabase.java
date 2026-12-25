@@ -9,6 +9,7 @@ import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.index.BPlusTree;
 import com.seon.seonsql.index.IndexKey;
+import com.seon.seonsql.index.TreeLoader;
 import com.seon.seonsql.sql.ast.Statement.LockWait;
 import com.seon.seonsql.storage.BufferFrame;
 import com.seon.seonsql.storage.BufferPoolManager;
@@ -23,12 +24,10 @@ import com.seon.seonsql.storage.SlottedPage;
 import com.seon.seonsql.storage.TableHeap;
 import com.seon.seonsql.tx.LockManager;
 import com.seon.seonsql.tx.LockManager.LockHandle;
-import com.seon.seonsql.tx.LockManager.RowLockKey;
 import com.seon.seonsql.tx.LockManager.RowLockMode;
 import com.seon.seonsql.tx.MvccVersionStore;
-import com.seon.seonsql.tx.MvccVersionStore.DeadVersion;
 import com.seon.seonsql.tx.MvccVersionStore.VersionNode;
-import com.seon.seonsql.tx.RowUndo;
+import com.seon.seonsql.tx.RowChanges;
 import com.seon.seonsql.tx.Savepoint;
 import com.seon.seonsql.tx.Savepoint.PageImage;
 import com.seon.seonsql.tx.Savepoint.TableMark;
@@ -36,9 +35,10 @@ import com.seon.seonsql.tx.Savepoint.VersionImage;
 import com.seon.seonsql.tx.Snapshot;
 import com.seon.seonsql.tx.Transaction;
 import com.seon.seonsql.tx.TransactionManager;
-import com.seon.seonsql.tx.UndoEntry;
 import com.seon.seonsql.type.RowCodec;
+import com.seon.seonsql.type.RowReader;
 import com.seon.seonsql.type.Value;
+import com.seon.seonsql.type.Varint;
 import com.seon.seonsql.wal.WalManager;
 import com.seon.seonsql.wal.WalRecord;
 import com.seon.seonsql.wal.WalRecordType;
@@ -52,6 +52,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
@@ -68,7 +69,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
-import java.util.function.LongPredicate;
 import java.util.function.UnaryOperator;
 
 public final class SeonDatabase implements AutoCloseable {
@@ -110,11 +110,6 @@ public final class SeonDatabase implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean gcRunning = new AtomicBoolean(false);
     private final Object gcLock = new Object();
-    private final List<RetiredTombstone> retiredTombstones = new ArrayList<>();
-    private final Set<VersionNode> retiredHeads = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-
-    private record RetiredTombstone(String tableKey, RecordId rid, VersionNode head, long retiredAtTxId) {
-    }
 
     private record PauseMark(long commits, long walBytes) {
     }
@@ -236,7 +231,7 @@ public final class SeonDatabase implements AutoCloseable {
         // Pass 1: ensure newly allocated data pages exist and are initialized before UNDO/REDO
         for (WalRecord r : records) {
             if (r.type() == WalRecordType.PAGE_INIT && r.pageId() >= 0) {
-                pages.ensureDataPage(r.pageId());
+                pages.initPage(r.pageId(), r.payload());
             }
         }
         // Pass 2: UNDO (strictly backwards) of uncommitted page images and rows
@@ -248,59 +243,35 @@ public final class SeonDatabase implements AutoCloseable {
             if (r.type() == WalRecordType.PAGE_BEFORE && r.payload().length == DiskManager.PAGE_SIZE) {
                 pages.replacePage(r.pageId(), r.payload());
             } else if (r.type() == WalRecordType.ROW_INSERT) {
-                RowRecordPayload p = decodeSingleRowPayload(r.payload());
-                if (p != null) {
-                    pages.deleteRow(r.pageId(), p.slotId());
-                }
+                pages.deleteRow(r.pageId(), r.slotId());
             } else if (r.type() == WalRecordType.ROW_DELETE) {
-                RowRecordPayload p = decodeSingleRowPayload(r.payload());
-                if (p != null) {
-                    pages.putRow(r.pageId(), p.slotId(), p.bytes());
-                }
-            } else if (r.type() == WalRecordType.ROW_UPDATE) {
-                UpdateRecordPayload p = decodeUpdatePayload(r.payload());
-                if (p != null) {
-                    pages.putRow(r.pageId(), p.slotId(), p.oldBytes());
-                }
+                pages.putRow(r.pageId(), r.slotId(), r.payload());
             }
         }
         // Pass 3: REDO (forwards) for committed physical & logical records
         byte[] latestCatalog = null;
-        long latestCatalogLsn = 0L;
-        for (WalRecord r : records) {
+        int latestCatalogIdx = -1;
+        for (int i = 0; i < records.size(); i++) {
+            WalRecord r = records.get(i);
             if (!committed.contains(r.txId())) {
                 continue;
             }
             if (r.type() == WalRecordType.PAGE_AFTER && r.payload().length == DiskManager.PAGE_SIZE) {
                 pages.replacePage(r.pageId(), r.payload());
             } else if (r.type() == WalRecordType.ROW_INSERT && r.pageId() >= 0) {
-                RowRecordPayload p = decodeSingleRowPayload(r.payload());
-                if (p != null) {
-                    pages.putRow(r.pageId(), p.slotId(), p.bytes());
-                }
+                pages.putRow(r.pageId(), r.slotId(), r.payload());
             } else if (r.type() == WalRecordType.ROW_DELETE && pages.exists(r.pageId())) {
-                RowRecordPayload p = decodeSingleRowPayload(r.payload());
-                if (p != null) {
-                    pages.deleteRow(r.pageId(), p.slotId());
-                }
-            } else if (r.type() == WalRecordType.ROW_UPDATE && r.pageId() >= 0) {
-                UpdateRecordPayload p = decodeUpdatePayload(r.payload());
-                if (p != null) {
-                    pages.putRow(r.pageId(), p.slotId(), p.newBytes());
-                }
+                pages.deleteRow(r.pageId(), r.slotId());
             } else if (r.type() == WalRecordType.CATALOG_SNAPSHOT && r.payload().length > 0) {
                 latestCatalog = r.payload();
-                latestCatalogLsn = r.lsn();
+                latestCatalogIdx = i;
             }
         }
         List<WalRecord> tableAddPages = new ArrayList<>();
         List<WalRecord> autoIncAdvances = new ArrayList<>();
         List<WalRecord> seqAdvances = new ArrayList<>();
         Set<Long> undoneDdl = new HashSet<>();
-        for (WalRecord r : records) {
-            if (r.lsn() <= latestCatalogLsn) {
-                continue;
-            }
+        for (WalRecord r : records.subList(latestCatalogIdx + 1, records.size())) {
             if (r.type() == WalRecordType.TABLE_ADD_PAGE) {
                 tableAddPages.add(r);
             } else if (r.type() == WalRecordType.BEGIN && !committed.contains(r.txId())) {
@@ -334,123 +305,41 @@ public final class SeonDatabase implements AutoCloseable {
         return new RecoveryResult(true, recoveredCatalog, autoIncAdvances, seqAdvances);
     }
 
-    private record RowRecordPayload(int slotId, byte[] bytes) {
-    }
-
-    private record UpdateRecordPayload(int slotId, byte[] oldBytes, byte[] newBytes) {
-    }
-
-    private static byte[] encodeSingleRowPayload(int slotId, byte[] bytes) {
-        byte[] data = bytes == null ? new byte[0] : bytes;
-        return ByteBuffer.allocate(8 + data.length).putInt(slotId).putInt(data.length).put(data).array();
-    }
-
-    private static RowRecordPayload decodeSingleRowPayload(byte[] payload) {
-        if (payload == null || payload.length < 8) {
-            return null;
+    /** Payload of a record about something that is found by its name. */
+    private static byte[] encodeNumbersAndName(String name, long... numbers) {
+        byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
+        int size = nameBytes.length;
+        for (long number : numbers) {
+            size += Varint.size(Varint.zigzag(number));
         }
-        ByteBuffer buf = ByteBuffer.wrap(payload);
-        int slotId = buf.getInt();
-        int len = buf.getInt();
-        if (len < 0 || 8 + len > payload.length) {
-            return null;
+        ByteBuffer payload = ByteBuffer.allocate(size);
+        for (long number : numbers) {
+            Varint.write(payload, Varint.zigzag(number));
         }
-        byte[] bytes = new byte[len];
-        buf.get(bytes);
-        return new RowRecordPayload(slotId, bytes);
-    }
-
-    private static UpdateRecordPayload decodeUpdatePayload(byte[] payload) {
-        if (payload == null || payload.length < 12) {
-            return null;
-        }
-        ByteBuffer buf = ByteBuffer.wrap(payload);
-        int slotId = buf.getInt();
-        int oldLen = buf.getInt();
-        if (oldLen < 0 || 12 + oldLen > payload.length) {
-            return null;
-        }
-        byte[] oldBytes = new byte[oldLen];
-        buf.get(oldBytes);
-        int newLen = buf.getInt();
-        if (newLen < 0 || 12 + oldLen + newLen > payload.length) {
-            return null;
-        }
-        byte[] newBytes = new byte[newLen];
-        buf.get(newBytes);
-        return new UpdateRecordPayload(slotId, oldBytes, newBytes);
-    }
-
-    private static byte[] encodeTableAddPage(String tableName) {
-        byte[] nameBytes = tableName.getBytes(StandardCharsets.UTF_8);
-        return ByteBuffer.allocate(4 + nameBytes.length).putInt(nameBytes.length).put(nameBytes).array();
+        return payload.put(nameBytes).array();
     }
 
     private static void replayTableAddPage(CatalogManager catalog, int pageId, byte[] payload) {
-        if (payload == null || payload.length < 4 || pageId < 0) {
-            return;
-        }
-        ByteBuffer buf = ByteBuffer.wrap(payload);
-        int len = buf.getInt();
-        if (len <= 0 || 4 + len > payload.length) {
-            return;
-        }
-        byte[] nameBytes = new byte[len];
-        buf.get(nameBytes);
-        String name = new String(nameBytes, StandardCharsets.UTF_8);
-        if (catalog.hasTable(name)) {
+        String name = new String(payload, StandardCharsets.UTF_8);
+        if (pageId >= 0 && catalog.hasTable(name)) {
             catalog.getTable(name).addPageId(pageId);
         }
     }
 
-    private static byte[] encodeAutoIncAdvance(String tableName, long counter) {
-        byte[] nameBytes = tableName.getBytes(StandardCharsets.UTF_8);
-        return ByteBuffer.allocate(4 + nameBytes.length + 8).putInt(nameBytes.length).put(nameBytes).putLong(counter).array();
-    }
-
     private void replayAutoIncAdvance(byte[] payload) {
-        if (payload == null || payload.length < 12) {
-            return;
-        }
-        ByteBuffer buf = ByteBuffer.wrap(payload);
-        int len = buf.getInt();
-        if (len <= 0 || 4 + len + 8 > payload.length) {
-            return;
-        }
-        byte[] nameBytes = new byte[len];
-        buf.get(nameBytes);
-        String name = new String(nameBytes, StandardCharsets.UTF_8);
-        long counter = buf.getLong();
+        ByteBuffer in = ByteBuffer.wrap(payload);
+        long counter = Varint.unzigzag(Varint.read(in));
+        String name = StandardCharsets.UTF_8.decode(in).toString();
         if (catalog.hasTable(name)) {
             catalog.getTable(name).advanceAutoIncrement(counter);
         }
     }
 
-    private static byte[] encodeSequenceAdvance(String sequenceName, long newNextValue, long incrementBy) {
-        byte[] nameBytes = sequenceName.getBytes(StandardCharsets.UTF_8);
-        return ByteBuffer.allocate(4 + nameBytes.length + 16)
-                .putInt(nameBytes.length)
-                .put(nameBytes)
-                .putLong(newNextValue)
-                .putLong(incrementBy)
-                .array();
-    }
-
     private void replaySequenceAdvance(byte[] payload) {
-        if (payload == null || payload.length < 20) {
-            return;
-        }
-        ByteBuffer buf = ByteBuffer.wrap(payload);
-        int nameLen = buf.getInt();
-        if (nameLen <= 0 || 4 + nameLen + 16 > payload.length) {
-            return;
-        }
-        byte[] nameBytes = new byte[nameLen];
-        buf.get(nameBytes);
-        String name = new String(nameBytes, StandardCharsets.UTF_8);
-        long newNextValue = buf.getLong();
-        long incrementBy = buf.getLong();
-        catalog.replaySequenceAdvance(name, newNextValue, incrementBy);
+        ByteBuffer in = ByteBuffer.wrap(payload);
+        long newNextValue = Varint.unzigzag(Varint.read(in));
+        long incrementBy = Varint.unzigzag(Varint.read(in));
+        catalog.replaySequenceAdvance(StandardCharsets.UTF_8.decode(in).toString(), newNextValue, incrementBy);
     }
 
     private static void closeQuietly(WalManager wal, DiskManager disk, DatabaseFileLock fileLock, Throwable cause) {
@@ -563,32 +452,49 @@ public final class SeonDatabase implements AutoCloseable {
     }
 
     private Map<String, BPlusTree> buildTrees(TableMetadata meta, List<IndexDefinition> defs) {
-        Map<String, BPlusTree> idxMap = new ConcurrentHashMap<>();
-        for (IndexDefinition def : defs) {
-            idxMap.put(def.getName().toLowerCase(), new BPlusTree(def.isUnique()));
+        RowKeyReader[] keys = new RowKeyReader[defs.size()];
+        TreeLoader[] loaders = new TreeLoader[keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = keyReader(meta, defs.get(i));
+            loaders[i] = new TreeLoader(new BPlusTree(defs.get(i).isUnique(), keys[i]));
         }
-        Map<RecordId, byte[]> deadRows = new LinkedHashMap<>();
-        for (TableHeap.HeapRow hr : getTableHeap(meta.getTableName()).scanAll(true)) {
-            VersionNode head = versionStore.getHead(meta.getTableName(), hr.rid());
-            if (head != null && head.deleted()) {
-                deadRows.put(hr.rid(), MvccVersionStore.findLastNonNullBytes(head));
-                continue;
-            }
-            Value[] values = RowCodec.decode(hr.data(), meta.getColumns());
-            for (IndexDefinition def : defs) {
-                IndexKey key = extractIndexKey(meta, def, values);
-                idxMap.get(def.getName().toLowerCase()).insert(key, hr.rid());
-            }
-        }
-        // older snapshots still look these up, and an undone delete needs its entry back
-        deadRows.forEach((rid, rowBytes) -> {
-            Value[] values = RowCodec.decode(rowBytes, meta.getColumns());
-            for (IndexDefinition def : defs) {
-                IndexKey key = extractIndexKey(meta, def, values);
-                idxMap.get(def.getName().toLowerCase()).insertDead(key, rid);
+        int[] columns = Arrays.stream(keys).flatMapToInt(key -> Arrays.stream(key.positions())).distinct().toArray();
+        RowReader reader = new RowReader(meta.getColumns());
+        Map<RecordId, IndexKey[]> deadKeys = new LinkedHashMap<>();
+        getTableHeap(meta.getTableName()).rescan(reader, columns, page -> {
+            for (int row = 0; row < page.size(); row++) {
+                RecordId rid = page.rid(row);
+                VersionNode head = versionStore.getHead(meta.getTableName(), rid);
+                page.read(row);
+                if (head != null && head.deleted()) {
+                    deadKeys.put(rid, Arrays.stream(keys).map(key -> key.keyOf(reader)).toArray(IndexKey[]::new));
+                    continue;
+                }
+                for (int i = 0; i < keys.length; i++) {
+                    loaders[i].add(keys[i].keyOf(reader), rid);
+                }
             }
         });
+        // older snapshots still look these up, and an undone delete needs its entry back
+        deadKeys.forEach((rid, own) -> {
+            for (int i = 0; i < own.length; i++) {
+                loaders[i].addDead(own[i], rid);
+            }
+        });
+        Map<String, BPlusTree> idxMap = new ConcurrentHashMap<>();
+        for (int i = 0; i < loaders.length; i++) {
+            idxMap.put(defs.get(i).getName().toLowerCase(), loaders[i].build());
+        }
         return idxMap;
+    }
+
+    private BPlusTree newTree(TableMetadata meta, IndexDefinition def) {
+        return new BPlusTree(def.isUnique(), keyReader(meta, def));
+    }
+
+    private RowKeyReader keyReader(TableMetadata meta, IndexDefinition def) {
+        int[] positions = def.getColumns().stream().mapToInt(meta::getColumnIndex).toArray();
+        return new RowKeyReader(getTableHeap(meta.getTableName()), bufferPool, positions);
     }
 
     /**
@@ -598,13 +504,13 @@ public final class SeonDatabase implements AutoCloseable {
     public void rewriteRows(TableMetadata meta, UnaryOperator<byte[]> reencode) {
         String tableName = meta.getTableName();
         TableHeap heap = getTableHeap(tableName);
+        tableIndexes.remove(tableName.toLowerCase());
+        heap.forgetBounds();
         Map<RecordId, RecordId> newRids = new HashMap<>();
         for (TableHeap.HeapRow hr : heap.scanAll()) {
-            VersionNode head = versionStore.getHead(tableName, hr.rid());
-            boolean isDead = head != null && head.deleted();
-            newRids.put(hr.rid(), isDead ? hr.rid() : heap.update(hr.rid(), reencode.apply(hr.data())));
+            newRids.put(hr.rid(), heap.update(hr.rid(), reencode.apply(hr.data())));
         }
-        versionStore.rewriteTable(tableName, newRids, reencode);
+        versionStore.rewriteTable(tableName, newRids);
         rebuildIndexesForTable(meta);
     }
 
@@ -659,25 +565,20 @@ public final class SeonDatabase implements AutoCloseable {
         try {
             for (IndexDefinition def : defs) {
                 IndexKey key = extractIndexKey(meta, def, values);
-                String idxName = def.getName().toLowerCase();
-                BPlusTree tree = idxMap.computeIfAbsent(idxName, k -> new BPlusTree(def.isUnique()));
+                BPlusTree tree = idxMap.computeIfAbsent(def.getName().toLowerCase(), k -> newTree(meta, def));
                 if (!def.isUnique()) {
                     tree.insertUnchecked(key, rid);
                 } else {
                     insertUniqueWithMvccWait(tx, meta.getTableName(), tree, key, rid);
-                }
-                if (tx != null) {
-                    tx.addIndexUndo(new UndoEntry.IndexInsert(meta.getTableName(), idxName, key, rid));
                 }
                 inserted.add(def);
             }
         } catch (RuntimeException e) {
             for (IndexDefinition def : inserted) {
                 IndexKey key = extractIndexKey(meta, def, values);
-                String idxName = def.getName().toLowerCase();
-                BPlusTree tree = idxMap.get(idxName);
-                if (tree != null && tree.delete(key, rid) && tx != null) {
-                    tx.addIndexUndo(new UndoEntry.IndexDelete(meta.getTableName(), idxName, key, rid));
+                BPlusTree tree = idxMap.get(def.getName().toLowerCase());
+                if (tree != null) {
+                    tree.delete(key, rid);
                 }
             }
             throw e;
@@ -686,10 +587,15 @@ public final class SeonDatabase implements AutoCloseable {
 
     private void insertUniqueWithMvccWait(Transaction tx, String tableName, BPlusTree tree, IndexKey key, RecordId newRid) {
         long selfTxId = tx.getTxId();
+        TableHeap heap = getTableHeap(tableName);
         KeyConflict[] judged = new KeyConflict[1];
+        RecordId[] missing = new RecordId[1];
         while (true) {
             // judged while the tree is locked: a rollback has to remove its index entry before it can free the slot
             RecordId conflict = tree.insertUniqueChecking(key, newRid, existingRid -> {
+                if (existingRid.equals(missing[0]) && heap.read(existingRid) == null) {
+                    throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Index entry without a row at " + existingRid);
+                }
                 judged[0] = judgeKeyConflict(selfTxId, versionStore.getHead(tableName, existingRid));
                 return judged[0] != KeyConflict.NONE;
             });
@@ -698,20 +604,20 @@ public final class SeonDatabase implements AutoCloseable {
             }
             if (judged[0] == KeyConflict.UNDECIDED) {
                 // Another uncommitted transaction inserted or deleted this key: wait on its row lock (deadlock-aware!)
-                RowLockKey probeKey = lockManager.acquireRowLock(selfTxId, tableName, conflict, RowLockMode.SHARED,
+                long probeKey = lockManager.acquireRowLock(selfTxId, tableName, conflict, RowLockMode.SHARED,
                         Long.MAX_VALUE, tx.getLimit());
                 // Release immediately unless our tx already held this lock before probing
-                if (!tx.hasRowLock(probeKey)) {
+                if (probeKey > 0) {
                     lockManager.releaseRowLock(selfTxId, probeKey);
                 }
                 checkNotPoisoned();
                 continue;
             }
-            if (getTableHeap(tableName).read(conflict) != null) {
+            if (heap.read(conflict) != null) {
                 throw new SeonSqlException(SqlState.UNIQUE_VIOLATION, "Duplicate key value: " + key);
             }
-            // Stale index entry whose slot is already gone: remove and retry
-            tree.delete(key, conflict);
+            // the entry and then the row went away after the tree was unlocked
+            missing[0] = conflict;
         }
     }
 
@@ -739,19 +645,9 @@ public final class SeonDatabase implements AutoCloseable {
 
     // ==================== MVCC Row Read & Write Operations ====================
 
-    public byte[] readVisible(TableMetadata meta, RecordId rid, Snapshot snap) {
-        return versionStore.resolveVisible(meta.getTableName(), rid, snap, getTableHeap(meta.getTableName()));
-    }
-
-    /** Rows of rids visible to snap, in the order of rids. */
-    public List<TableHeap.HeapRow> readVisible(TableMetadata meta, List<RecordId> rids, Snapshot snap) {
-        String tableName = meta.getTableName();
-        return versionStore.resolveVisibleFromScan(tableName, getTableHeap(tableName).readAll(rids), snap);
-    }
-
-    public List<TableHeap.HeapRow> scanVisiblePage(TableMetadata meta, int pageId, Snapshot snap) {
-        String tableName = meta.getTableName();
-        return versionStore.resolveVisibleFromScan(tableName, getTableHeap(tableName).scanPage(pageId), snap);
+    /** @return the rows of a table that snap sees, to be loaded page by page or by rids */
+    public VisibleRows openRows(TableMetadata meta, Snapshot snap) {
+        return new VisibleRows(meta, getTableHeap(meta.getTableName()), versionStore, snap);
     }
 
     /**
@@ -771,11 +667,12 @@ public final class SeonDatabase implements AutoCloseable {
         acquireRowLock(tx, tableName, rid, mode, Long.MAX_VALUE);
     }
 
-    private void acquireRowLock(Transaction tx, String tableName, RecordId rid, RowLockMode mode, long maxWaitNanos) {
+    private long acquireRowLock(Transaction tx, String tableName, RecordId rid, RowLockMode mode, long maxWaitNanos) {
         checkNotPoisoned();
-        RowLockKey lockKey = lockManager.acquireRowLock(tx.getTxId(), tableName, rid, mode, maxWaitNanos, tx.getLimit());
+        long lockKey = lockManager.acquireRowLock(tx.getTxId(), tableName, rid, mode, maxWaitNanos, tx.getLimit());
         tx.registerRowLock(lockKey);
         checkNotPoisoned();
+        return lockKey;
     }
 
     /**
@@ -795,15 +692,17 @@ public final class SeonDatabase implements AutoCloseable {
         RecordId currentRid = initialRid;
 
         while (true) {
-            RowLockKey lockKey = RowLockKey.of(tableName, currentRid);
-            boolean alreadyHeld = tx.hasRowLock(lockKey);
+            long lockKey;
             if (!wait.isSkipLocked()) {
-                acquireRowLock(tx, tableName, currentRid, RowLockMode.EXCLUSIVE, wait.maxNanos());
-            } else if (lockManager.tryAcquireRowLockNow(tx.getTxId(), tableName, currentRid, RowLockMode.EXCLUSIVE)) {
-                tx.registerRowLock(lockKey);
+                lockKey = acquireRowLock(tx, tableName, currentRid, RowLockMode.EXCLUSIVE, wait.maxNanos());
             } else {
-                return null;
+                lockKey = lockManager.tryAcquireRowLockNow(tx.getTxId(), tableName, currentRid, RowLockMode.EXCLUSIVE);
+                if (lockKey == 0) {
+                    return null;
+                }
+                tx.registerRowLock(lockKey);
             }
+            boolean alreadyHeld = lockKey < 0;
 
             VersionNode head = versionStore.getHead(tableName, currentRid);
             if (head == null) {
@@ -834,7 +733,7 @@ public final class SeonDatabase implements AutoCloseable {
                 return null;
             }
             if (!latest.deleted()) {
-                return new LockedRow(currentRid, latest.rowBytes());
+                return new LockedRow(currentRid, heap.read(currentRid));
             }
             if (latest.supersededBy() != null) {
                 RecordId nextRid = latest.supersededBy();
@@ -863,16 +762,16 @@ public final class SeonDatabase implements AutoCloseable {
 
         RecordId rid = heap.insertLogical(
                 encoded,
-                newPageId -> onLogicalNewDataPage(tx, tableName, newPageId),
+                (newPageId, template) -> onLogicalNewDataPage(tx, tableName, newPageId, template),
                 (pageId, slotId) -> {
                     logRowInsert(tx, pageId, slotId, encoded);
                     // Register uncommitted version BEFORE the slot is written to the SlottedPage so no concurrent
                     // scan can ever observe the physical slot with versionStore head == null (treated as committed).
-                    versionStore.recordInsert(tableName, new RecordId(pageId, slotId), tx.getTxId(), encoded);
+                    versionStore.recordInsert(tableName, new RecordId(pageId, slotId), tx.getTxId());
                 }
         );
         // before the lock: the wait can fail, and the row already sits in its slot
-        tx.addRowUndo(new RowUndo.Insert(tableName, rid, encoded));
+        tx.addRowUndo(tableName, rid, false);
         acquireRowLock(tx, tableName, rid, RowLockMode.EXCLUSIVE);
         insertIntoIndexes(tx, meta, values, rid);
         return rid;
@@ -890,18 +789,18 @@ public final class SeonDatabase implements AutoCloseable {
 
         RecordId newRid = heap.insertLogical(
                 newBytes,
-                newPageId -> onLogicalNewDataPage(tx, tableName, newPageId),
+                (newPageId, template) -> onLogicalNewDataPage(tx, tableName, newPageId, template),
                 (pageId, slotId) -> {
                     logRowInsert(tx, pageId, slotId, newBytes);
                     // Register uncommitted version BEFORE the slot becomes physically visible in the SlottedPage
-                    versionStore.recordInsert(tableName, new RecordId(pageId, slotId), tx.getTxId(), newBytes);
+                    versionStore.recordInsert(tableName, new RecordId(pageId, slotId), tx.getTxId());
                 }
         );
-        tx.addRowUndo(new RowUndo.Insert(tableName, newRid, newBytes));
+        tx.addRowUndo(tableName, newRid, false);
         acquireRowLock(tx, tableName, newRid, RowLockMode.EXCLUSIVE);
         logRowDelete(tx, oldRid.pageId(), oldRid.slotId(), oldBytes);
-        versionStore.recordDelete(tableName, oldRid, tx.getTxId(), oldBytes, newRid);
-        tx.addRowUndo(new RowUndo.Delete(tableName, oldRid, oldBytes));
+        versionStore.recordDelete(tableName, oldRid, tx.getTxId(), newRid);
+        tx.addRowUndo(tableName, oldRid, true);
         insertIntoIndexes(tx, meta, newValues, newRid);
         return newRid;
     }
@@ -914,8 +813,8 @@ public final class SeonDatabase implements AutoCloseable {
         ensureDmlWriter(tx);
         String tableName = meta.getTableName();
         logRowDelete(tx, rid.pageId(), rid.slotId(), oldBytes);
-        versionStore.recordDelete(tableName, rid, tx.getTxId(), oldBytes, null);
-        tx.addRowUndo(new RowUndo.Delete(tableName, rid, oldBytes));
+        versionStore.recordDelete(tableName, rid, tx.getTxId(), null);
+        tx.addRowUndo(tableName, rid, true);
     }
 
     /**
@@ -947,26 +846,25 @@ public final class SeonDatabase implements AutoCloseable {
     private void logAutoIncrement(Transaction tx, TableMetadata meta, long newCounter) {
         if (walManager.isEnabled()) {
             walManager.append(tx.getTxId(), WalRecordType.AUTO_INC_ADVANCE, -1,
-                    encodeAutoIncAdvance(meta.getTableName(), newCounter), false);
+                    encodeNumbersAndName(meta.getTableName(), newCounter), false);
             tx.markLoggedWal();
         }
     }
 
-    private void onLogicalNewDataPage(Transaction tx, String tableName, int pageId) {
+    private void onLogicalNewDataPage(Transaction tx, String tableName, int pageId, byte[] template) {
         txAllocatedPages.computeIfAbsent(tx.getTxId(), k -> new ArrayList<>())
                 .add(new AllocatedTablePage(tableName, pageId));
         tx.recordLoggedNewPage(pageId);
         if (walManager.isEnabled()) {
-            long pos1 = walManager.appendNoSyncAndGetPos(0L, WalRecordType.PAGE_INIT, pageId, null);
-            long pos2 = walManager.appendNoSyncAndGetPos(0L, WalRecordType.TABLE_ADD_PAGE, pageId, encodeTableAddPage(tableName));
-            recordPageWalPos(pageId, Math.max(pos1, pos2));
+            walManager.append(0L, WalRecordType.PAGE_INIT, pageId, template, false);
+            recordPageWalPos(pageId, walManager.append(0L, WalRecordType.TABLE_ADD_PAGE, pageId,
+                    tableName.getBytes(StandardCharsets.UTF_8), false));
         }
     }
 
     private void logRowInsert(Transaction tx, int pageId, int slotId, byte[] bytes) {
         if (walManager.isEnabled()) {
-            long pos = walManager.appendNoSyncAndGetPos(tx.getTxId(), WalRecordType.ROW_INSERT, pageId,
-                    encodeSingleRowPayload(slotId, bytes));
+            long pos = walManager.append(tx.getTxId(), WalRecordType.ROW_INSERT, pageId, slotId, bytes, false);
             recordPageWalPos(pageId, pos);
             tx.markLoggedWal();
         }
@@ -974,8 +872,7 @@ public final class SeonDatabase implements AutoCloseable {
 
     private void logRowDelete(Transaction tx, int pageId, int slotId, byte[] oldBytes) {
         if (walManager.isEnabled()) {
-            long pos = walManager.appendNoSyncAndGetPos(tx.getTxId(), WalRecordType.ROW_DELETE, pageId,
-                    encodeSingleRowPayload(slotId, oldBytes));
+            long pos = walManager.append(tx.getTxId(), WalRecordType.ROW_DELETE, pageId, slotId, oldBytes, false);
             recordPageWalPos(pageId, pos);
             tx.markLoggedWal();
         }
@@ -1039,12 +936,11 @@ public final class SeonDatabase implements AutoCloseable {
             fireCrashHook("writer.begin");
             // Under exclusive barrier, flush any already-committed dead MVCC versions before DDL snapshots the heap
             synchronized (gcLock) {
-                long horizon = txManager.safeGcHorizon();
-                runMvccGcInternal(horizon, false, txId -> txId < horizon);
+                runMvccGcInternal(false);
             }
             Map<String, TableMark> marks = tableMarks();
-            txScope = new Savepoint(marks, tx.getIndexJournal().size());
-            statementScope = tx.isInStatement() ? new Savepoint(marks, tx.getIndexJournal().size()) : null;
+            txScope = new Savepoint(marks);
+            statementScope = tx.isInStatement() ? new Savepoint(marks) : null;
             if (walManager.isEnabled()) {
                 walManager.append(tx.getTxId(), WalRecordType.BEGIN, -1, null, false);
                 tx.markLoggedWal();
@@ -1105,8 +1001,8 @@ public final class SeonDatabase implements AutoCloseable {
             adv = catalog.advanceSequence(sequenceName);
             sequenceAdvances.incrementAndGet();
             if (walManager.isEnabled()) {
-                byte[] payload = encodeSequenceAdvance(sequenceName, adv.newNextValue(), adv.incrementBy());
-                requiredWalSize = walManager.appendNoSyncAndGetPos(0L, WalRecordType.SEQUENCE_ADVANCE, -1, payload);
+                byte[] payload = encodeNumbersAndName(sequenceName, adv.newNextValue(), adv.incrementBy());
+                requiredWalSize = walManager.append(0L, WalRecordType.SEQUENCE_ADVANCE, -1, payload, false);
             }
         }
         if (requiredWalSize > 0L) {
@@ -1178,7 +1074,7 @@ public final class SeonDatabase implements AutoCloseable {
         }
         tx.registerWriteLock(tableName, lockManager.acquireWrite(tableName, tx.getLimit()));
         // DDL may move rows into freed slots without giving them a version
-        versionStore.dropUndoneInserts(tableName);
+        versionStore.dropFreedSlots(tableName);
         checkNotPoisoned();
     }
 
@@ -1214,7 +1110,7 @@ public final class SeonDatabase implements AutoCloseable {
             }
             tx.markStatementUndo();
             if (tx.isExclusiveWriter()) {
-                tx.setStatementScope(new Savepoint(tableMarks(), tx.getIndexJournal().size()));
+                tx.setStatementScope(new Savepoint(tableMarks()));
             }
         }
         tx.enterStatement();
@@ -1261,59 +1157,69 @@ public final class SeonDatabase implements AutoCloseable {
      * @param logCompensatingWal true on statement rollback (tx may still commit later!), false on full tx rollback
      */
     private void undoChanges(Transaction tx, Savepoint scope, int undoMark, boolean logCompensatingWal) {
+        Map<Integer, PageImage> pageImages = scope == null ? Map.of() : scope.getPageImages();
+        Map<String, VersionImage> versionImages = scope == null ? Map.of() : scope.getVersionImages();
+        RowChanges log = tx.getRowUndoLog();
+        long txId = tx.getTxId();
+        // all of this while every row is in its slot: they are read from there, an index entry always leads to its row,
+        // and once a slot is free, another transaction may log a row into it and commit
+        Set<RecordId> undoneInserts = new HashSet<>();
+        for (int i = undoMark; i < log.size(); i++) {
+            String tableKey = log.tableKey(i);
+            RecordId rid = log.rid(i);
+            if (log.isDelete(i)) {
+                if (logCompensatingWal && !undoneInserts.contains(rid)) {
+                    logRowInsert(tx, rid.pageId(), rid.slotId(), getTableHeap(tableKey).read(rid));
+                }
+                continue;
+            }
+            if (logCompensatingWal) {
+                // without the row: a recovery that undoes this record undoes the insert as well
+                logRowDelete(tx, rid.pageId(), rid.slotId(), null);
+                undoneInserts.add(rid);
+            }
+            if (!versionImages.containsKey(tableKey)) {
+                TableMetadata meta = catalog.getTable(tableKey);
+                deleteFromIndexesRaw(meta, RowCodec.decode(getTableHeap(tableKey).read(rid), meta.getColumns()), rid);
+            }
+        }
         if (scope != null) {
             restoreImages(scope);
         }
-        Map<Integer, PageImage> pageImages = scope == null ? Map.of() : scope.getPageImages();
-        Map<String, VersionImage> versionImages = scope == null ? Map.of() : scope.getVersionImages();
-        List<RowUndo> log = tx.getRowUndoLog();
-        long txId = tx.getTxId();
         for (int i = log.size() - 1; i >= undoMark; i--) {
-            RowUndo u = log.get(i);
-            String tableName = u.tableName();
-            VersionImage versions = versionImages.get(tableName.toLowerCase());
-            boolean isVersionRestored = versions != null && i >= versions.rowUndoMark();
-            // logged first: once a slot is free, another transaction may log a row into it and commit
-            if (u instanceof RowUndo.Insert ins) {
-                RecordId rid = ins.rid();
-                if (logCompensatingWal) {
-                    logRowDelete(tx, rid.pageId(), rid.slotId(), ins.rowBytes());
-                }
-                TableMetadata meta = catalog.hasTable(tableName) ? catalog.getTable(tableName) : null;
-                if (meta != null && versions == null) {
-                    deleteFromIndexesRaw(meta, RowCodec.decode(ins.rowBytes(), meta.getColumns()), rid);
-                }
-                if (meta != null && !tx.hasWriteLock(tableName)) {
+            String tableKey = log.tableKey(i);
+            RecordId rid = log.rid(i);
+            if (!log.isDelete(i) && catalog.hasTable(tableKey)) {
+                if (!tx.hasWriteLock(tableKey)) {
                     // a scan may hold the bytes of this slot without having looked up their version yet
-                    VersionNode marker = versionStore.markInsertUndone(tableName, rid, txId);
-                    getTableHeap(tableName).deletePhysical(rid);
-                    versionStore.retireUndoneInsert(tableName, rid, marker, txManager);
+                    versionStore.markInsertUndone(tableKey, rid, txId);
+                    getTableHeap(tableKey).deletePhysical(rid);
                     continue;
                 }
                 PageImage page = pageImages.get(rid.pageId());
-                boolean isPageRestored = page != null && i >= page.rowUndoMark();
-                if (meta != null && !isPageRestored) {
-                    getTableHeap(tableName).deletePhysical(rid);
-                }
-                if (!isVersionRestored) {
-                    versionStore.undoLatest(tableName, rid, txId);
-                }
-            } else if (u instanceof RowUndo.Delete del) {
-                if (logCompensatingWal) {
-                    logRowInsert(tx, del.rid().pageId(), del.rid().slotId(), del.oldBytes());
-                }
-                if (!isVersionRestored) {
-                    versionStore.undoLatest(tableName, del.rid(), txId);
+                if (page == null || i < page.rowUndoMark()) {
+                    getTableHeap(tableKey).deletePhysical(rid);
                 }
             }
+            VersionImage versions = versionImages.get(tableKey);
+            if (versions == null || i < versions.rowUndoMark()) {
+                versionStore.undoLatest(tableKey, rid, txId);
+            }
         }
-        tx.truncateRowUndoLog(undoMark);
+        versionStore.retireUndoneInserts(tx.truncateRowUndoLog(undoMark), txId, txManager);
         if (scope != null) {
-            restoreIndexes(tx, scope);
+            // after the row changes are undone: a rebuilt index must not pick up rows that are about to go
+            for (String tKey : scope.getVersionImages().keySet()) {
+                if (catalog.hasTable(tKey)) {
+                    rebuildIndexesForTable(catalog.getTable(tKey));
+                }
+            }
         }
     }
 
     private void restoreImages(Savepoint scope) {
+        // their entries would lead to rows the page images are about to replace
+        tableIndexes.keySet().removeAll(scope.getVersionImages().keySet());
         for (Map.Entry<Integer, PageImage> image : scope.getPageImages().entrySet()) {
             bufferPool.restorePage(image.getKey(), image.getValue().bytes());
         }
@@ -1328,6 +1234,7 @@ public final class SeonDatabase implements AutoCloseable {
             tableHeaps.keySet().retainAll(liveTables);
             tableIndexes.keySet().retainAll(liveTables);
         }
+        tableHeaps.values().forEach(TableHeap::forgetBounds);
         // marks predate the lazily taken catalog image, so they win over it
         for (Map.Entry<String, TableMark> mark : scope.getTableMarks().entrySet()) {
             if (catalog.hasTable(mark.getKey())) {
@@ -1335,34 +1242,6 @@ public final class SeonDatabase implements AutoCloseable {
             }
         }
         scope.getVersionImages().forEach((tKey, image) -> versionStore.replaceTable(tKey, image.versions()));
-    }
-
-    /** Runs after the row changes are undone: a rebuilt index must not pick up rows that are about to go. */
-    private void restoreIndexes(Transaction tx, Savepoint scope) {
-        for (String tKey : scope.getVersionImages().keySet()) {
-            if (catalog.hasTable(tKey)) {
-                rebuildIndexesForTable(catalog.getTable(tKey));
-            }
-        }
-        List<UndoEntry> journal = tx.getIndexJournal();
-        for (int i = journal.size() - 1; i >= scope.getIndexJournalMark(); i--) {
-            UndoEntry entry = journal.get(i);
-            String tKey = entry.tableName().toLowerCase();
-            if (scope.getVersionImages().containsKey(tKey)) {
-                continue;
-            }
-            Map<String, BPlusTree> idxMap = tableIndexes.get(tKey);
-            BPlusTree tree = idxMap == null ? null : idxMap.get(entry.indexName());
-            if (tree == null) {
-                continue;
-            }
-            if (entry instanceof UndoEntry.IndexInsert) {
-                tree.delete(entry.key(), entry.rid());
-            } else {
-                tree.insertUnchecked(entry.key(), entry.rid());
-            }
-        }
-        tx.truncateIndexJournal(scope.getIndexJournalMark());
     }
 
     /**
@@ -1524,7 +1403,7 @@ public final class SeonDatabase implements AutoCloseable {
             try {
                 finishTransaction(tx, false);
                 if (tx.isWriter() && !isPoisoned()) {
-                    versionStore.dropUndoneInserts(txManager.safeGcHorizon());
+                    versionStore.dropFreedSlots(txManager.safeGcHorizon());
                 }
                 if (!inMemory && !isPoisoned() && walManager.size() > walCheckpointBytes) {
                     tryAutoCheckpoint();
@@ -1586,12 +1465,20 @@ public final class SeonDatabase implements AutoCloseable {
                     discardMissingTables(tx.releaseAllLocks());
                 } finally {
                     if (tx.isWriter()) {
-                        if (currentExclusiveWriter == tx) {
-                            currentExclusiveWriter = null;
-                        }
-                        LockHandle permit = tx.takeWriterPermit();
-                        if (permit != null) {
-                            permit.release();
+                        try {
+                            if (committed) {
+                                // after the row locks: they would keep the collection from freeing the deleted rows
+                                versionStore.addCommitted(tx.getTxId(), tx.getRowUndoLog(),
+                                        tx.getTxScope() == null ? Set.of() : tx.getTxScope().getVersionImages().keySet());
+                            }
+                        } finally {
+                            if (currentExclusiveWriter == tx) {
+                                currentExclusiveWriter = null;
+                            }
+                            LockHandle permit = tx.takeWriterPermit();
+                            if (permit != null) {
+                                permit.release();
+                            }
                         }
                     }
                 }
@@ -1608,8 +1495,7 @@ public final class SeonDatabase implements AutoCloseable {
             synchronized (gcLock) {
                 // a slot freed between the image of a page and its restore would come back without its tombstone
                 if (currentExclusiveWriter == null) {
-                    long horizon = txManager.safeGcHorizon();
-                    runMvccGcInternal(horizon, false, txId -> txId < horizon);
+                    runMvccGcInternal(false);
                 }
             }
         } finally {
@@ -1619,64 +1505,43 @@ public final class SeonDatabase implements AutoCloseable {
 
     private boolean runMvccGcForCheckpoint(boolean closing) {
         synchronized (gcLock) {
-            // a transaction that is open without a snapshot must not keep deleted rows, and with them the WAL
-            return closing ? runMvccGcInternal(Long.MAX_VALUE, true, txId -> true)
-                    : runMvccGcInternal(txManager.safeGcHorizon(), false, txManager::isVisibleToAllSnapshots);
+            return runMvccGcInternal(closing);
         }
     }
 
-    private boolean runMvccGcInternal(long horizon, boolean ignoreClosed, LongPredicate isVisibleToAll) {
-        if (isPoisoned() || (!ignoreClosed && closed.get())) {
+    /** @return true when no deleted row is left that only the WAL knows to be deleted */
+    private boolean runMvccGcInternal(boolean closing) {
+        if (isPoisoned() || (!closing && closed.get())) {
             return false;
         }
-        // Phase 2: drop tombstones whose physical slots were deleted before every currently active tx/snapshot began
-        if (!retiredTombstones.isEmpty()) {
-            var it = retiredTombstones.iterator();
-            while (it.hasNext()) {
-                RetiredTombstone rt = it.next();
-                if (rt.retiredAtTxId() <= horizon) {
-                    versionStore.removeEntryIfSame(rt.tableKey(), rt.rid(), rt.head());
-                    retiredHeads.remove(rt.head());
-                    it.remove();
-                }
-            }
-        }
-
-        versionStore.dropUndoneInserts(horizon);
-
-        // Phase 1: physically delete newly dead slots and index entries, keeping tombstones until active scans finish
-        List<DeadVersion> dead = versionStore.collectGarbage(isVisibleToAll, txManager, retiredHeads);
-        boolean allCleaned = true;
-        for (DeadVersion d : dead) {
-            RowLockKey lockKey = RowLockKey.of(d.tableKey(), d.rid());
-            if (!lockManager.tryAcquireRowLockNow(MvccVersionStore.GC_TX_ID, d.tableKey(), d.rid(), RowLockMode.EXCLUSIVE)) {
-                allCleaned = false;
-                continue;
-            }
-            try {
-                if (catalog.hasTable(d.tableKey())) {
-                    TableMetadata meta = catalog.getTable(d.tableKey());
-                    if (d.lastBytes() != null) {
-                        deleteFromIndexesRaw(meta, RowCodec.decode(d.lastBytes(), meta.getColumns()), d.rid());
-                    }
-                    getTableHeap(meta.getTableName()).deletePhysical(d.rid());
-                }
-                long retiredAt = txManager.currentNextTxId();
-                if (ignoreClosed || retiredAt <= txManager.safeGcHorizon()) {
-                    // No active tx or snapshot could have scanned this slot; drop tombstone immediately
-                    versionStore.removeEntryIfSame(d.tableKey(), d.rid(), d.head());
-                } else {
-                    retiredHeads.add(d.head());
-                    retiredTombstones.add(new RetiredTombstone(d.tableKey(), d.rid(), d.head(), retiredAt));
-                }
-            } finally {
-                lockManager.releaseRowLock(MvccVersionStore.GC_TX_ID, lockKey);
-            }
-        }
-        if (allCleaned && horizon != Long.MAX_VALUE) {
+        // a transaction that is open without a snapshot must not keep deleted rows, and with them the WAL
+        boolean allFreed = versionStore.collectGarbage(
+                txId -> closing || txManager.isCommitted(txId) && txManager.isVisibleToAllSnapshots(txId),
+                this::freeDeadRow, txManager);
+        long horizon = closing ? Long.MAX_VALUE : txManager.safeGcHorizon();
+        versionStore.dropFreedSlots(horizon);
+        if (!closing) {
             txManager.pruneCommittedBefore(horizon);
         }
-        return allCleaned && !versionStore.hasUnreclaimedDeadVersions(txManager, retiredHeads);
+        return allFreed;
+    }
+
+    private boolean freeDeadRow(String tableKey, RecordId rid) {
+        long lockKey = lockManager.tryAcquireRowLockNow(MvccVersionStore.GC_TX_ID, tableKey, rid, RowLockMode.EXCLUSIVE);
+        if (lockKey == 0) {
+            return false;
+        }
+        try {
+            byte[] row = catalog.hasTable(tableKey) ? getTableHeap(tableKey).read(rid) : null;
+            if (row != null) {
+                TableMetadata meta = catalog.getTable(tableKey);
+                deleteFromIndexesRaw(meta, RowCodec.decode(row, meta.getColumns()), rid);
+                getTableHeap(tableKey).deletePhysical(rid);
+            }
+            return true;
+        } finally {
+            lockManager.releaseRowLock(MvccVersionStore.GC_TX_ID, lockKey);
+        }
     }
 
     /**
@@ -1860,7 +1725,7 @@ public final class SeonDatabase implements AutoCloseable {
             }
             long pos;
             try {
-                pos = walManager.appendNoSyncAndGetPos(writer.getTxId(), WalRecordType.PAGE_BEFORE, pageId, beforeImage);
+                pos = walManager.append(writer.getTxId(), WalRecordType.PAGE_BEFORE, pageId, beforeImage, false);
             } catch (RuntimeException e) {
                 writer.forgetTxImage(pageId);
                 throw e;

@@ -6,6 +6,7 @@ import com.seon.seonsql.exception.SqlState;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
 
 /** Store assignment (INSERT/UPDATE/DEFAULT/backfill): stricter than CAST, which rounds. */
 public final class ColumnAssignment {
@@ -34,7 +35,7 @@ public final class ColumnAssignment {
                 yield Value.coerce(v, target);
             }
             case VARCHAR -> {
-                String s = Value.coerce(v, DataType.VARCHAR).asString();
+                String s = asStored(Value.coerce(v, DataType.VARCHAR).asString());
                 int max = col.getLength();
                 if (max <= 0 || s.length() <= max || s.codePointCount(0, s.length()) <= max) {
                     yield Value.ofVarchar(s);
@@ -62,5 +63,15 @@ public final class ColumnAssignment {
             }
             default -> Value.coerce(v, target);
         };
+    }
+
+    /** @return the text a row gives back, in which '?' replaces each half of a surrogate pair; index keys must equal it */
+    private static String asStored(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isSurrogate(s.charAt(i))) {
+                return new String(s.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8);
+            }
+        }
+        return s;
     }
 }

@@ -138,7 +138,7 @@ class ForUpdateWaitTest {
     void skipLockedQueue() throws Exception {
         // given
         holder.executeUpdate("DELETE FROM q");
-        holder.executeUpdate("INSERT INTO q VALUES " + IntStream.range(0, 200)
+        holder.executeUpdate("INSERT INTO q VALUES " + IntStream.range(0, 500)
                 .mapToObj(id -> "(" + id + ", " + id % 7 + ", 'new')").collect(Collectors.joining(", ")));
         holder.getConnection().commit();
         List<Future<List<Integer>>> workers = new ArrayList<>();
@@ -165,7 +165,7 @@ class ForUpdateWaitTest {
         }
 
         // then
-        assertEquals(IntStream.range(0, 200).boxed().toList(), taken.stream().sorted().toList());
+        assertEquals(IntStream.range(0, 500).boxed().toList(), taken.stream().sorted().toList());
     }
 
     @Test
