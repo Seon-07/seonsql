@@ -5,6 +5,7 @@ Java 21 기반 초경량 내장형 RDBMS 및 Embedded JDBC 드라이버.
 - **런타임 의존성 0개**: 순수 Java 21 + JDK 표준 `java.sql`만으로 동작
 - **Embedded JDBC (`jdbc:seonsql:...`)**: 별도 DB 서버 설치 없이 애플리케이션 내부에서 바로 실행
 - **원격 접속 (`jdbc:seonsql:tcp://...`)**: 앱이 연 DB 를 TCP 로 열어 DataGrip 같은 도구에서 조회 (기본 꺼짐)
+- **내장 웹 콘솔 (`console=true`)**: 추가 의존성 없이 브라우저에서 SQL 실행, EXPLAIN 시각화, 테이블 탐색, 인터랙티브 ERD, 실시간 트랜잭션·락 모니터, 스냅샷 생성/복원 제공 (기본 꺼짐)
 - **JPA (Hibernate 7 / Spring Data JPA) 호환**: `@Entity`, `@GeneratedValue(IDENTITY)`, 연관관계, JPQL, `@Transactional` 지원
 - **안정적인 스토리지 엔진**: 4KB 슬롯 페이지(Compaction·오버플로우), Clock 버퍼풀, B+Tree 인덱스, MVCC 스냅샷 격리 + 행 단위 락 + 데드락 탐지, 논리 WAL / Group Commit 크래시 복구
 
@@ -29,7 +30,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.seon:seonsql:3.0.0'
+    implementation 'com.seon:seonsql:3.1.0'
 }
 ```
 
@@ -107,6 +108,7 @@ try (Connection conn = DriverManager.getConnection(url, "seon", System.getenv("S
 | **파일 영속** | `jdbc:seonsql:file:./data/mydb` | 로컬 파일(`.db`, `.cat`, `.wal`)에 영구 저장 |
 | **Hibernate 자동 감지** | `jdbc:seonsql:file:./data/mydb;mode=h2` | 별도 Dialect 지정 없이 Hibernate 7 자동 연동 |
 | **원격 접속** | `jdbc:seonsql:tcp://127.0.0.1:17432/mydb` | 다른 프로세스가 연 DB 에 접속 ([원격 접속](#원격-접속-tcp)) |
+| **내장 웹 콘솔** | `jdbc:seonsql:file:./data/mydb;console=true` | 앱 프로세스 내 `http://127.0.0.1:18082` 웹 콘솔 자동 시작 ([내장 웹 콘솔](#내장-웹-콘솔-seonsql-console)) |
 | **스키마 초기 스크립트** | `jdbc:seonsql:file:./data/mydb;init=classpath:db/V1_init.sql` | 빈 DB 를 처음 열 때 스크립트로 스키마를 만들고, 이후 스크립트 변경을 checksum 으로 막음 ([스키마 초기 스크립트](#스키마-초기-스크립트)) |
 
 ## 라이선스 키 설정
@@ -183,7 +185,7 @@ Hibernate 를 원격으로 붙일 때는 URL 끝에 `;mode=h2` 를 붙입니다.
 아래 순서는 DataGrip 화면에서 직접 확인한 것이 아닙니다. 메뉴 이름은 버전마다 다를 수 있으니 입력할 값 위주로 참고하세요.
 
 1. 앱을 `;server=true` 로 실행합니다.
-2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-3.0.0.jar` 를 넣은 뒤 클래스를 `com.seon.seonsql.jdbc.SeonDriver` 로 고릅니다.
+2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-3.1.0.jar` 를 넣은 뒤 클래스를 `com.seon.seonsql.jdbc.SeonDriver` 로 고릅니다.
 3. 그 드라이버로 데이터 소스를 만들고 위 표의 URL 과 서버 비밀번호를 넣습니다. `;mode=h2` 는 붙이지 않습니다(제품 이름이 H2 로 보임).
 4. 트랜잭션 모드는 **Auto** 를 권장합니다. 수동 모드에서 커밋하지 않은 쓰기 트랜잭션은 자신이 수정한 행의 락을 쥐고 남습니다.
 
@@ -196,6 +198,34 @@ Hibernate 를 원격으로 붙일 때는 URL 끝에 `;mode=h2` 를 붙입니다.
 - **끊어도 실행될 수 있습니다.** 쓰기 락을 기다리던 문장은 접속이 끊긴 뒤에도 차례가 오면 실행되고, autocommit 이면 커밋됩니다. 원격 연결의 `close()` 는 실행 중인 문장을 기다리지 않고 연결을 끊습니다.
 - **큰 조회는 `LIMIT`** 을 쓰세요. 결과 전체를 앱의 힙에 만든 뒤 보내므로, 큰 테이블을 통째로 조회하면 앱이 메모리 부족에 빠질 수 있습니다.
 - **손상 의심 뒤의 재오픈**: DB 가 `58030` 상태가 된 뒤 원격 로그인이 먼저 오면 그 로그인이 DB 를 다시 엽니다. 이때 `init` 스크립트 검사는 하지 않고, 앱이 다음에 연결할 때 합니다. 이전 원격 연결은 `08006` 으로 끊기니 다시 접속하세요.
+
+## 내장 웹 콘솔 (SeonSQL Console)
+
+URL 에 `;console=true` 를 붙이면 JDK 내장 HTTP 서버(`com.sun.net.httpserver`)로 별도 의존성 없는 웹 콘솔이 열립니다. 마지막으로 노출된 DB 가 닫히면 자동으로 종료됩니다.
+
+```yaml
+spring:
+  datasource:
+    driver-class-name: com.seon.seonsql.jdbc.SeonDriver
+    url: jdbc:seonsql:file:./data/appdb;mode=h2;console=true;consolePort=18082
+    password: ${SEONSQL_KEY}
+```
+
+| URL 옵션 | 기본값 | 설명 |
+| :--- | :--- | :--- |
+| `console` | `false` | `true` 면 내장 웹 콘솔을 켬 |
+| `consolePort` | `18082` | HTTP 포트 (`0` 이면 빈 포트 자동 할당) |
+| `consoleHost` | `127.0.0.1` | 바인딩 호스트 (loopback 외 주소 지정 시 경고 로그) |
+| `consoleName` | DB 파일명 또는 `mem:` 이름 | 콘솔 상단 DB 선택 이름 |
+| `consolePassword` | 없음 | 설정 시 쿠키 기반 로그인 인증(`HttpOnly; SameSite=Strict`) 적용 |
+
+- 모든 옵션은 `-Dseonsql.<옵션>` 또는 환경변수(`SEONSQL_CONSOLE`, `SEONSQL_CONSOLE_PORT`, `SEONSQL_CONSOLE_PASSWORD` 등)로도 지정할 수 있습니다.
+- **주요 기능**: 멀티 탭 SQL 워크스페이스(자동완성·히스토리·CSV/JSON 내보내기·행 인스펙터), **`EXPLAIN` / `EXPLAIN ANALYZE` 실행계획 시각화 및 인덱스 권장**, 테이블 브라우저(정렬·필터·FK 이동·DDL), 인터랙티브 SVG ERD, **실시간 트랜잭션·행/테이블 락·Wait-For 모니터**, **스냅샷 생성/복원(DB 타임머신)**, WAL Checkpoint.
+- 앱을 띄우지 않고 단독으로 열려면 CLI 로 실행할 수 있습니다.
+  ```bash
+  java -cp seonsql-3.1.0.jar com.seon.seonsql.console.SeonConsole \
+    --url "jdbc:seonsql:file:./data/appdb;mode=h2" --port 18082
+  ```
 
 ## 파일 잠금
 

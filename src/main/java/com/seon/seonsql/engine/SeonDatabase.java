@@ -54,6 +54,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -70,6 +71,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
 
 public final class SeonDatabase implements AutoCloseable {
     private static final int BYTES_PER_MB = 1024 * 1024;
@@ -102,6 +104,22 @@ public final class SeonDatabase implements AutoCloseable {
     private final MvccVersionStore versionStore = new MvccVersionStore();
     private final Map<String, TableHeap> tableHeaps;
     private final Map<String, Map<String, BPlusTree>> tableIndexes;
+    private final Map<String, MemorySnapshot> memorySnapshots = new ConcurrentHashMap<>();
+    private static final Pattern SNAPSHOT_NAME = Pattern.compile("^[a-zA-Z0-9._-]{1,64}$");
+
+    /** Metadata of one saved database snapshot. */
+    public record SnapshotInfo(String name, long createdAtMs, long bytes, int tableCount, String mode) {
+    }
+
+    private record MemorySnapshot(
+            String name,
+            long createdAtMs,
+            int tableCount,
+            long bytes,
+            List<byte[]> pages,
+            byte[] catalogImage
+    ) {
+    }
     private final long walCheckpointBytes = Long.getLong("seonsql.walCheckpointBytes", DEFAULT_WAL_CHECKPOINT_BYTES);
     private final AtomicInteger commitsSinceCheckpoint = new AtomicInteger(0);
     private final PauseMark firstPauseMark = new PauseMark(64 * CHECKPOINT_INTERVAL, walCheckpointBytes);
@@ -1588,6 +1606,197 @@ public final class SeonDatabase implements AutoCloseable {
      * Flushes committed pages and empties the WAL.
      * @throws SeonSqlException LOCK_TIMEOUT while a writer transaction stays active past the lock timeout
      */
+    /** Creates a named consistent snapshot of the entire database (works for both file and in-memory DBs). */
+    public SnapshotInfo createSnapshot(String rawName) {
+        String name = validateSnapshotName(rawName);
+        checkNotPoisoned();
+        LockHandle permit = lockManager.acquireWriterPermit();
+        boolean interrupted = Thread.interrupted();
+        try {
+            checkNotPoisoned();
+            long now = System.currentTimeMillis();
+            int tableCount = catalog.getAllTables().size();
+            if (inMemory) {
+                bufferPool.flushAll();
+                List<byte[]> pages = ((MemoryDiskManager) diskManager).snapshotPages();
+                byte[] catImage = catalog.serializeToBytes();
+                long bytes = (long) pages.size() * DiskManager.PAGE_SIZE + catImage.length;
+                memorySnapshots.put(name, new MemorySnapshot(name, now, tableCount, bytes, pages, catImage));
+                return new SnapshotInfo(name, now, bytes, tableCount, "memory");
+            }
+            checkpointLocked(false);
+            Path snapDir = snapshotDir().resolve(name);
+            try {
+                Files.createDirectories(snapDir);
+                Path dataTarget = snapDir.resolve("data.db");
+                Path catTarget = snapDir.resolve("data.cat");
+                ((FileDiskManager) diskManager).copyTo(dataTarget);
+                byte[] catBytes = catalog.serializeToBytes();
+                CatalogManager.writeAtomically(catTarget, catBytes);
+                long bytes = Files.size(dataTarget) + Files.size(catTarget);
+                String meta = now + "\n" + tableCount + "\n" + bytes + "\n";
+                CatalogManager.writeAtomically(snapDir.resolve("meta.txt"), meta.getBytes(StandardCharsets.UTF_8));
+                return new SnapshotInfo(name, now, bytes, tableCount, "file");
+            } catch (IOException e) {
+                throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to create snapshot '" + name + "'", e);
+            }
+        } finally {
+            permit.release();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** Lists all saved snapshots for this database, newest first. */
+    public List<SnapshotInfo> listSnapshots() {
+        List<SnapshotInfo> out = new ArrayList<>();
+        if (inMemory) {
+            for (MemorySnapshot s : memorySnapshots.values()) {
+                out.add(new SnapshotInfo(s.name(), s.createdAtMs(), s.bytes(), s.tableCount(), "memory"));
+            }
+            out.sort(Comparator.comparingLong(SnapshotInfo::createdAtMs).reversed());
+            return out;
+        }
+        Path dir = snapshotDir();
+        if (!Files.isDirectory(dir)) {
+            return out;
+        }
+        try (var stream = Files.list(dir)) {
+            for (Path entry : stream.toList()) {
+                if (!Files.isDirectory(entry)) {
+                    continue;
+                }
+                Path dataFile = entry.resolve("data.db");
+                Path catFile = entry.resolve("data.cat");
+                if (!Files.exists(dataFile) || !Files.exists(catFile)) {
+                    continue;
+                }
+                String name = entry.getFileName().toString();
+                long createdAt = Files.getLastModifiedTime(dataFile).toMillis();
+                int tableCount = -1;
+                long bytes = Files.size(dataFile) + Files.size(catFile);
+                Path metaFile = entry.resolve("meta.txt");
+                if (Files.exists(metaFile)) {
+                    List<String> lines = Files.readAllLines(metaFile, StandardCharsets.UTF_8);
+                    if (!lines.isEmpty()) {
+                        try { createdAt = Long.parseLong(lines.get(0).trim()); } catch (NumberFormatException ignored) {}
+                    }
+                    if (lines.size() >= 2) {
+                        try { tableCount = Integer.parseInt(lines.get(1).trim()); } catch (NumberFormatException ignored) {}
+                    }
+                }
+                out.add(new SnapshotInfo(name, createdAt, bytes, tableCount, "file"));
+            }
+        } catch (IOException e) {
+            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to list snapshots", e);
+        }
+        out.sort(Comparator.comparingLong(SnapshotInfo::createdAtMs).reversed());
+        return out;
+    }
+
+    /** Restores the database in-place to the exact state captured in the named snapshot. */
+    public SnapshotInfo restoreSnapshot(String rawName) {
+        String name = validateSnapshotName(rawName);
+        checkNotPoisoned();
+        LockHandle permit = lockManager.acquireWriterPermit();
+        boolean interrupted = Thread.interrupted();
+        try {
+            checkNotPoisoned();
+            if (!txManager.inspect().activeTxIds().isEmpty()) {
+                throw new SeonSqlException(SqlState.OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        "Cannot restore snapshot while active transactions are open");
+            }
+            if (inMemory) {
+                MemorySnapshot snap = memorySnapshots.get(name);
+                if (snap == null) {
+                    throw new SeonSqlException(SqlState.INVALID_ARGUMENT, "Snapshot not found: " + name);
+                }
+                bufferPool.clear();
+                versionStore.clearAll();
+                tableHeaps.clear();
+                tableIndexes.clear();
+                ((MemoryDiskManager) diskManager).restorePages(snap.pages());
+                catalog.restoreAll(snap.catalogImage());
+                initTablesAndIndexes();
+                committedTables = catalog.copyTables();
+                return new SnapshotInfo(snap.name(), snap.createdAtMs(), snap.bytes(), snap.tableCount(), "memory");
+            }
+            Path snapDir = snapshotDir().resolve(name);
+            Path dataFile = snapDir.resolve("data.db");
+            Path catFile = snapDir.resolve("data.cat");
+            if (!Files.exists(dataFile) || !Files.exists(catFile)) {
+                throw new SeonSqlException(SqlState.INVALID_ARGUMENT, "Snapshot not found: " + name);
+            }
+            try {
+                byte[] catBytes = Files.readAllBytes(catFile);
+                CatalogManager.requireCurrentFormat(catBytes);
+                bufferPool.clear();
+                versionStore.clearAll();
+                tableHeaps.clear();
+                tableIndexes.clear();
+                ((FileDiskManager) diskManager).replaceFrom(dataFile);
+                catalog.restoreAll(catBytes);
+                synchronized (sequenceWalLock) {
+                    catalog.save();
+                    walManager.truncate();
+                    unsyncedPageWalPos.clear();
+                    commitsSinceCheckpoint.set(0);
+                    checkpointedPageCount = diskManager.getTotalPageCount();
+                    pauseMark.set(firstPauseMark);
+                }
+                initTablesAndIndexes();
+                committedTables = catalog.copyTables();
+                long bytes = Files.size(dataFile) + Files.size(catFile);
+                return new SnapshotInfo(name, Files.getLastModifiedTime(dataFile).toMillis(),
+                        bytes, catalog.getAllTables().size(), "file");
+            } catch (IOException e) {
+                poison("Failed to restore database from snapshot '" + name + "'", e);
+                throw new SeonSqlException(SqlState.DATABASE_POISONED,
+                        "Snapshot restore failed for '" + name + "': " + e.getMessage(), e);
+            }
+        } finally {
+            permit.release();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** Deletes a saved snapshot by name. */
+    public boolean deleteSnapshot(String rawName) {
+        String name = validateSnapshotName(rawName);
+        if (inMemory) {
+            return memorySnapshots.remove(name) != null;
+        }
+        Path snapDir = snapshotDir().resolve(name);
+        if (!Files.isDirectory(snapDir)) {
+            return false;
+        }
+        try (var stream = Files.list(snapDir)) {
+            for (Path p : stream.toList()) {
+                Files.deleteIfExists(p);
+            }
+            return Files.deleteIfExists(snapDir);
+        } catch (IOException e) {
+            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to delete snapshot '" + name + "'", e);
+        }
+    }
+
+    private Path snapshotDir() {
+        String cat = catalogPath.toString();
+        String prefix = cat.endsWith(".cat") ? cat.substring(0, cat.length() - 4) : cat;
+        return Path.of(prefix + ".snapshots");
+    }
+
+    private static String validateSnapshotName(String rawName) {
+        if (rawName == null || !SNAPSHOT_NAME.matcher(rawName.trim()).matches()) {
+            throw new SeonSqlException(SqlState.INVALID_ARGUMENT,
+                    "Snapshot name must match [a-zA-Z0-9._-]{1,64}: " + rawName);
+        }
+        return rawName.trim();
+    }
+
     public void checkpoint() {
         if (inMemory) {
             return;

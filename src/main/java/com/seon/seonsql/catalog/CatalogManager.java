@@ -215,6 +215,21 @@ public final class CatalogManager {
         sequences.putAll(snapshot.sequences());
     }
 
+    /** Restores both tables and sequences from a serialized catalog image (used by snapshot restore). */
+    public synchronized void restoreAll(byte[] image) {
+        Map<String, TableMetadata> restoredTables = new LinkedHashMap<>();
+        Map<String, SequenceMetadata> restoredSeqs = new LinkedHashMap<>();
+        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(image))) {
+            readCatalog(dis, restoredTables, restoredSeqs);
+        } catch (IOException | IllegalArgumentException e) {
+            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to restore catalog", e);
+        }
+        tables.clear();
+        tables.putAll(restoredTables);
+        sequences.clear();
+        sequences.putAll(restoredSeqs);
+    }
+
     /**
      * Catalog state for an in-memory rollback.
      * @implNote sequences are the live objects, not copies: values handed out after the snapshot stay consumed

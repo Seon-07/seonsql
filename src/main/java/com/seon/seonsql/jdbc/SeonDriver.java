@@ -1,5 +1,7 @@
 package com.seon.seonsql.jdbc;
 
+import com.seon.seonsql.console.ConsoleConfig;
+import com.seon.seonsql.console.SeonConsole;
 import com.seon.seonsql.engine.DatabaseRegistry;
 import com.seon.seonsql.engine.SeonDatabase;
 import com.seon.seonsql.exception.SeonSqlException;
@@ -27,7 +29,7 @@ import java.util.regex.Pattern;
 public final class SeonDriver implements Driver {
     public static final String URL_PREFIX = "jdbc:seonsql:";
     private static final String REMOTE_PREFIX = URL_PREFIX + "tcp://";
-    private static final Pattern SECRET_OPTION = Pattern.compile("(?i);\\s*(?:key|password|serverpassword)\\s*=[^;]*");
+    private static final Pattern SECRET_OPTION = Pattern.compile("(?i);\\s*(?:key|password|serverpassword|consolepassword)\\s*=[^;]*");
 
     static {
         try {
@@ -67,6 +69,10 @@ public final class SeonDriver implements Driver {
                 boolean isServed = isServerOn && SeonServer.isServing(parsed.canonicalKey);
                 ServerConfig server = isServed ? ServerConfig.ofUrl(parsed.options)
                         : ServerConfig.resolve(info, parsed.options, defaultName);
+                boolean isConsoleOn = ConsoleConfig.isEnabled(parsed.options);
+                boolean isConsoled = isConsoleOn && SeonConsole.isServing(parsed.canonicalKey);
+                ConsoleConfig console = isConsoled ? ConsoleConfig.ofUrl(parsed.options)
+                        : ConsoleConfig.resolve(info, parsed.options, defaultName);
                 LicensePayload license = LicenseVerifier.verifyDefault(LicenseVerifier.resolveKey(info, parsed.options));
                 String initLocation = parsed.options.get("init");
                 try {
@@ -77,6 +83,10 @@ public final class SeonDriver implements Driver {
                     if (isServerOn && !SeonServer.join(server, parsed.canonicalKey, license)) {
                         SeonServer.expose(isServed ? ServerConfig.resolve(info, parsed.options, defaultName) : server,
                                 parsed.canonicalKey, parsed.basePath, license);
+                    }
+                    if (isConsoleOn && !SeonConsole.join(console, parsed.canonicalKey)) {
+                        SeonConsole.expose(isConsoled ? ConsoleConfig.resolve(info, parsed.options, defaultName) : console,
+                                parsed.canonicalKey, parsed.basePath);
                     }
                     return new SeonConnection(db, url, isH2Mode(parsed.options));
                 } catch (RuntimeException | Error e) {

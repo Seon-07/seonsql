@@ -1,6 +1,8 @@
 package com.seon.seonsql.tx;
 
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -115,6 +117,37 @@ public final class TransactionManager {
                 }
             }
             return true;
+        }
+    }
+
+    /** Read-only snapshot of transaction manager state for live monitoring. */
+    public record TxStats(
+            List<Long> activeTxIds,
+            int openSnapshotCount,
+            int trackedCommitCount,
+            long nextTxId,
+            long safeGcHorizon,
+            long prunedHorizon
+    ) {
+    }
+
+    public TxStats inspect() {
+        synchronized (lock) {
+            long horizon = nextTxId;
+            if (!activeTxIds.isEmpty()) {
+                horizon = Math.min(horizon, activeTxIds.first());
+            }
+            if (!snapshotXmins.isEmpty()) {
+                horizon = Math.min(horizon, snapshotXmins.firstKey());
+            }
+            return new TxStats(
+                    new ArrayList<>(activeTxIds),
+                    liveSnapshots.size(),
+                    committedTxIds.size(),
+                    nextTxId,
+                    horizon,
+                    prunedHorizon
+            );
         }
     }
 

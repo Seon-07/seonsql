@@ -5,9 +5,11 @@ import com.seon.seonsql.exception.SqlState;
 
 import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -21,6 +23,7 @@ public final class DatabaseRegistry {
     private static final Map<String, Gate> GATES = new ConcurrentHashMap<>();
     private static final System.Logger LOG = System.getLogger(DatabaseRegistry.class.getName());
     private static volatile CloseListener closeListener;
+    private static final List<CloseListener> EXTRA_CLOSE_LISTENERS = new CopyOnWriteArrayList<>();
 
     /** Ends outside users of a database before it closes; both calls may block for a bounded time. */
     public interface CloseListener {
@@ -41,6 +44,18 @@ public final class DatabaseRegistry {
         CloseListener previous = closeListener;
         closeListener = listener;
         return previous;
+    }
+
+    /** Registers an additional close listener (e.g. embedded web console). */
+    public static void addCloseListener(CloseListener listener) {
+        if (listener != null && !EXTRA_CLOSE_LISTENERS.contains(listener)) {
+            EXTRA_CLOSE_LISTENERS.add(listener);
+        }
+    }
+
+    /** Unregisters an additional close listener. */
+    public static void removeCloseListener(CloseListener listener) {
+        EXTRA_CLOSE_LISTENERS.remove(listener);
     }
 
     /**
@@ -245,13 +260,19 @@ public final class DatabaseRegistry {
 
     private static void notifyListener(Consumer<CloseListener> call) {
         CloseListener listener = closeListener;
-        if (listener == null) {
-            return;
+        if (listener != null) {
+            try {
+                call.accept(listener);
+            } catch (RuntimeException | Error e) {
+                LOG.log(System.Logger.Level.WARNING, "Close listener failed; the database is closed anyway", e);
+            }
         }
-        try {
-            call.accept(listener);
-        } catch (RuntimeException | Error e) {
-            LOG.log(System.Logger.Level.WARNING, "Close listener failed; the database is closed anyway", e);
+        for (CloseListener extra : EXTRA_CLOSE_LISTENERS) {
+            try {
+                call.accept(extra);
+            } catch (RuntimeException | Error e) {
+                LOG.log(System.Logger.Level.WARNING, "Close listener failed; the database is closed anyway", e);
+            }
         }
     }
 

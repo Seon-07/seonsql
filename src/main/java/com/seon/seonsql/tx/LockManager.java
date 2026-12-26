@@ -5,9 +5,12 @@ import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.storage.RecordId;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -266,6 +269,55 @@ public final class LockManager {
         } finally {
             rowGraphLock.unlock();
         }
+    }
+
+    public record WaitEdge(long waiterTxId, List<Long> blockerTxIds) {
+    }
+
+    public record TableLockStatus(String tableName, int activeReaders, boolean writeLocked) {
+    }
+
+    public record LockStats(
+            int trackedRowLockCount,
+            int contendedRowLockCount,
+            long lockTimeoutMs,
+            List<WaitEdge> waitForEdges,
+            List<TableLockStatus> activeTableLocks
+    ) {
+    }
+
+    /** Read-only snapshot of active row locks, wait-for edges, and table locks. */
+    public LockStats inspect() {
+        int tracked;
+        int contended;
+        List<WaitEdge> edges = new ArrayList<>();
+        rowGraphLock.lock();
+        try {
+            tracked = rowLocks.size();
+            contended = rowLockEntries.size();
+            for (Map.Entry<Long, Set<Long>> entry : waitingFor.entrySet()) {
+                if (!entry.getValue().isEmpty()) {
+                    List<Long> blockers = new ArrayList<>(entry.getValue());
+                    blockers.sort(null);
+                    edges.add(new WaitEdge(entry.getKey(), blockers));
+                }
+            }
+        } finally {
+            rowGraphLock.unlock();
+        }
+        edges.sort(Comparator.comparingLong(WaitEdge::waiterTxId));
+
+        List<TableLockStatus> activeTables = new ArrayList<>();
+        for (Map.Entry<String, Semaphore> entry : tableLocks.entrySet()) {
+            int available = entry.getValue().availablePermits();
+            if (available < MAX_READERS) {
+                boolean writeLocked = available <= 0;
+                int readers = writeLocked ? 0 : (MAX_READERS - available);
+                activeTables.add(new TableLockStatus(entry.getKey(), readers, writeLocked));
+            }
+        }
+        activeTables.sort(Comparator.comparing(TableLockStatus::tableName));
+        return new LockStats(tracked, contended, lockTimeoutMs, edges, activeTables);
     }
 
     public int trackedRowLockCount() {

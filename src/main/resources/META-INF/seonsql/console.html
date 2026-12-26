@@ -1,0 +1,2136 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SeonSQL Console</title>
+<style>
+  :root {
+    --bg: #0c1017;
+    --panel: #121822;
+    --panel-2: #18202f;
+    --hover: #1e283b;
+    --border: #243047;
+    --border-strong: #324361;
+    --text: #e6edf7;
+    --text-2: #b2c0d6;
+    --muted: #7687a3;
+    --accent: #10b981;
+    --accent-hover: #059669;
+    --accent-soft: rgba(16, 185, 129, 0.14);
+    --cyan: #38bdf8;
+    --cyan-soft: rgba(56, 189, 248, 0.14);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.15);
+    --rose: #f43f5e;
+    --rose-soft: rgba(244, 63, 94, 0.15);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.15);
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Pretendard", "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+  }
+  [data-theme="light"] {
+    --bg: #f4f7fb;
+    --panel: #ffffff;
+    --panel-2: #f1f5fa;
+    --hover: #e8eef7;
+    --border: #dce4f0;
+    --border-strong: #c4d1e5;
+    --text: #0f172a;
+    --text-2: #334155;
+    --muted: #64748b;
+    --accent: #059669;
+    --accent-hover: #047857;
+    --accent-soft: rgba(5, 150, 105, 0.11);
+    --cyan: #0284c7;
+    --cyan-soft: rgba(2, 132, 199, 0.11);
+    --amber: #d97706;
+    --amber-soft: rgba(217, 119, 6, 0.12);
+    --rose: #e11d48;
+    --rose-soft: rgba(225, 29, 72, 0.11);
+    --purple: #7c3aed;
+    --purple-soft: rgba(124, 58, 237, 0.11);
+    --shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; -webkit-font-smoothing: antialiased; }
+  button, input, select, textarea { font-family: inherit; color: inherit; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+
+  /* Layout Shell */
+  .app { display: flex; flex-direction: column; height: 100vh; }
+  .topbar {
+    height: 48px; min-height: 48px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; padding: 0 14px; gap: 12px; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 800; font-size: 14.5px; letter-spacing: -0.02em; white-space: nowrap; }
+  .brand-icon { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(135deg, var(--accent), var(--cyan)); display: grid; place-items: center; color: #fff; font-weight: 900; font-size: 13px; font-family: var(--mono); }
+  .ver-pill { font-size: 11px; font-family: var(--mono); font-weight: 700; padding: 2px 7px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); }
+  .db-select {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px;
+    font-size: 12.5px; font-weight: 600; font-family: var(--mono); outline: none; cursor: pointer; max-width: 210px;
+  }
+  .db-select:focus { border-color: var(--accent); }
+  .nav-tabs { display: flex; gap: 4px; background: var(--panel-2); padding: 3px; border-radius: 9px; border: 1px solid var(--border); }
+  .nav-tab {
+    border: none; background: transparent; color: var(--muted); padding: 5px 12px; border-radius: 6px;
+    font-size: 12.5px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; transition: all .14s;
+  }
+  .nav-tab:hover { color: var(--text); }
+  .nav-tab.active { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,0.2); }
+  .top-actions { display: flex; align-items: center; gap: 7px; }
+  .stat-chip {
+    display: flex; align-items: center; gap: 5px; font-size: 11.5px; font-family: var(--mono); font-weight: 600;
+    padding: 4px 9px; border-radius: 7px; background: var(--panel-2); border: 1px solid var(--border); color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .stat-chip.good { color: var(--accent); border-color: rgba(16,185,129,0.35); background: var(--accent-soft); }
+  .icon-btn {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text-2); border-radius: 7px;
+    padding: 5px 9px; font-size: 12px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: all .14s;
+  }
+  .icon-btn:hover { border-color: var(--border-strong); color: var(--text); background: var(--hover); }
+  .btn-primary {
+    border: none; background: var(--accent); color: #fff; border-radius: 7px;
+    padding: 6px 13px; font-size: 12.5px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: background .14s;
+  }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+  .kbd { font-family: var(--mono); font-size: 10.5px; padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.16); }
+
+  /* Body */
+  .body { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+  .sidebar {
+    width: 268px; min-width: 210px; max-width: 420px; background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .sidebar.collapsed { display: none; }
+  .sidebar-head { padding: 10px 10px 8px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .sidebar-title-row { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .search-input {
+    width: 100%; background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 9px; font-size: 12px; outline: none;
+  }
+  .search-input:focus { border-color: var(--accent); }
+  .schema-tree { flex: 1; overflow-y: auto; padding: 6px 6px 16px; }
+  .tree-table { margin-bottom: 2px; }
+  .tree-row {
+    display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 7px; cursor: pointer; user-select: none;
+    transition: background .1s;
+  }
+  .tree-row:hover { background: var(--hover); }
+  .tree-row.selected { background: var(--accent-soft); color: var(--accent); }
+  .tree-chevron { width: 14px; font-size: 10px; color: var(--muted); text-align: center; flex-shrink: 0; transition: transform .12s; }
+  .tree-chevron.open { transform: rotate(90deg); }
+  .tree-name { flex: 1; font-family: var(--mono); font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tree-count { font-family: var(--mono); font-size: 10.5px; color: var(--muted); background: var(--panel-2); padding: 1px 6px; border-radius: 99px; font-variant-numeric: tabular-nums; }
+  .tree-quick { display: none; font-size: 10px; font-family: var(--mono); padding: 1px 5px; border-radius: 4px; background: var(--panel); border: 1px solid var(--border); color: var(--text-2); }
+  .tree-row:hover .tree-quick { display: inline-block; }
+  .tree-row:hover .tree-count { display: none; }
+  .tree-cols { padding-left: 20px; margin: 2px 0 6px; display: none; }
+  .tree-cols.open { display: block; }
+  .tree-col { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 5px; font-size: 11.5px; cursor: pointer; }
+  .tree-col:hover { background: var(--hover); }
+  .col-badge { font-family: var(--mono); font-size: 9.5px; font-weight: 800; padding: 1px 4px; border-radius: 3px; flex-shrink: 0; }
+  .cb-pk { background: var(--cyan-soft); color: var(--cyan); }
+  .cb-fk { background: var(--amber-soft); color: var(--amber); }
+  .cb-idx { background: var(--accent-soft); color: var(--accent); }
+  .cb-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--border-strong); margin: 0 5px; flex-shrink: 0; }
+  .col-name { font-family: var(--mono); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .col-type { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .seq-section { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border); }
+  .seq-head { font-size: 10.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; padding: 0 8px 6px; }
+
+  /* Main Area */
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+  .view { display: none; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
+  .view.active { display: flex; }
+
+  /* SQL Workspace */
+  .ws-tabs {
+    display: flex; align-items: center; gap: 2px; background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 5px 10px 0; overflow-x: auto; min-height: 36px;
+  }
+  .ws-tab {
+    display: flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 8px 8px 0 0; font-size: 12px; font-weight: 600;
+    color: var(--muted); cursor: pointer; border: 1px solid transparent; border-bottom: none; white-space: nowrap;
+  }
+  .ws-tab:hover { color: var(--text); background: var(--panel-2); }
+  .ws-tab.active { color: var(--text); background: var(--bg); border-color: var(--border); }
+  .ws-tab-x { font-size: 13px; line-height: 1; opacity: 0.6; padding: 0 2px; border-radius: 3px; }
+  .ws-tab-x:hover { opacity: 1; background: var(--hover); }
+  .ws-add { border: none; background: transparent; color: var(--muted); font-size: 16px; padding: 2px 8px; cursor: pointer; border-radius: 6px; }
+  .ws-add:hover { color: var(--text); background: var(--hover); }
+
+  .editor-pane { display: flex; flex-direction: column; min-height: 130px; height: 38%; background: var(--bg); position: relative; }
+  .editor-toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px;
+    background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .toolbar-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .editor-wrap { flex: 1; display: flex; position: relative; min-height: 0; overflow: hidden; background: var(--bg); }
+  .gutter {
+    width: 44px; padding: 12px 8px 12px 0; text-align: right; font-family: var(--mono); font-size: 13px; line-height: 1.55;
+    color: var(--muted); background: var(--panel); border-right: 1px solid var(--border); user-select: none; overflow: hidden; white-space: pre;
+  }
+  .code-area {
+    flex: 1; border: none; outline: none; resize: none; background: transparent; color: var(--text);
+    padding: 12px 14px; font-family: var(--mono); font-size: 13px; line-height: 1.55; tab-size: 2; white-space: pre; overflow: auto;
+  }
+  .ac-popup {
+    position: absolute; display: none; z-index: 50; min-width: 240px; max-width: 340px; max-height: 220px; overflow-y: auto;
+    background: var(--panel); border: 1px solid var(--border-strong); border-radius: 9px; box-shadow: var(--shadow); padding: 4px;
+  }
+  .ac-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 9px; border-radius: 6px; cursor: pointer; font-family: var(--mono); font-size: 12px; }
+  .ac-item:hover, .ac-item.active { background: var(--accent-soft); color: var(--accent); }
+  .ac-kind { font-size: 10px; color: var(--muted); font-weight: 700; text-transform: uppercase; }
+
+  .splitter {
+    height: 5px; background: var(--border); cursor: row-resize; transition: background .15s; flex-shrink: 0;
+  }
+  .splitter:hover { background: var(--accent); }
+
+  /* Result Pane */
+  .result-pane { flex: 1; display: flex; flex-direction: column; min-height: 140px; background: var(--panel); overflow: hidden; }
+  .result-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 12px;
+    border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: wrap;
+  }
+  .result-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .pill { font-size: 11px; font-weight: 700; font-family: var(--mono); padding: 2px 8px; border-radius: 6px; display: inline-flex; align-items: center; gap: 4px; }
+  .pill-ok { background: var(--accent-soft); color: var(--accent); }
+  .pill-warn { background: var(--amber-soft); color: var(--amber); }
+  .pill-err { background: var(--rose-soft); color: var(--rose); }
+  .pill-info { background: var(--cyan-soft); color: var(--cyan); }
+  .pill-muted { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); }
+
+  .stmt-tabs { display: flex; gap: 4px; padding: 5px 12px; border-bottom: 1px solid var(--border); background: var(--panel-2); overflow-x: auto; }
+  .stmt-tab {
+    border: 1px solid var(--border); background: var(--panel); color: var(--muted); border-radius: 6px; padding: 3px 9px;
+    font-size: 11.5px; font-family: var(--mono); cursor: pointer; white-space: nowrap;
+  }
+  .stmt-tab.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 700; }
+  .stmt-tab.err { border-color: var(--rose); color: var(--rose); }
+
+  /* Data Grid */
+  .grid-wrap { flex: 1; overflow: auto; position: relative; background: var(--bg); }
+  table.grid { width: 100%; border-collapse: separate; border-spacing: 0; font-family: var(--mono); font-size: 12.2px; }
+  table.grid thead th {
+    position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--border-strong);
+    border-right: 1px solid var(--border); padding: 7px 10px; text-align: left; white-space: nowrap; font-weight: 700; color: var(--text);
+  }
+  table.grid thead th.sortable { cursor: pointer; }
+  table.grid thead th.sortable:hover { background: var(--hover); }
+  .th-type { display: block; font-size: 9.5px; font-weight: 500; color: var(--muted); margin-top: 1px; }
+  table.grid tbody td {
+    border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); padding: 6px 10px;
+    max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); cursor: pointer;
+    font-variant-numeric: tabular-nums;
+  }
+  table.grid tbody tr:nth-child(even) td { background: rgba(255,255,255,0.015); }
+  table.grid tbody tr:hover td { background: var(--hover); color: var(--text); }
+  table.grid tbody tr.selected td { background: var(--accent-soft); color: var(--text); }
+  td.rownum, th.rownum { width: 44px; text-align: right; color: var(--muted); background: var(--panel) !important; user-select: none; }
+  td.num { text-align: right; }
+  .null-val { font-style: italic; font-size: 11px; color: var(--muted); background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+  .bool-t { color: var(--accent); font-weight: 700; }
+  .bool-f { color: var(--rose); font-weight: 700; }
+
+  .empty-state {
+    height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 32px; color: var(--muted); gap: 10px;
+  }
+  .empty-state h3 { margin: 0; color: var(--text-2); font-size: 15px; }
+  .quick-chips { display: flex; gap: 7px; flex-wrap: wrap; justify-content: center; margin-top: 6px; }
+  .chip {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text-2); border-radius: 8px;
+    padding: 5px 10px; font-family: var(--mono); font-size: 11.5px; cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); color: var(--accent); }
+  .error-box {
+    margin: 16px; padding: 14px 16px; border-radius: 10px; background: var(--rose-soft); border: 1px solid rgba(244,63,94,0.35);
+    color: var(--text); font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap;
+  }
+
+  /* Side Drawers (History & Row Inspector) */
+  .drawer {
+    position: absolute; top: 0; right: 0; bottom: 0; width: 380px; max-width: 90vw; background: var(--panel);
+    border-left: 1px solid var(--border-strong); box-shadow: var(--shadow); z-index: 30;
+    display: none; flex-direction: column;
+  }
+  .drawer.open { display: flex; }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between; padding: 11px 14px; border-bottom: 1px solid var(--border); font-weight: 700; }
+  .drawer-body { flex: 1; overflow-y: auto; padding: 12px 14px; }
+  .hist-item {
+    padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; background: var(--panel-2); cursor: pointer;
+  }
+  .hist-item:hover { border-color: var(--accent); }
+  .hist-sql { font-family: var(--mono); font-size: 11.5px; color: var(--text); white-space: pre-wrap; max-height: 68px; overflow: hidden; }
+  .hist-meta { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; font-size: 10.5px; color: var(--muted); font-family: var(--mono); }
+  .insp-field { margin-bottom: 11px; }
+  .insp-label { display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-family: var(--mono); color: var(--muted); margin-bottom: 4px; }
+  .insp-val {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px;
+    font-family: var(--mono); font-size: 12px; color: var(--text); white-space: pre-wrap; word-break: break-all; max-height: 180px; overflow: auto;
+  }
+
+  /* Table Browser */
+  .tb-header {
+    padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .tb-title { display: flex; align-items: center; gap: 10px; }
+  .tb-title h2 { margin: 0; font-family: var(--mono); font-size: 16px; }
+  .sub-tabs { display: flex; gap: 4px; }
+  .sub-tab {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); border-radius: 7px;
+    padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .sub-tab.active { background: var(--accent-soft); color: var(--accent); border-color: rgba(16,185,129,0.45); }
+  .tb-controls {
+    padding: 8px 16px; background: var(--panel-2); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .tb-body { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .ddl-pre {
+    margin: 16px; padding: 18px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.6; overflow: auto; white-space: pre; color: var(--text);
+  }
+  .struct-wrap { padding: 16px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 11px; overflow: hidden; }
+  .card-head { padding: 10px 14px; border-bottom: 1px solid var(--border); font-weight: 700; font-size: 13px; display: flex; justify-content: space-between; align-items: center; }
+  .fk-link { color: var(--cyan); cursor: pointer; text-decoration: underline; font-family: var(--mono); }
+
+  /* ERD Canvas */
+  .erd-toolbar {
+    padding: 9px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .erd-canvas {
+    flex: 1; overflow: hidden; position: relative; cursor: grab;
+    background-color: var(--bg);
+    background-image: radial-gradient(var(--border) 1px, transparent 1px);
+    background-size: 22px 22px;
+  }
+  .erd-canvas:active { cursor: grabbing; }
+  .erd-svg { width: 100%; height: 100%; display: block; }
+  .erd-node { cursor: move; }
+  .erd-edge { fill: none; stroke: var(--border-strong); stroke-width: 1.8; transition: stroke .15s, stroke-width .15s; }
+  .erd-edge.hl { stroke: var(--accent); stroke-width: 2.8; }
+
+  /* Engine Dashboard */
+  .dash-wrap { flex: 1; overflow-y: auto; padding: 18px 20px 32px; display: flex; flex-direction: column; gap: 18px; }
+  .kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .kpi-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 15px 17px; }
+  .kpi-k { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 6px; }
+  .kpi-v { font-size: 23px; font-weight: 800; font-family: var(--mono); color: var(--text); font-variant-numeric: tabular-nums; }
+  .kpi-v.green { color: var(--accent); }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 5px; font-family: var(--mono); }
+  .prog-track { height: 7px; border-radius: 99px; background: var(--panel-2); overflow: hidden; margin-top: 8px; }
+  .prog-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--cyan)); border-radius: 99px; transition: width .3s; }
+  .bar-row { display: grid; grid-template-columns: 200px 1fr 120px 95px; align-items: center; gap: 12px; padding: 8px 14px; border-bottom: 1px solid var(--border); cursor: pointer; font-family: var(--mono); font-size: 12px; }
+  .bar-row:hover { background: var(--hover); }
+  .bar-bg { height: 10px; border-radius: 5px; background: var(--panel-2); overflow: hidden; }
+  .bar-fg { height: 100%; border-radius: 5px; background: linear-gradient(90deg, var(--accent), var(--cyan)); }
+
+  /* Explain Plan Visualizer */
+  .plan-wrap { padding: 16px 18px 24px; display: flex; flex-direction: column; gap: 14px; }
+  .plan-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; }
+  .plan-stat { background: var(--panel); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; }
+  .plan-stat-k { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 4px; }
+  .plan-stat-v { font-family: var(--mono); font-size: 13.5px; font-weight: 700; color: var(--text); word-break: break-all; }
+  .plan-analyze {
+    background: var(--panel); border: 1px solid var(--border-strong); border-left: 3px solid var(--cyan);
+    border-radius: 9px; padding: 11px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .plan-pipeline { display: flex; flex-direction: column; gap: 0; }
+  .plan-step {
+    position: relative; background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--cyan);
+    border-radius: 9px; padding: 11px 14px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .plan-step.b-FAST, .plan-step.b-OK { border-left-color: var(--accent); }
+  .plan-step.b-WARN { border-left-color: var(--amber); }
+  .plan-step.b-INFO { border-left-color: var(--cyan); }
+  .plan-step-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .plan-step-title { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13px; color: var(--text); }
+  .plan-step-num {
+    width: 20px; height: 20px; border-radius: 50%; background: var(--panel-2); border: 1px solid var(--border-strong);
+    display: inline-grid; place-items: center; font-family: var(--mono); font-size: 11px; font-weight: 700; color: var(--text-2); flex-shrink: 0;
+  }
+  .plan-step-detail { font-size: 12px; color: var(--text-2); padding-left: 28px; line-height: 1.5; }
+  .plan-connector { width: 2px; height: 14px; background: var(--border-strong); margin-left: 23px; position: relative; }
+  .plan-connector::after {
+    content: ""; position: absolute; bottom: -2px; left: -3px;
+    border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid var(--border-strong);
+  }
+  .plan-hint {
+    background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.38); border-radius: 9px;
+    padding: 10px 13px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    font-family: var(--mono); font-size: 12px; color: var(--text);
+  }
+
+  /* Live Monitor & Snapshot Panels */
+  .mini-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; padding: 14px; }
+  .mini-kpi { background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; }
+  .mini-kpi-k { font-size: 10.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+  .mini-kpi-v { font-size: 20px; font-weight: 800; font-family: var(--mono); margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .mini-kpi-v.ok { color: var(--accent); }
+  .mini-kpi-v.warn { color: var(--amber); }
+  .mini-kpi-v.err { color: var(--rose); }
+  .mon-strip {
+    display: flex; gap: 14px; flex-wrap: wrap; padding: 0 14px 12px;
+    font-family: var(--mono); font-size: 11.5px; color: var(--muted); border-bottom: 1px solid var(--border);
+  }
+  .mon-strip strong { color: var(--text-2); }
+  .mon-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; padding: 14px; }
+  .mon-box { background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 11px 13px; }
+  .mon-box-title { font-size: 11.5px; font-weight: 700; color: var(--text-2); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+  .mon-empty { font-size: 12px; color: var(--muted); padding: 6px 0; }
+  .mon-list { display: flex; flex-wrap: wrap; gap: 6px; }
+  .mon-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 8px;
+    border-radius: 6px; background: var(--panel); border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; margin-bottom: 5px;
+  }
+  .mon-row.wait { border-color: rgba(244, 63, 94, 0.45); background: var(--rose-soft); }
+  .btn-danger {
+    border: 1px solid rgba(244, 63, 94, 0.4); background: var(--rose-soft); color: var(--rose); border-radius: 7px;
+    padding: 4px 9px; font-size: 11.5px; font-weight: 700; cursor: pointer; transition: all .14s;
+  }
+  .btn-danger:hover { background: var(--rose); color: #fff; }
+  .icon-btn.active-live { border-color: rgba(16, 185, 129, 0.55); background: var(--accent-soft); color: var(--accent); }
+  .snap-form { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .snap-note { padding: 9px 14px; font-size: 11.5px; color: var(--muted); border-top: 1px solid var(--border); background: var(--panel-2); }
+
+  /* Modals & Toast */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.65); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; z-index: 100;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 14px; padding: 24px; width: 390px; max-width: 92vw; box-shadow: var(--shadow); }
+  .modal h3 { margin: 0 0 8px; font-size: 17px; }
+  .modal p { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
+  .toast {
+    position: fixed; bottom: 18px; right: 18px; z-index: 120; background: var(--panel); border: 1px solid var(--accent);
+    color: var(--text); padding: 10px 15px; border-radius: 10px; box-shadow: var(--shadow); font-size: 12.5px; font-weight: 600;
+    opacity: 0; transform: translateY(10px); transition: all .2s; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+      <button class="icon-btn" id="toggleSidebarBtn" title="사이드바 접기/펼치기">☰</button>
+      <div class="brand">
+        <div class="brand-icon">S</div>
+        <span>SeonSQL Console</span>
+        <span class="ver-pill" id="versionPill">3.1.0</span>
+      </div>
+      <select class="db-select" id="dbSelect" title="연결된 데이터베이스 선택"></select>
+    </div>
+
+    <nav class="nav-tabs" id="navTabs">
+      <button class="nav-tab active" data-view="sql">SQL 워크스페이스</button>
+      <button class="nav-tab" data-view="table">테이블 브라우저</button>
+      <button class="nav-tab" data-view="erd">스키마 ERD</button>
+      <button class="nav-tab" data-view="dash">엔진 대시보드</button>
+    </nav>
+
+    <div class="top-actions">
+      <div class="stat-chip good" id="hitRatePill" title="인덱스 히트율">Hit —</div>
+      <button class="icon-btn" id="checkpointTopBtn" title="WAL 체크포인트 실행">Checkpoint</button>
+      <button class="icon-btn" id="refreshBtn" title="스키마 새로고침">새로고침</button>
+      <button class="icon-btn" id="themeBtn" title="테마 전환">라이트</button>
+      <button class="icon-btn" id="helpBtn" title="단축키 안내">?</button>
+    </div>
+  </header>
+
+  <!-- Main Body -->
+  <div class="body">
+    <!-- Left Sidebar: Schema Explorer -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-head">
+        <div class="sidebar-title-row">
+          <span>Schema Explorer</span>
+          <span id="sidebarMeta" style="font-family:var(--mono)">0 tables</span>
+        </div>
+        <input class="search-input" id="schemaSearch" type="text" placeholder="테이블 · 컬럼 검색..." />
+      </div>
+      <div class="schema-tree" id="schemaTree"></div>
+    </aside>
+
+    <!-- Right Main Workspace -->
+    <main class="main">
+      <!-- VIEW 1: SQL Workspace -->
+      <section class="view active" id="view-sql">
+        <div class="ws-tabs" id="wsTabs"></div>
+
+        <div class="editor-pane" id="editorPane">
+          <div class="editor-toolbar">
+            <div class="toolbar-group">
+              <button class="btn-primary" id="runSqlBtn">실행 <span class="kbd">⌘↵</span></button>
+              <button class="icon-btn" id="explainSqlBtn" title="쿼리를 실행하지 않고 실행 계획만 분석 (Shift+⌘+Enter)">실행계획</button>
+              <button class="icon-btn" id="explainAnalyzeBtn" title="실행 계획 분석 + 실제 소요시간/스캔 수 실측">실행계획 + 실측</button>
+              <button class="icon-btn" id="formatSqlBtn">포맷</button>
+              <button class="icon-btn" id="saveFavBtn">즐겨찾기</button>
+              <button class="icon-btn" id="clearSqlBtn">지우기</button>
+            </div>
+            <div class="toolbar-group">
+              <label style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:5px;">
+                최대 행
+                <select class="db-select" id="maxRowsSelect" style="padding:3px 7px;font-size:11.5px;">
+                  <option value="100">100</option>
+                  <option value="500" selected>500</option>
+                  <option value="1000">1,000</option>
+                  <option value="5000">5,000</option>
+                </select>
+              </label>
+              <button class="icon-btn" id="historyBtn">히스토리</button>
+            </div>
+          </div>
+          <div class="editor-wrap">
+            <div class="gutter" id="editorGutter">1</div>
+            <textarea class="code-area" id="sqlEditor" spellcheck="false"
+              placeholder="-- SQL을 입력하고 Cmd+Enter (또는 Ctrl+Enter)로 실행하세요&#10;-- Ctrl+Space: 테이블/컬럼 자동완성&#10;SELECT * FROM ... LIMIT 50;"></textarea>
+            <div class="ac-popup" id="acPopup"></div>
+          </div>
+        </div>
+
+        <div class="splitter" id="splitter"></div>
+
+        <div class="result-pane">
+          <div class="result-bar">
+            <div class="result-meta" id="resultMeta">
+              <span class="pill pill-muted">준비됨</span>
+            </div>
+            <div class="toolbar-group">
+              <input class="search-input" id="resultFilter" type="text" placeholder="결과 내 필터..." style="width:160px;padding:4px 8px;" />
+              <button class="icon-btn" id="copyCsvBtn">CSV 복사</button>
+              <button class="icon-btn" id="copyJsonBtn">JSON 복사</button>
+              <button class="icon-btn" id="downloadCsvBtn">CSV 다운로드</button>
+            </div>
+          </div>
+          <div class="stmt-tabs" id="stmtTabs" style="display:none;"></div>
+          <div class="grid-wrap" id="sqlGridWrap">
+            <div class="empty-state">
+              <h3>SQL을 실행하거나 왼쪽에서 테이블을 선택하세요</h3>
+              <p style="margin:0;font-size:12.5px;">실행 시간(ms)과 함께 <strong>Index Hit</strong> / <strong>Full Scan</strong> 여부를 즉시 표시합니다.</p>
+              <div class="quick-chips" id="quickChips"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: Table Browser -->
+      <section class="view" id="view-table">
+        <div class="tb-header">
+          <div class="tb-title">
+            <h2 id="tbTableName">테이블을 선택하세요</h2>
+            <span class="pill pill-muted" id="tbRowBadge">—</span>
+            <span class="pill pill-info" id="tbSizeBadge">—</span>
+          </div>
+          <div class="sub-tabs" id="tbSubTabs">
+            <button class="sub-tab active" data-tbtab="data">데이터</button>
+            <button class="sub-tab" data-tbtab="struct">컬럼 · 제약조건</button>
+            <button class="sub-tab" data-tbtab="indexes">인덱스</button>
+            <button class="sub-tab" data-tbtab="ddl">DDL</button>
+          </div>
+        </div>
+        <div class="tb-body" id="tbBody">
+          <div class="empty-state">
+            <h3>왼쪽 사이드바에서 테이블을 클릭하세요</h3>
+            <p style="margin:0;">페이지네이션 · 컬럼 정렬 · 필터 검색 · 외래키 이동 · DDL 복사를 지원합니다.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: Interactive Schema ERD -->
+      <section class="view" id="view-erd">
+        <div class="erd-toolbar">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <strong style="font-size:13.5px;">인터랙티브 스키마 ERD</strong>
+            <span style="font-size:12px;color:var(--muted);">카드를 드래그해 배치하거나, 테이블 헤더를 더블클릭해 데이터를 확인하세요</span>
+          </div>
+          <div class="toolbar-group">
+            <button class="icon-btn" id="erdFitBtn">화면에 맞춤</button>
+            <button class="icon-btn" id="erdResetBtn">자동 정렬</button>
+            <button class="icon-btn" id="erdZoomOutBtn">−</button>
+            <span class="stat-chip" id="erdZoomLabel">100%</span>
+            <button class="icon-btn" id="erdZoomInBtn">+</button>
+          </div>
+        </div>
+        <div class="erd-canvas" id="erdCanvas">
+          <svg class="erd-svg" id="erdSvg"></svg>
+        </div>
+      </section>
+
+      <!-- VIEW 4: Engine Dashboard -->
+      <section class="view" id="view-dash">
+        <div class="dash-wrap" id="dashWrap"></div>
+      </section>
+
+      <!-- History / Favorites Drawer -->
+      <aside class="drawer" id="historyDrawer">
+        <div class="drawer-head">
+          <div class="sub-tabs">
+            <button class="sub-tab active" data-hmode="history">히스토리</button>
+            <button class="sub-tab" data-hmode="favorites">즐겨찾기</button>
+          </div>
+          <button class="icon-btn" id="closeHistoryBtn">✕</button>
+        </div>
+        <div class="drawer-body" id="historyBody"></div>
+      </aside>
+
+      <!-- Row Detail Inspector Drawer -->
+      <aside class="drawer" id="inspectorDrawer">
+        <div class="drawer-head">
+          <span id="inspectorTitle">행 상세 인스펙터</span>
+          <div style="display:flex;gap:6px;">
+            <button class="icon-btn" id="copyRowJsonBtn">JSON 복사</button>
+            <button class="icon-btn" id="closeInspectorBtn">✕</button>
+          </div>
+        </div>
+        <div class="drawer-body" id="inspectorBody"></div>
+      </aside>
+    </main>
+  </div>
+</div>
+
+<!-- Login Modal (when consolePassword is set) -->
+<div class="modal-backdrop" id="loginModal">
+  <div class="modal">
+    <h3>SeonSQL Console 인증</h3>
+    <p>콘솔 비밀번호가 설정되어 있습니다. 계속하려면 비밀번호를 입력하세요.</p>
+    <input class="search-input" id="loginPassword" type="password" placeholder="Console password" style="margin-bottom:12px;padding:9px 11px;" />
+    <div id="loginErr" style="color:var(--rose);font-size:12px;margin-bottom:10px;display:none;"></div>
+    <button class="btn-primary" id="loginSubmitBtn" style="width:100%;justify-content:center;padding:9px;">로그인</button>
+  </div>
+</div>
+
+<!-- Confirm Modal (Snapshot Restore / Destructive Actions) -->
+<div class="modal-backdrop" id="confirmModal">
+  <div class="modal">
+    <h3 id="confirmTitle">확인</h3>
+    <p id="confirmMessage" style="line-height:1.55;"></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="icon-btn" id="confirmCancelBtn">취소</button>
+      <button class="btn-primary" id="confirmOkBtn">확인</button>
+    </div>
+  </div>
+</div>
+
+<!-- Shortcuts Modal -->
+<div class="modal-backdrop" id="helpModal">
+  <div class="modal">
+    <h3>키보드 단축키</h3>
+    <p>SQL 워크스페이스에서 빠르게 작업할 수 있습니다.</p>
+    <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;margin-bottom:16px;">
+      <div style="display:flex;justify-content:space-between;"><span>쿼리 실행 (선택 영역 또는 전체)</span><span class="pill pill-muted">⌘ / Ctrl + Enter</span></div>
+      <div style="display:flex;justify-content:space-between;"><span>실행계획 분석 (EXPLAIN)</span><span class="pill pill-muted">Shift + ⌘ / Ctrl + Enter</span></div>
+      <div style="display:flex;justify-content:space-between;"><span>테이블 · 컬럼 자동완성</span><span class="pill pill-muted">Ctrl + Space</span></div>
+      <div style="display:flex;justify-content:space-between;"><span>들여쓰기 (2 spaces)</span><span class="pill pill-muted">Tab</span></div>
+      <div style="display:flex;justify-content:space-between;"><span>드로어 / 팝업 닫기</span><span class="pill pill-muted">Esc</span></div>
+    </div>
+    <button class="icon-btn" id="closeHelpBtn" style="width:100%;justify-content:center;">닫기</button>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const LS = {
+    theme: 'seonsql.console.theme',
+    tabs: 'seonsql.console.tabs.v1',
+    history: 'seonsql.console.history.v1',
+    favs: 'seonsql.console.favs.v1',
+  };
+
+  const state = {
+    info: null,
+    dbName: null,
+    schema: null,
+    view: 'sql',
+    expandedTables: new Set(),
+    selectedTable: null,
+    tbSubTab: 'data',
+    tbPaging: { limit: 50, offset: 0, orderBy: '', dir: 'DESC', filterCol: '', filterVal: '' },
+    tbLastData: null,
+    tabs: [],
+    activeTabId: null,
+    lastQueryResp: null,
+    activeStmtIdx: 0,
+    history: [],
+    favs: [],
+    historyMode: 'history',
+    inspectedRow: null,
+    erd: { nodes: {}, scale: 1, tx: 24, ty: 24, hover: null },
+    dashAutoRefresh: false,
+    dashAutoTimer: null,
+    lastMonitor: null,
+    snapshots: [],
+    lastExplain: null,
+  };
+
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const fmtNum = n => (n == null || n < 0) ? '—' : Number(n).toLocaleString();
+  const fmtShort = n => {
+    if (n == null || n < 0) return '—';
+    if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
+    if (n >= 10_000) return (n / 1_000).toFixed(1) + 'k';
+    return Number(n).toLocaleString();
+  };
+  const fmtBytes = b => {
+    if (!b) return '0 B';
+    const u = ['B', 'KB', 'MB', 'GB'];
+    let i = 0, v = Number(b);
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return (v >= 10 || i === 0 ? v.toFixed(1) : v.toFixed(2)) + ' ' + u[i];
+  };
+
+  function toast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove('show'), 2600);
+  }
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign({ 'X-SeonSQL-Console': '1' }, opts.headers || {});
+    if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    const res = await fetch(path, { ...opts, headers });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      $('loginModal').classList.add('open');
+      throw new Error('인증이 필요합니다');
+    }
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  // ---- Theme ----
+  function applyTheme(t) {
+    document.documentElement.setAttribute('data-theme', t === 'light' ? 'light' : '');
+    $('themeBtn').textContent = t === 'light' ? '다크' : '라이트';
+    localStorage.setItem(LS.theme, t);
+  }
+  applyTheme(localStorage.getItem(LS.theme) || 'dark');
+  $('themeBtn').onclick = () => applyTheme(document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light');
+
+  // ---- Load Info & Schema ----
+  async function loadInfo() {
+    const info = await api('/api/info');
+    state.info = info;
+    $('versionPill').textContent = 'v' + (info.version || '3.1.0');
+    if (info.authRequired && !info.authenticated) {
+      $('loginModal').classList.add('open');
+      return;
+    }
+    $('loginModal').classList.remove('open');
+    const sel = $('dbSelect');
+    const dbs = info.databases || [];
+    sel.innerHTML = dbs.length
+      ? dbs.map(d => `<option value="${esc(d.name)}">${esc(d.name)} (${d.mode})</option>`).join('')
+      : '<option value="">(DB 없음)</option>';
+    if (!state.dbName || !dbs.some(d => d.name === state.dbName)) {
+      state.dbName = dbs[0]?.name || null;
+    }
+    if (state.dbName) sel.value = state.dbName;
+    updateTopHitRate();
+    if (state.dbName) await loadSchema();
+  }
+
+  function currentDbInfo() {
+    return (state.info?.databases || []).find(d => d.name === state.dbName) || null;
+  }
+
+  function updateTopHitRate() {
+    const db = currentDbInfo();
+    if (!db) return;
+    const total = (db.indexHits || 0) + (db.fullScans || 0);
+    const pill = $('hitRatePill');
+    if (total === 0) {
+      pill.textContent = 'Hit —';
+      return;
+    }
+    const pct = ((db.indexHits / total) * 100).toFixed(1);
+    pill.textContent = `Hit ${pct}%`;
+    pill.title = `Index Hits: ${fmtNum(db.indexHits)} / Full Scans: ${fmtNum(db.fullScans)}`;
+  }
+
+  async function loadSchema() {
+    if (!state.dbName) return;
+    state.schema = await api(`/api/db/${encodeURIComponent(state.dbName)}/schema`);
+    renderSidebar();
+    renderQuickChips();
+    if (state.view === 'dash') renderDashboard();
+    if (state.view === 'erd') renderErd();
+    if (state.view === 'table' && state.selectedTable) loadTableView();
+  }
+
+  // ---- Sidebar ----
+  function renderSidebar() {
+    const tree = $('schemaTree');
+    const q = $('schemaSearch').value.trim().toLowerCase();
+    const tables = state.schema?.tables || [];
+    const seqs = state.schema?.sequences || [];
+    $('sidebarMeta').textContent = `${tables.length} tables`;
+
+    const filtered = tables.filter(t =>
+      !q || t.name.toLowerCase().includes(q) || t.columns.some(c => c.name.toLowerCase().includes(q))
+    );
+
+    let html = filtered.map(t => {
+      const open = state.expandedTables.has(t.name) || (q && !t.name.toLowerCase().includes(q));
+      const fkCols = new Set(t.foreignKeys.flatMap(f => f.columns));
+      const idxCols = new Set(t.indexes.filter(i => !i.primary).flatMap(i => i.columns));
+      const colsHtml = t.columns.map(c => {
+        let badge = '<span class="cb-dot"></span>';
+        if (c.primaryKey) badge = '<span class="col-badge cb-pk">PK</span>';
+        else if (fkCols.has(c.name)) badge = '<span class="col-badge cb-fk">FK</span>';
+        else if (idxCols.has(c.name)) badge = '<span class="col-badge cb-idx">IX</span>';
+        return `<div class="tree-col" data-insert="${esc(c.name)}" title="${esc(c.name)} ${esc(c.type)} ${c.nullable ? 'NULL' : 'NOT NULL'}">
+          ${badge}<span class="col-name">${esc(c.name)}</span><span class="col-type">${esc(c.baseType)}</span>
+        </div>`;
+      }).join('');
+      return `<div class="tree-table">
+        <div class="tree-row ${state.selectedTable === t.name ? 'selected' : ''}" data-table="${esc(t.name)}">
+          <span class="tree-chevron ${open ? 'open' : ''}" data-toggle="${esc(t.name)}">▶</span>
+          <span class="tree-name" title="${esc(t.name)}">${esc(t.name)}</span>
+          <span class="tree-count">${fmtShort(t.rowCount)}</span>
+          <span class="tree-quick" data-quick-sql="${esc(t.name)}">SQL</span>
+        </div>
+        <div class="tree-cols ${open ? 'open' : ''}">${colsHtml}</div>
+      </div>`;
+    }).join('');
+
+    if (seqs.length) {
+      html += `<div class="seq-section"><div class="seq-head">Sequences (${seqs.length})</div>` +
+        seqs.map(s => `<div class="tree-col"><span class="col-badge cb-idx">SQ</span><span class="col-name">${esc(s.name)}</span><span class="col-type">next ${fmtNum(s.nextValue)}</span></div>`).join('') +
+        `</div>`;
+    }
+    tree.innerHTML = html || '<div style="padding:20px;text-align:center;color:var(--muted);">테이블이 없습니다</div>';
+  }
+
+  $('schemaTree').addEventListener('click', e => {
+    const toggle = e.target.closest('[data-toggle]');
+    if (toggle) {
+      e.stopPropagation();
+      const name = toggle.dataset.toggle;
+      state.expandedTables.has(name) ? state.expandedTables.delete(name) : state.expandedTables.add(name);
+      renderSidebar();
+      return;
+    }
+    const qsql = e.target.closest('[data-quick-sql]');
+    if (qsql) {
+      e.stopPropagation();
+      const t = qsql.dataset.quickSql;
+      switchView('sql');
+      setEditorText(`SELECT *\nFROM ${t}\nLIMIT 50;`);
+      runSql();
+      return;
+    }
+    const col = e.target.closest('[data-insert]');
+    if (col) {
+      insertAtCursor(col.dataset.insert);
+      toast(`컬럼 '${col.dataset.insert}' 삽입됨`);
+      return;
+    }
+    const row = e.target.closest('[data-table]');
+    if (row) {
+      openTableBrowser(row.dataset.table);
+    }
+  });
+  $('schemaSearch').addEventListener('input', renderSidebar);
+
+  function renderQuickChips() {
+    const tables = (state.schema?.tables || []).slice(0, 5);
+    $('quickChips').innerHTML = tables.map(t =>
+      `<button class="chip" data-chip-sql="SELECT * FROM ${esc(t.name)} LIMIT 50;">SELECT * FROM ${esc(t.name)}</button>`
+    ).join('');
+  }
+  $('quickChips').addEventListener('click', e => {
+    const c = e.target.closest('[data-chip-sql]');
+    if (!c) return;
+    setEditorText(c.dataset.chipSql);
+    runSql();
+  });
+
+  // ---- Navigation ----
+  function stopDashPolling() {
+    if (state.dashAutoTimer) {
+      clearInterval(state.dashAutoTimer);
+      state.dashAutoTimer = null;
+    }
+  }
+  function syncDashPolling() {
+    stopDashPolling();
+    if (state.view === 'dash' && state.dashAutoRefresh && state.dbName) {
+      state.dashAutoTimer = setInterval(() => {
+        if (state.view === 'dash' && state.dbName) pollLiveMonitor();
+      }, 2000);
+    }
+  }
+  function switchView(name) {
+    state.view = name;
+    document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.view === name));
+    document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
+    if (name !== 'dash') stopDashPolling();
+    if (name === 'erd') renderErd();
+    if (name === 'dash') { refreshInfoAndDash(); syncDashPolling(); }
+    if (name === 'table' && !state.selectedTable && state.schema?.tables?.length) {
+      openTableBrowser(state.schema.tables[0].name);
+    }
+  }
+  $('navTabs').addEventListener('click', e => {
+    const btn = e.target.closest('[data-view]');
+    if (btn) switchView(btn.dataset.view);
+  });
+
+  // ---- SQL Tabs & Persistence ----
+  function initTabs() {
+    try { state.tabs = JSON.parse(localStorage.getItem(LS.tabs) || '[]'); } catch { state.tabs = []; }
+    if (!state.tabs.length) {
+      state.tabs = [{ id: 'tab-1', title: 'Query 1', sql: '-- SeonSQL Console\n-- Cmd+Enter 로 실행, Ctrl+Space 로 자동완성\n' }];
+    }
+    state.activeTabId = state.tabs[0].id;
+    try { state.history = JSON.parse(localStorage.getItem(LS.history) || '[]'); } catch { state.history = []; }
+    try { state.favs = JSON.parse(localStorage.getItem(LS.favs) || '[]'); } catch { state.favs = []; }
+    renderWsTabs();
+    loadActiveTab();
+  }
+  function saveTabs() { localStorage.setItem(LS.tabs, JSON.stringify(state.tabs)); }
+  function activeTab() { return state.tabs.find(t => t.id === state.activeTabId) || state.tabs[0]; }
+  function renderWsTabs() {
+    $('wsTabs').innerHTML = state.tabs.map(t =>
+      `<div class="ws-tab ${t.id === state.activeTabId ? 'active' : ''}" data-tid="${esc(t.id)}">
+        <span>${esc(t.title)}</span>
+        ${state.tabs.length > 1 ? `<span class="ws-tab-x" data-close-tid="${esc(t.id)}">×</span>` : ''}
+      </div>`
+    ).join('') + `<button class="ws-add" id="addWsTabBtn" title="새 쿼리 탭">+</button>`;
+  }
+  function loadActiveTab() {
+    const t = activeTab();
+    $('sqlEditor').value = t.sql || '';
+    updateGutter();
+  }
+  function setEditorText(sql) {
+    $('sqlEditor').value = sql;
+    activeTab().sql = sql;
+    saveTabs();
+    updateGutter();
+  }
+  $('wsTabs').addEventListener('click', e => {
+    const closeBtn = e.target.closest('[data-close-tid]');
+    if (closeBtn) {
+      e.stopPropagation();
+      const id = closeBtn.dataset.closeTid;
+      state.tabs = state.tabs.filter(t => t.id !== id);
+      if (state.activeTabId === id) state.activeTabId = state.tabs[0].id;
+      saveTabs(); renderWsTabs(); loadActiveTab();
+      return;
+    }
+    if (e.target.id === 'addWsTabBtn') {
+      const idx = state.tabs.length + 1;
+      const nt = { id: 'tab-' + Date.now(), title: 'Query ' + idx, sql: '' };
+      state.tabs.push(nt);
+      state.activeTabId = nt.id;
+      saveTabs(); renderWsTabs(); loadActiveTab();
+      $('sqlEditor').focus();
+      return;
+    }
+    const tab = e.target.closest('[data-tid]');
+    if (tab) {
+      state.activeTabId = tab.dataset.tid;
+      renderWsTabs(); loadActiveTab();
+    }
+  });
+
+  // ---- SQL Editor Gutter, Keybindings & Autocomplete ----
+  const editor = $('sqlEditor');
+  function updateGutter() {
+    const lines = Math.max(1, editor.value.split('\n').length);
+    let out = '';
+    for (let i = 1; i <= lines; i++) out += i + '\n';
+    $('editorGutter').textContent = out;
+  }
+  editor.addEventListener('scroll', () => { $('editorGutter').scrollTop = editor.scrollTop; });
+  editor.addEventListener('input', () => {
+    activeTab().sql = editor.value;
+    saveTabs();
+    updateGutter();
+    maybeShowAutocomplete(false);
+  });
+
+  function insertAtCursor(text) {
+    const s = editor.selectionStart, e = editor.selectionEnd;
+    editor.value = editor.value.slice(0, s) + text + editor.value.slice(e);
+    editor.selectionStart = editor.selectionEnd = s + text.length;
+    activeTab().sql = editor.value;
+    saveTabs();
+    updateGutter();
+    editor.focus();
+  }
+
+  let acItems = [], acIdx = 0;
+  const SQL_KW = ['SELECT','FROM','WHERE','ORDER BY','GROUP BY','HAVING','LIMIT','OFFSET','JOIN','LEFT JOIN','INNER JOIN','ON','AND','OR','IN','IS NULL','IS NOT NULL','COUNT(*)','SUM(','AVG(','MAX(','MIN(','INSERT INTO','VALUES','UPDATE','SET','DELETE FROM','CREATE TABLE','CREATE INDEX','DESC','ASC','DISTINCT','AS'];
+
+  function getWordContext() {
+    const pos = editor.selectionStart;
+    const before = editor.value.slice(0, pos);
+    const m = before.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
+    const prefix = m ? m[1] : '';
+    const prevWordMatch = before.slice(0, pos - prefix.length).trimEnd().match(/([A-Za-z_]+)$/);
+    const prevWord = prevWordMatch ? prevWordMatch[1].toUpperCase() : '';
+    return { prefix, start: pos - prefix.length, pos, prevWord };
+  }
+
+  function maybeShowAutocomplete(force) {
+    const ctx = getWordContext();
+    const tables = state.schema?.tables || [];
+    const wantTable = ['FROM', 'JOIN', 'INTO', 'UPDATE', 'TABLE'].includes(ctx.prevWord);
+    if (!force && !wantTable && ctx.prefix.length < 2) { hideAc(); return; }
+
+    const p = ctx.prefix.toLowerCase();
+    const list = [];
+    for (const t of tables) {
+      if (!p || t.name.toLowerCase().includes(p)) list.push({ label: t.name, kind: 'TABLE', score: wantTable ? 0 : 1 });
+      if (!wantTable) {
+        for (const c of t.columns) {
+          if (p && c.name.toLowerCase().includes(p)) list.push({ label: c.name, kind: t.name, score: 2 });
+        }
+      }
+    }
+    if (!wantTable) {
+      for (const kw of SQL_KW) {
+        if (p && kw.toLowerCase().startsWith(p)) list.push({ label: kw, kind: 'SQL', score: 3 });
+      }
+    }
+    // Deduplicate
+    const seen = new Set();
+    acItems = list.sort((a, b) => a.score - b.score || a.label.localeCompare(b.label))
+      .filter(i => { const k = i.label + ':' + i.kind; if (seen.has(k)) return false; seen.add(k); return true; })
+      .slice(0, 14);
+    if (!acItems.length) { hideAc(); return; }
+    acIdx = 0;
+    renderAcPopup();
+  }
+
+  function renderAcPopup() {
+    const pop = $('acPopup');
+    pop.innerHTML = acItems.map((it, i) =>
+      `<div class="ac-item ${i === acIdx ? 'active' : ''}" data-aci="${i}"><span>${esc(it.label)}</span><span class="ac-kind">${esc(it.kind)}</span></div>`
+    ).join('');
+    // Position near bottom-left of caret line
+    const linesBefore = editor.value.slice(0, editor.selectionStart).split('\n');
+    const top = Math.min($('editorPane').clientHeight - 160, Math.max(24, linesBefore.length * 20 - editor.scrollTop + 14));
+    const left = Math.min($('editorPane').clientWidth - 260, Math.max(54, linesBefore[linesBefore.length - 1].length * 7.8 + 54));
+    pop.style.top = top + 'px';
+    pop.style.left = left + 'px';
+    pop.style.display = 'block';
+  }
+  function hideAc() { $('acPopup').style.display = 'none'; acItems = []; }
+  function acceptAc(idx) {
+    const item = acItems[idx];
+    if (!item) return;
+    const ctx = getWordContext();
+    editor.value = editor.value.slice(0, ctx.start) + item.label + editor.value.slice(ctx.pos);
+    editor.selectionStart = editor.selectionEnd = ctx.start + item.label.length;
+    activeTab().sql = editor.value;
+    saveTabs(); updateGutter(); hideAc(); editor.focus();
+  }
+  $('acPopup').addEventListener('mousedown', e => {
+    const it = e.target.closest('[data-aci]');
+    if (it) { e.preventDefault(); acceptAc(Number(it.dataset.aci)); }
+  });
+
+  editor.addEventListener('keydown', e => {
+    if ($('acPopup').style.display === 'block') {
+      if (e.key === 'ArrowDown') { e.preventDefault(); acIdx = (acIdx + 1) % acItems.length; renderAcPopup(); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); acIdx = (acIdx - 1 + acItems.length) % acItems.length; renderAcPopup(); return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); acceptAc(acIdx); return; }
+      if (e.key === 'Escape') { e.preventDefault(); hideAc(); return; }
+    }
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'Enter') { e.preventDefault(); runExplain(false); return; }
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); runSql(); return; }
+    if (e.ctrlKey && e.code === 'Space') { e.preventDefault(); maybeShowAutocomplete(true); return; }
+    if (e.key === 'Tab') { e.preventDefault(); insertAtCursor('  '); }
+  });
+
+  // ---- Execute SQL ----
+  async function runSql() {
+    if (!state.dbName) { toast('연결된 DB가 없습니다'); return; }
+    const sel = editor.value.slice(editor.selectionStart, editor.selectionEnd).trim();
+    const sql = sel || editor.value.trim();
+    if (!sql) { toast('실행할 SQL을 입력하세요'); return; }
+
+    const btn = $('runSqlBtn');
+    btn.disabled = true;
+    $('resultMeta').innerHTML = '<span class="pill pill-info">실행 중...</span>';
+    try {
+      const maxRows = Number($('maxRowsSelect').value) || 500;
+      const resp = await api(`/api/db/${encodeURIComponent(state.dbName)}/query`, {
+        method: 'POST',
+        body: JSON.stringify({ sql, maxRows }),
+      });
+      state.lastQueryResp = resp;
+      state.activeStmtIdx = Math.max(0, (resp.results?.length || 1) - 1);
+      pushHistory(sql, resp);
+      renderQueryResult();
+      // Refresh schema if DDL or writes occurred
+      const didMutate = (resp.results || []).some(r => r.ok && r.type === 'UPDATE');
+      const refreshedInfo = await api('/api/info');
+      state.info = refreshedInfo;
+      updateTopHitRate();
+      if (didMutate) await loadSchema();
+    } catch (err) {
+      $('resultMeta').innerHTML = `<span class="pill pill-err">오류</span>`;
+      $('stmtTabs').style.display = 'none';
+      $('sqlGridWrap').innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function renderQueryResult() {
+    const resp = state.lastQueryResp;
+    if (!resp || !resp.results || !resp.results.length) return;
+    const tabsEl = $('stmtTabs');
+    if (resp.results.length > 1) {
+      tabsEl.style.display = 'flex';
+      tabsEl.innerHTML = resp.results.map((r, i) => {
+        const label = r.ok ? (r.type === 'RESULT_SET' ? `#${i+1} ${r.rowCount}행` : `#${i+1} ${r.affectedRows}건 변경`) : `#${i+1} 오류`;
+        return `<button class="stmt-tab ${i === state.activeStmtIdx ? 'active' : ''} ${r.ok ? '' : 'err'}" data-si="${i}">${label} (${r.durationMs}ms)</button>`;
+      }).join('');
+    } else {
+      tabsEl.style.display = 'none';
+    }
+
+    const cur = resp.results[state.activeStmtIdx] || resp.results[0];
+    if (!cur.ok) {
+      $('resultMeta').innerHTML = `<span class="pill pill-err">SQL Error ${esc(cur.sqlState || '')}</span><span class="pill pill-muted">${cur.durationMs} ms</span>`;
+      $('sqlGridWrap').innerHTML = `<div class="error-box">${esc(cur.error)}</div>`;
+      return;
+    }
+
+    const scanBadge = cur.fullScansDelta > 0
+      ? `<span class="pill pill-warn" title="이 쿼리 실행 중 풀스캔 ${cur.fullScansDelta}회 발생">Full Scan (+${cur.fullScansDelta})</span>`
+      : (cur.indexHitsDelta > 0 ? `<span class="pill pill-ok" title="이 쿼리 실행 중 인덱스 히트 ${cur.indexHitsDelta}회">Index Hit (+${cur.indexHitsDelta})</span>` : '');
+
+    if (cur.type === 'UPDATE') {
+      $('resultMeta').innerHTML = `<span class="pill pill-ok">✓ 완료</span><span class="pill pill-info">${fmtNum(cur.affectedRows)} rows affected</span><span class="pill pill-muted">${cur.durationMs} ms</span>${scanBadge}`;
+      $('sqlGridWrap').innerHTML = `<div class="empty-state"><h3>정상 실행되었습니다</h3><p style="margin:0;font-family:var(--mono);">${fmtNum(cur.affectedRows)}행이 반영되었습니다 (${cur.durationMs} ms)</p></div>`;
+      return;
+    }
+
+    const trunc = cur.truncated ? `<span class="pill pill-warn">상위 ${fmtNum(cur.rowCount)}행만 표시</span>` : '';
+    $('resultMeta').innerHTML = `<span class="pill pill-ok">✓ ${fmtNum(cur.rowCount)} rows</span><span class="pill pill-muted">${cur.durationMs} ms</span>${scanBadge}${trunc}`;
+    renderDataGrid($('sqlGridWrap'), cur.columns, cur.rows, $('resultFilter').value.trim().toLowerCase());
+  }
+
+  $('stmtTabs').addEventListener('click', e => {
+    const b = e.target.closest('[data-si]');
+    if (!b) return;
+    state.activeStmtIdx = Number(b.dataset.si);
+    renderQueryResult();
+  });
+  $('resultFilter').addEventListener('input', () => {
+    if (state.lastQueryResp) renderQueryResult();
+  });
+
+  function renderDataGrid(container, columns, rows, filterText = '', sortOpts = null) {
+    const f = filterText || '';
+    const visible = f
+      ? rows.filter(r => r.some(v => v != null && String(v).toLowerCase().includes(f)))
+      : rows;
+
+    if (!visible.length) {
+      container.innerHTML = `<div class="empty-state"><h3>결과 행이 없습니다</h3><p style="margin:0;">${f ? '필터 조건에 맞는 행이 없습니다.' : '0 rows returned'}</p></div>`;
+      return;
+    }
+
+    const headHtml = `<th class="rownum">#</th>` + columns.map(c => {
+      const sortable = sortOpts ? 'sortable' : '';
+      const arrow = sortOpts && sortOpts.orderBy === c.name ? (sortOpts.dir === 'DESC' ? ' ↓' : ' ↑') : '';
+      return `<th class="${sortable}" ${sortOpts ? `data-sort-col="${esc(c.name)}"` : ''}>${esc(c.name)}${arrow}<span class="th-type">${esc(c.type || '')}</span></th>`;
+    }).join('');
+
+    const bodyHtml = visible.map((row, rIdx) => {
+      const tds = row.map((v, cIdx) => {
+        const type = columns[cIdx]?.type || '';
+        const isNum = ['INT', 'BIGINT', 'DOUBLE', 'DECIMAL'].includes(type);
+        if (v === null || v === undefined) {
+          return `<td class="${isNum ? 'num' : ''}"><span class="null-val">NULL</span></td>`;
+        }
+        if (typeof v === 'boolean') {
+          return `<td><span class="${v ? 'bool-t' : 'bool-f'}">${v}</span></td>`;
+        }
+        return `<td class="${isNum ? 'num' : ''}" title="${esc(v)}">${esc(v)}</td>`;
+      }).join('');
+      return `<tr data-ridx="${rIdx}"><td class="rownum">${(sortOpts ? sortOpts.offset : 0) + rIdx + 1}</td>${tds}</tr>`;
+    }).join('');
+
+    container.innerHTML = `<table class="grid"><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table>`;
+    container.querySelectorAll('tbody tr').forEach((tr, i) => {
+      tr.onclick = () => {
+        container.querySelectorAll('tbody tr.selected').forEach(x => x.classList.remove('selected'));
+        tr.classList.add('selected');
+        openInspector(columns, visible[i]);
+      };
+    });
+  }
+
+  // ---- Row Inspector ----
+  function openInspector(columns, row) {
+    state.inspectedRow = { columns, row };
+    $('inspectorTitle').textContent = `행 상세 인스펙터 (${columns.length}개 컬럼)`;
+    $('inspectorBody').innerHTML = columns.map((c, i) => {
+      const raw = row[i];
+      let display = raw === null || raw === undefined ? 'NULL' : String(raw);
+      if (typeof raw === 'string' && (raw.startsWith('{') || raw.startsWith('['))) {
+        try { display = JSON.stringify(JSON.parse(raw), null, 2); } catch {}
+      }
+      return `<div class="insp-field">
+        <div class="insp-label">
+          <span><strong>${esc(c.name)}</strong> · ${esc(c.type || '')}</span>
+          <button class="icon-btn" style="padding:2px 6px;font-size:10.5px;" data-copy-idx="${i}">복사</button>
+        </div>
+        <div class="insp-val">${raw === null || raw === undefined ? '<span class="null-val">NULL</span>' : esc(display)}</div>
+      </div>`;
+    }).join('');
+    $('inspectorDrawer').classList.add('open');
+  }
+  $('inspectorBody').addEventListener('click', e => {
+    const b = e.target.closest('[data-copy-idx]');
+    if (!b || !state.inspectedRow) return;
+    const v = state.inspectedRow.row[Number(b.dataset.copyIdx)];
+    navigator.clipboard.writeText(v == null ? '' : String(v));
+    toast('클립보드에 복사되었습니다');
+  });
+  $('copyRowJsonBtn').onclick = () => {
+    if (!state.inspectedRow) return;
+    const obj = {};
+    state.inspectedRow.columns.forEach((c, i) => obj[c.name] = state.inspectedRow.row[i]);
+    navigator.clipboard.writeText(JSON.stringify(obj, null, 2));
+    toast('행 JSON이 복사되었습니다');
+  };
+  $('closeInspectorBtn').onclick = () => $('inspectorDrawer').classList.remove('open');
+
+  // ---- Export CSV / JSON ----
+  function currentResultSet() {
+    const cur = state.lastQueryResp?.results?.[state.activeStmtIdx];
+    return (cur && cur.ok && cur.type === 'RESULT_SET') ? cur : null;
+  }
+  function toCsv(cols, rows) {
+    const cell = v => {
+      if (v == null) return '';
+      const s = String(v);
+      return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    };
+    return [cols.map(c => cell(c.name)).join(','), ...rows.map(r => r.map(cell).join(','))].join('\n');
+  }
+  $('copyCsvBtn').onclick = () => {
+    const rs = currentResultSet(); if (!rs) return toast('복사할 결과가 없습니다');
+    navigator.clipboard.writeText(toCsv(rs.columns, rs.rows)); toast('CSV가 복사되었습니다');
+  };
+  $('copyJsonBtn').onclick = () => {
+    const rs = currentResultSet(); if (!rs) return toast('복사할 결과가 없습니다');
+    const arr = rs.rows.map(r => Object.fromEntries(rs.columns.map((c, i) => [c.name, r[i]])));
+    navigator.clipboard.writeText(JSON.stringify(arr, null, 2)); toast('JSON이 복사되었습니다');
+  };
+  $('downloadCsvBtn').onclick = () => {
+    const rs = currentResultSet(); if (!rs) return toast('다운로드할 결과가 없습니다');
+    const blob = new Blob(['\ufeff' + toCsv(rs.columns, rs.rows)], { type: 'text/csv;charset=utf-8;' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'seonsql_result.csv'; a.click();
+  };
+
+  // ---- History & Favorites ----
+  function pushHistory(sql, resp) {
+    const first = resp.results?.[0];
+    state.history.unshift({
+      sql, at: new Date().toLocaleTimeString(),
+      ms: resp.totalDurationMs, ok: first ? first.ok : true,
+    });
+    state.history = state.history.slice(0, 50);
+    localStorage.setItem(LS.history, JSON.stringify(state.history));
+    if ($('historyDrawer').classList.contains('open')) renderHistoryDrawer();
+  }
+  function renderHistoryDrawer() {
+    const body = $('historyBody');
+    const list = state.historyMode === 'history' ? state.history : state.favs;
+    if (!list.length) {
+      body.innerHTML = `<div class="empty-state" style="height:220px;"><p>${state.historyMode === 'history' ? '실행 히스토리가 없습니다' : '저장된 즐겨찾기가 없습니다'}</p></div>`;
+      return;
+    }
+    body.innerHTML = list.map((item, i) => `
+      <div class="hist-item" data-hidx="${i}">
+        <div class="hist-sql">${esc(item.sql)}</div>
+        <div class="hist-meta">
+          <span>${esc(item.at || item.name || '')} ${item.ms != null ? '· ' + item.ms + 'ms' : ''}</span>
+          ${state.historyMode === 'favorites' ? `<button class="icon-btn" style="padding:1px 6px;font-size:10px;" data-del-fav="${i}">삭제</button>` : `<span class="pill ${item.ok ? 'pill-ok' : 'pill-err'}" style="padding:1px 5px;font-size:10px;">${item.ok ? 'OK' : 'ERR'}</span>`}
+        </div>
+      </div>`).join('');
+  }
+  $('historyBtn').onclick = () => { $('historyDrawer').classList.toggle('open'); renderHistoryDrawer(); };
+  $('closeHistoryBtn').onclick = () => $('historyDrawer').classList.remove('open');
+  $('historyDrawer').addEventListener('click', e => {
+    const m = e.target.closest('[data-hmode]');
+    if (m) {
+      state.historyMode = m.dataset.hmode;
+      $('historyDrawer').querySelectorAll('[data-hmode]').forEach(b => b.classList.toggle('active', b === m));
+      renderHistoryDrawer(); return;
+    }
+    const del = e.target.closest('[data-del-fav]');
+    if (del) {
+      e.stopPropagation();
+      state.favs.splice(Number(del.dataset.delFav), 1);
+      localStorage.setItem(LS.favs, JSON.stringify(state.favs));
+      renderHistoryDrawer(); return;
+    }
+    const it = e.target.closest('[data-hidx]');
+    if (it) {
+      const list = state.historyMode === 'history' ? state.history : state.favs;
+      setEditorText(list[Number(it.dataset.hidx)].sql);
+      $('historyDrawer').classList.remove('open');
+      editor.focus();
+    }
+  });
+  $('saveFavBtn').onclick = () => {
+    const sql = editor.value.trim();
+    if (!sql) return toast('저장할 SQL이 비어 있습니다');
+    state.favs.unshift({ sql, at: new Date().toLocaleDateString() });
+    state.favs = state.favs.slice(0, 30);
+    localStorage.setItem(LS.favs, JSON.stringify(state.favs));
+    toast('즐겨찾기에 저장되었습니다');
+  };
+
+  // ---- Simple SQL Formatter ----
+  $('formatSqlBtn').onclick = () => {
+    let s = editor.value.trim();
+    if (!s) return;
+    s = s.replace(/\s+/g, ' ');
+    const breaks = ['SELECT','FROM','WHERE','INNER JOIN','LEFT JOIN','RIGHT JOIN','JOIN','GROUP BY','HAVING','ORDER BY','LIMIT','OFFSET','SET','VALUES'];
+    for (const kw of breaks) {
+      s = s.replace(new RegExp('\\s+(' + kw.replace(' ', '\\s+') + ')\\b', 'gi'), '\n' + kw);
+    }
+    s = s.replace(/\s+(AND|OR)\b/gi, '\n  $1');
+    setEditorText(s.trim());
+  };
+  $('clearSqlBtn').onclick = () => { setEditorText(''); editor.focus(); };
+  $('runSqlBtn').onclick = runSql;
+  $('explainSqlBtn').onclick = () => runExplain(false);
+  $('explainAnalyzeBtn').onclick = () => runExplain(true);
+
+  // ---- EXPLAIN Execution Plan Visualizer ----
+  async function runExplain(analyze) {
+    if (!state.dbName) { toast('연결된 DB가 없습니다'); return; }
+    const sel = editor.value.slice(editor.selectionStart, editor.selectionEnd).trim();
+    const sql = sel || editor.value.trim();
+    if (!sql) { toast('분석할 SQL을 입력하세요'); return; }
+
+    $('explainSqlBtn').disabled = true;
+    $('explainAnalyzeBtn').disabled = true;
+    $('stmtTabs').style.display = 'none';
+    $('resultMeta').innerHTML = `<span class="pill pill-info">${analyze ? 'EXPLAIN ANALYZE 실행 중...' : '실행계획 분석 중...'}</span>`;
+    try {
+      const plan = await api(`/api/db/${encodeURIComponent(state.dbName)}/explain`, {
+        method: 'POST',
+        body: JSON.stringify({ sql, analyze }),
+      });
+      state.lastExplain = plan;
+      state.lastQueryResp = null;
+      renderExplainPlan(plan);
+      if (analyze) {
+        state.info = await api('/api/info');
+        updateTopHitRate();
+      }
+    } catch (err) {
+      $('resultMeta').innerHTML = `<span class="pill pill-err">EXPLAIN 오류</span>`;
+      $('sqlGridWrap').innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+    } finally {
+      $('explainSqlBtn').disabled = false;
+      $('explainAnalyzeBtn').disabled = false;
+    }
+  }
+
+  function accessBadgeClass(accessType) {
+    if (['INDEX_SCAN', 'INDEX_ORDERED_LIMIT', 'INDEX_ONLY_AGGREGATE', 'EXPRESSION_ONLY'].includes(accessType)) return 'pill-ok';
+    if (accessType === 'FULL_TABLE_SCAN') return 'pill-warn';
+    return 'pill-info';
+  }
+
+  function stepBadgeClass(badge) {
+    if (badge === 'FAST' || badge === 'OK') return 'pill-ok';
+    if (badge === 'WARN') return 'pill-warn';
+    return 'pill-info';
+  }
+
+  function renderExplainPlan(plan) {
+    const accessType = plan.accessType || 'UNKNOWN';
+    const analyzePill = plan.analyze && !plan.analyze.skipped && !plan.analyze.error
+      ? `<span class="pill pill-info">실측 ${plan.analyze.actualMs} ms · ${fmtNum(plan.analyze.actualRows)} rows</span>`
+      : '';
+    $('resultMeta').innerHTML = `
+      <span class="pill pill-info">EXPLAIN${plan.analyze ? ' ANALYZE' : ''}</span>
+      <span class="pill ${accessBadgeClass(accessType)}">${esc(accessType)}</span>
+      ${plan.targetTable ? `<span class="pill pill-muted">${esc(plan.targetTable)}</span>` : ''}
+      ${analyzePill}`;
+
+    const summaryCards = [
+      { k: 'Access Type', v: accessType },
+      plan.targetTable ? { k: '대상 테이블', v: `${plan.targetTable}${plan.tablePages != null ? ' (' + fmtNum(plan.tablePages) + 'p)' : ''}` } : null,
+      plan.indexName ? { k: '사용 인덱스', v: `${plan.indexName}${plan.indexColumns?.length ? ' (' + plan.indexColumns.join(', ') + ')' : ''}${plan.scanDirection ? ' · ' + plan.scanDirection : ''}` } : null,
+      plan.columnsRead != null && plan.totalColumns != null
+        ? { k: '컬럼 디코딩', v: `${plan.columnsRead} / ${plan.totalColumns}${plan.partialColumnDecode ? ' (부분 디코딩)' : ' (전체)'}` } : null,
+      plan.pageBoundsEligible ? { k: 'PageBounds', v: 'Min/Max 스킵 활성' } : null,
+      plan.streamingAggregation ? { k: 'Aggregation', v: 'Streaming 누적 집계' } : null,
+    ].filter(Boolean);
+
+    let analyzeHtml = '';
+    if (plan.analyze) {
+      const a = plan.analyze;
+      if (a.skipped) {
+        analyzeHtml = `<div class="plan-analyze"><span style="color:var(--muted);font-size:12px;">${esc(a.reason)}</span></div>`;
+      } else if (a.error) {
+        analyzeHtml = `<div class="error-box" style="margin:0;">EXPLAIN ANALYZE 실행 오류: ${esc(a.error)}</div>`;
+      } else {
+        const scanTag = a.fullScansDelta > 0
+          ? `<span class="pill pill-warn">Full Scan +${a.fullScansDelta}</span>`
+          : (a.indexHitsDelta > 0 ? `<span class="pill pill-ok">Index Hit +${a.indexHitsDelta}</span>` : `<span class="pill pill-muted">스캔 0</span>`);
+        analyzeHtml = `<div class="plan-analyze">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <strong style="font-size:12.5px;">실측 결과 (EXPLAIN ANALYZE)</strong>
+            ${scanTag}
+          </div>
+          <div style="display:flex;align-items:center;gap:14px;font-family:var(--mono);font-size:12px;">
+            <span>소요시간 <strong>${a.actualMs} ms</strong></span>
+            <span>반환 행 <strong>${fmtNum(a.actualRows)}</strong></span>
+            <span>Index Hits <strong>+${a.indexHitsDelta}</strong></span>
+            <span>Full Scans <strong>+${a.fullScansDelta}</strong></span>
+          </div>
+        </div>`;
+      }
+    }
+
+    const steps = plan.steps || [];
+    const pipelineHtml = steps.map((st, idx) => `
+      ${idx > 0 ? '<div class="plan-connector"></div>' : ''}
+      <div class="plan-step b-${esc(st.badge || 'INFO')}">
+        <div class="plan-step-head">
+          <div class="plan-step-title">
+            <span class="plan-step-num">${idx + 1}</span>
+            <span>${esc(st.title)}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span class="pill pill-muted">${esc(st.kind)}</span>
+            <span class="pill ${stepBadgeClass(st.badge)}">${esc(st.badge)}</span>
+          </div>
+        </div>
+        <div class="plan-step-detail">${esc(st.detail)}</div>
+      </div>`).join('');
+
+    const hintsHtml = (plan.hints || []).map((h, i) => {
+      const m = h.match(/(CREATE\s+INDEX\s+[^;]+;)/i);
+      const insertBtn = m ? `<button class="icon-btn" data-insert-hint="${i}" style="flex-shrink:0;">에디터에 삽입</button>` : '';
+      return `<div class="plan-hint"><span>${esc(h)}</span>${insertBtn}</div>`;
+    }).join('');
+
+    $('sqlGridWrap').innerHTML = `<div class="plan-wrap">
+      <div class="plan-summary">
+        ${summaryCards.map(c => `<div class="plan-stat"><div class="plan-stat-k">${esc(c.k)}</div><div class="plan-stat-v">${esc(c.v)}</div></div>`).join('')}
+      </div>
+      ${analyzeHtml}
+      <div class="card">
+        <div class="card-head">
+          <span>실행 파이프라인 (${steps.length}단계)</span>
+          <span style="font-size:11px;font-family:var(--mono);color:var(--muted);">${esc(plan.statementType || '')}</span>
+        </div>
+        <div style="padding:14px;" class="plan-pipeline">${pipelineHtml || '<div class="mon-empty">단계 정보 없음</div>'}</div>
+      </div>
+      ${hintsHtml}
+    </div>`;
+
+    $('sqlGridWrap').querySelectorAll('[data-insert-hint]').forEach(btn => {
+      btn.onclick = () => {
+        const h = (plan.hints || [])[Number(btn.dataset.insertHint)] || '';
+        const m = h.match(/(CREATE\s+INDEX\s+[^;]+;)/i);
+        if (m) {
+          const cur = editor.value.trim();
+          setEditorText(cur ? cur + '\n\n' + m[1] : m[1]);
+          toast('권장 CREATE INDEX 문이 에디터에 추가되었습니다');
+        }
+      };
+    });
+  }
+
+  // ---- Draggable Horizontal Splitter ----
+  (function initSplitter() {
+    const sp = $('splitter'), ep = $('editorPane');
+    let dragging = false, startY = 0, startH = 0;
+    sp.addEventListener('mousedown', e => { dragging = true; startY = e.clientY; startH = ep.offsetHeight; document.body.style.userSelect = 'none'; });
+    window.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      const h = Math.max(130, Math.min(window.innerHeight - 240, startH + (e.clientY - startY)));
+      ep.style.height = h + 'px';
+    });
+    window.addEventListener('mouseup', () => { dragging = false; document.body.style.userSelect = ''; });
+  })();
+
+  // ---- VIEW 2: Table Browser ----
+  function openTableBrowser(tableName) {
+    state.selectedTable = tableName;
+    const meta = (state.schema?.tables || []).find(t => t.name === tableName);
+    state.tbPaging = {
+      limit: 50, offset: 0,
+      orderBy: meta?.primaryKey?.[0] || '', dir: 'DESC',
+      filterCol: meta?.columns?.[0]?.name || '', filterVal: ''
+    };
+    renderSidebar();
+    switchView('table');
+    loadTableView();
+  }
+
+  $('tbSubTabs').addEventListener('click', e => {
+    const b = e.target.closest('[data-tbtab]');
+    if (!b) return;
+    state.tbSubTab = b.dataset.tbtab;
+    $('tbSubTabs').querySelectorAll('[data-tbtab]').forEach(x => x.classList.toggle('active', x === b));
+    loadTableView();
+  });
+
+  async function loadTableView() {
+    const tName = state.selectedTable;
+    const meta = (state.schema?.tables || []).find(t => t.name === tName);
+    if (!meta) return;
+    $('tbTableName').textContent = meta.name;
+    $('tbRowBadge').textContent = `${fmtNum(meta.rowCount)} rows`;
+    $('tbSizeBadge').textContent = `${fmtNum(meta.pageCount)} pages · ${fmtBytes(meta.approxBytes)}`;
+
+    const body = $('tbBody');
+    if (state.tbSubTab === 'data') {
+      const p = state.tbPaging;
+      const qs = new URLSearchParams({ limit: p.limit, offset: p.offset });
+      if (p.orderBy) { qs.set('orderBy', p.orderBy); qs.set('dir', p.dir); }
+      if (p.filterCol && p.filterVal) { qs.set('filterCol', p.filterCol); qs.set('filterVal', p.filterVal); }
+
+      body.innerHTML = `<div class="tb-controls">
+        <div class="toolbar-group">
+          <select class="db-select" id="tbFilterCol" style="padding:4px 8px;font-size:12px;">
+            ${meta.columns.map(c => `<option value="${esc(c.name)}" ${c.name === p.filterCol ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+          </select>
+          <input class="search-input" id="tbFilterVal" value="${esc(p.filterVal)}" placeholder="필터 값 (VARCHAR 부분일치 / 숫자 정확일치)" style="width:240px;padding:5px 9px;" />
+          <button class="btn-primary" id="tbFilterGo" style="padding:5px 11px;">검색</button>
+          ${p.filterVal ? `<button class="icon-btn" id="tbFilterClear">초기화</button>` : ''}
+        </div>
+        <div class="toolbar-group" id="tbPageInfo"><span class="pill pill-info">로딩 중...</span></div>
+      </div><div class="grid-wrap" id="tbGridWrap"></div>`;
+
+      const applyFilter = () => {
+        state.tbPaging.filterCol = $('tbFilterCol').value;
+        state.tbPaging.filterVal = $('tbFilterVal').value.trim();
+        state.tbPaging.offset = 0;
+        loadTableView();
+      };
+      $('tbFilterGo').onclick = applyFilter;
+      $('tbFilterVal').onkeydown = e => { if (e.key === 'Enter') applyFilter(); };
+      if ($('tbFilterClear')) $('tbFilterClear').onclick = () => { state.tbPaging.filterVal = ''; state.tbPaging.offset = 0; loadTableView(); };
+
+      try {
+        const res = await api(`/api/db/${encodeURIComponent(state.dbName)}/table/${encodeURIComponent(meta.name)}/rows?${qs}`);
+        state.tbLastData = res;
+        const page = Math.floor(res.offset / res.limit) + 1;
+        const totalPages = Math.max(1, Math.ceil(res.totalCount / res.limit));
+        const scanPill = res.fullScansDelta > 0
+          ? `<span class="pill pill-warn">Full Scan</span>`
+          : `<span class="pill pill-ok">Index</span>`;
+        $('tbPageInfo').innerHTML = `
+          ${scanPill}
+          <span class="pill pill-muted">${res.durationMs} ms</span>
+          <span style="font-family:var(--mono);font-size:12px;color:var(--text-2);">${fmtNum(res.totalCount)}건 · ${page}/${totalPages}p</span>
+          <select class="db-select" id="tbLimitSel" style="padding:3px 6px;font-size:11.5px;">
+            ${[25, 50, 100, 200].map(n => `<option value="${n}" ${n === res.limit ? 'selected' : ''}>${n}행</option>`).join('')}
+          </select>
+          <button class="icon-btn" id="tbPrevBtn" ${page <= 1 ? 'disabled' : ''}>◀</button>
+          <button class="icon-btn" id="tbNextBtn" ${page >= totalPages ? 'disabled' : ''}>▶</button>`;
+
+        $('tbLimitSel').onchange = e => { state.tbPaging.limit = Number(e.target.value); state.tbPaging.offset = 0; loadTableView(); };
+        $('tbPrevBtn').onclick = () => { state.tbPaging.offset = Math.max(0, state.tbPaging.offset - state.tbPaging.limit); loadTableView(); };
+        $('tbNextBtn').onclick = () => { state.tbPaging.offset += state.tbPaging.limit; loadTableView(); };
+
+        renderDataGrid($('tbGridWrap'), res.columns, res.rows, '', { orderBy: p.orderBy, dir: p.dir, offset: res.offset });
+        $('tbGridWrap').querySelectorAll('th[data-sort-col]').forEach(th => {
+          th.onclick = () => {
+            const col = th.dataset.sortCol;
+            if (state.tbPaging.orderBy === col) state.tbPaging.dir = state.tbPaging.dir === 'DESC' ? 'ASC' : 'DESC';
+            else { state.tbPaging.orderBy = col; state.tbPaging.dir = 'DESC'; }
+            state.tbPaging.offset = 0;
+            loadTableView();
+          };
+        });
+      } catch (err) {
+        $('tbGridWrap').innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+      }
+      return;
+    }
+
+    if (state.tbSubTab === 'struct') {
+      const fkMap = new Map();
+      meta.foreignKeys.forEach(fk => fk.columns.forEach(c => fkMap.set(c, fk)));
+      body.innerHTML = `<div class="struct-wrap">
+        <div class="card">
+          <div class="card-head"><span>컬럼 (${meta.columns.length})</span><span style="font-size:11.5px;color:var(--muted);">PK: ${esc(meta.primaryKey.join(', ') || '없음')}</span></div>
+          <div style="overflow-x:auto;"><table class="grid"><thead><tr><th>컬럼명</th><th>타입</th><th>키</th><th>Nullable</th><th>기본값</th><th>외래키 참조</th></tr></thead><tbody>
+            ${meta.columns.map(c => {
+              const fk = fkMap.get(c.name);
+              const keys = [c.primaryKey ? '<span class="col-badge cb-pk">PK</span>' : '', fk ? '<span class="col-badge cb-fk">FK</span>' : '', c.unique && !c.primaryKey ? '<span class="col-badge cb-idx">UQ</span>' : '', c.autoIncrement ? '<span class="col-badge cb-idx">AUTO</span>' : ''].filter(Boolean).join(' ');
+              const fkCell = fk ? `<span class="fk-link" data-jump-table="${esc(fk.referencedTable)}">${esc(fk.referencedTable)}.${esc(fk.referencedColumns.join(','))}</span>` : '<span class="null-val">—</span>';
+              return `<tr><td><strong>${esc(c.name)}</strong></td><td>${esc(c.type)}</td><td>${keys || '—'}</td><td>${c.nullable ? 'YES' : '<strong>NOT NULL</strong>'}</td><td>${c.defaultValue != null ? esc(c.defaultValue) : '<span class="null-val">—</span>'}</td><td>${fkCell}</td></tr>`;
+            }).join('')}
+          </tbody></table></div>
+        </div>
+        ${meta.checks.length ? `<div class="card"><div class="card-head"><span>CHECK 제약조건 (${meta.checks.length})</span></div><div style="overflow-x:auto;"><table class="grid"><thead><tr><th>이름</th><th>조건식</th></tr></thead><tbody>${meta.checks.map(ch => `<tr><td>${esc(ch.name || '(unnamed)')}</td><td>${esc(ch.expression)}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
+      </div>`;
+      body.querySelectorAll('[data-jump-table]').forEach(el => {
+        el.onclick = () => openTableBrowser(el.dataset.jumpTable);
+      });
+      return;
+    }
+
+    if (state.tbSubTab === 'indexes') {
+      body.innerHTML = `<div class="struct-wrap"><div class="card">
+        <div class="card-head"><span>유효 인덱스 (${meta.indexes.length})</span></div>
+        <div style="overflow-x:auto;"><table class="grid"><thead><tr><th>인덱스명</th><th>유형</th><th>컬럼 순서</th></tr></thead><tbody>
+          ${meta.indexes.map(ix => `<tr>
+            <td><strong>${esc(ix.name)}</strong></td>
+            <td>${ix.primary ? '<span class="pill pill-info">PRIMARY KEY</span>' : (ix.unique ? '<span class="pill pill-ok">UNIQUE</span>' : '<span class="pill pill-muted">INDEX</span>')}</td>
+            <td>${esc(ix.columns.join(', '))}</td>
+          </tr>`).join('')}
+        </tbody></table></div>
+      </div></div>`;
+      return;
+    }
+
+    if (state.tbSubTab === 'ddl') {
+      const res = await api(`/api/db/${encodeURIComponent(state.dbName)}/table/${encodeURIComponent(meta.name)}/ddl`);
+      body.innerHTML = `<div style="padding:12px 16px 0;display:flex;gap:8px;">
+        <button class="btn-primary" id="copyDdlBtn">DDL 복사</button>
+        <button class="icon-btn" id="openDdlSqlBtn">SQL 에디터에서 열기</button>
+      </div><pre class="ddl-pre">${esc(res.ddl)}</pre>`;
+      $('copyDdlBtn').onclick = () => { navigator.clipboard.writeText(res.ddl); toast('DDL이 복사되었습니다'); };
+      $('openDdlSqlBtn').onclick = () => { switchView('sql'); setEditorText(res.ddl); };
+    }
+  }
+
+  // ---- VIEW 3: Interactive Schema ERD ----
+  function autoLayoutErd(tables) {
+    const cols = Math.max(2, Math.ceil(Math.sqrt(tables.length)));
+    const gapX = 275, gapY = 260;
+    const nodes = {};
+    tables.forEach((t, i) => {
+      const r = Math.floor(i / cols), c = i % cols;
+      const h = 38 + Math.min(t.columns.length, 10) * 20 + (t.columns.length > 10 ? 18 : 8);
+      nodes[t.name] = { x: c * gapX + 20, y: r * gapY + 20, w: 230, h };
+    });
+    state.erd.nodes = nodes;
+  }
+
+  function fitErdToCanvas() {
+    const nodes = Object.values(state.erd.nodes);
+    if (!nodes.length) return;
+    const cw = Math.max(400, $('erdCanvas').clientWidth || 1000);
+    const ch = Math.max(300, $('erdCanvas').clientHeight || 600);
+    const maxX = Math.max(...nodes.map(n => n.x + n.w)) + 24;
+    const maxY = Math.max(...nodes.map(n => n.y + n.h)) + 24;
+    const scale = Math.min(1, Math.max(0.35, Math.min(cw / maxX, ch / maxY)));
+    state.erd.scale = scale;
+    state.erd.tx = Math.max(16, (cw - maxX * scale) / 2);
+    state.erd.ty = Math.max(16, (ch - maxY * scale) / 2);
+  }
+
+  function renderErd() {
+    const tables = state.schema?.tables || [];
+    if (!tables.length) {
+      $('erdSvg').innerHTML = '<text x="40" y="50" fill="var(--muted)" font-size="14">표시할 테이블이 없습니다.</text>';
+      return;
+    }
+    if (!Object.keys(state.erd.nodes).length || tables.some(t => !state.erd.nodes[t.name])) {
+      autoLayoutErd(tables);
+      fitErdToCanvas();
+    }
+
+    const svg = $('erdSvg');
+    const edges = [];
+    for (const t of tables) {
+      for (const fk of t.foreignKeys) {
+        if (state.erd.nodes[t.name] && state.erd.nodes[fk.referencedTable]) {
+          edges.push({ from: t.name, to: fk.referencedTable, col: fk.columns.join(',') });
+        }
+      }
+    }
+
+    const edgeSvg = edges.map((e, i) => {
+      const a = state.erd.nodes[e.from], b = state.erd.nodes[e.to];
+      const ax = a.x + a.w / 2, ay = a.y + a.h / 2;
+      const bx = b.x + b.w / 2, by = b.y + b.h / 2;
+      const x1 = bx >= ax ? a.x + a.w : a.x;
+      const x2 = bx >= ax ? b.x : b.x + b.w;
+      const dx = Math.max(40, Math.abs(x2 - x1) * 0.45);
+      const c1x = bx >= ax ? x1 + dx : x1 - dx;
+      const c2x = bx >= ax ? x2 - dx : x2 + dx;
+      const hl = state.erd.hover && (state.erd.hover === e.from || state.erd.hover === e.to);
+      return `<path class="erd-edge ${hl ? 'hl' : ''}" d="M${x1},${ay} C${c1x},${ay} ${c2x},${by} ${x2},${by}" marker-end="url(#erdArrow${hl ? 'Hl' : ''})" data-edge="${i}"><title>${esc(e.from)}.${esc(e.col)} → ${esc(e.to)}</title></path>`;
+    }).join('');
+
+    const nodesSvg = tables.map(t => {
+      const n = state.erd.nodes[t.name];
+      const fkSet = new Set(t.foreignKeys.flatMap(f => f.columns));
+      const shownCols = t.columns.slice(0, 10);
+      const colLines = shownCols.map((c, idx) => {
+        const y = 52 + idx * 20;
+        const mark = c.primaryKey ? 'PK' : (fkSet.has(c.name) ? 'FK' : '');
+        const markColor = c.primaryKey ? 'var(--cyan)' : 'var(--amber)';
+        return `<text x="12" y="${y}" fill="${mark ? markColor : 'var(--muted)'}" font-size="10" font-weight="700" font-family="var(--mono)">${mark}</text>
+          <text x="34" y="${y}" fill="var(--text-2)" font-size="11.5" font-family="var(--mono)">${esc(c.name.slice(0, 18))}</text>
+          <text x="${n.w - 10}" y="${y}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--mono)">${esc(c.baseType)}</text>`;
+      }).join('');
+      const more = t.columns.length > 10 ? `<text x="12" y="${52 + 10 * 20}" fill="var(--muted)" font-size="10.5" font-family="var(--mono)">+ ${t.columns.length - 10} more columns...</text>` : '';
+      const hl = state.erd.hover === t.name;
+      return `<g class="erd-node" data-erd-table="${esc(t.name)}" transform="translate(${n.x},${n.y})">
+        <rect width="${n.w}" height="${n.h}" rx="10" fill="var(--panel)" stroke="${hl ? 'var(--accent)' : 'var(--border-strong)'}" stroke-width="${hl ? 2 : 1.2}" />
+        <rect width="${n.w}" height="32" rx="10" fill="var(--panel-2)" />
+        <rect y="22" width="${n.w}" height="10" fill="var(--panel-2)" />
+        <line x1="0" y1="32" x2="${n.w}" y2="32" stroke="var(--border)" />
+        <text x="12" y="21" fill="var(--text)" font-size="12.5" font-weight="700" font-family="var(--mono)">${esc(t.name)}</text>
+        <text x="${n.w - 10}" y="21" text-anchor="end" fill="var(--accent)" font-size="10.5" font-weight="700" font-family="var(--mono)">${fmtShort(t.rowCount)}</text>
+        ${colLines}${more}
+      </g>`;
+    }).join('');
+
+    svg.innerHTML = `<defs>
+      <marker id="erdArrow" markerWidth="8" markerHeight="8" refX="7" refY="3.5" orient="auto"><polygon points="0 0, 8 3.5, 0 7" fill="var(--border-strong)" /></marker>
+      <marker id="erdArrowHl" markerWidth="8" markerHeight="8" refX="7" refY="3.5" orient="auto"><polygon points="0 0, 8 3.5, 0 7" fill="var(--accent)" /></marker>
+    </defs>
+    <g transform="translate(${state.erd.tx},${state.erd.ty}) scale(${state.erd.scale})">${edgeSvg}${nodesSvg}</g>`;
+    $('erdZoomLabel').textContent = Math.round(state.erd.scale * 100) + '%';
+  }
+
+  // ERD Drag & Pan
+  (function initErdInteract() {
+    const canvas = $('erdCanvas');
+    let mode = null, dragTable = null, sx = 0, sy = 0, ox = 0, oy = 0;
+    canvas.addEventListener('mousedown', e => {
+      const node = e.target.closest('[data-erd-table]');
+      if (node) {
+        mode = 'node'; dragTable = node.dataset.erdTable;
+        sx = e.clientX; sy = e.clientY;
+        ox = state.erd.nodes[dragTable].x; oy = state.erd.nodes[dragTable].y;
+      } else {
+        mode = 'pan'; sx = e.clientX; sy = e.clientY; ox = state.erd.tx; oy = state.erd.ty;
+      }
+    });
+    canvas.addEventListener('dblclick', e => {
+      const node = e.target.closest('[data-erd-table]');
+      if (node) openTableBrowser(node.dataset.erdTable);
+    });
+    canvas.addEventListener('mouseover', e => {
+      const node = e.target.closest('[data-erd-table]');
+      const name = node ? node.dataset.erdTable : null;
+      if (name !== state.erd.hover) { state.erd.hover = name; renderErd(); }
+    });
+    window.addEventListener('mousemove', e => {
+      if (!mode) return;
+      if (mode === 'node' && dragTable) {
+        state.erd.nodes[dragTable].x = ox + (e.clientX - sx) / state.erd.scale;
+        state.erd.nodes[dragTable].y = oy + (e.clientY - sy) / state.erd.scale;
+        renderErd();
+      } else if (mode === 'pan') {
+        state.erd.tx = ox + (e.clientX - sx); state.erd.ty = oy + (e.clientY - sy);
+        renderErd();
+      }
+    });
+    window.addEventListener('mouseup', () => { mode = null; dragTable = null; });
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      state.erd.scale = Math.max(0.35, Math.min(2.0, state.erd.scale * (e.deltaY < 0 ? 1.08 : 0.92)));
+      renderErd();
+    }, { passive: false });
+    $('erdFitBtn').onclick = () => { fitErdToCanvas(); renderErd(); };
+    $('erdResetBtn').onclick = () => { autoLayoutErd(state.schema?.tables || []); fitErdToCanvas(); renderErd(); };
+    $('erdZoomInBtn').onclick = () => { state.erd.scale = Math.min(2, state.erd.scale * 1.15); renderErd(); };
+    $('erdZoomOutBtn').onclick = () => { state.erd.scale = Math.max(0.35, state.erd.scale / 1.15); renderErd(); };
+  })();
+
+  // ---- VIEW 4: Engine Dashboard ----
+  function openConfirm(title, message) {
+    return new Promise(resolve => {
+      $('confirmTitle').textContent = title;
+      $('confirmMessage').textContent = message;
+      const modal = $('confirmModal');
+      modal.classList.add('open');
+      const cleanup = val => {
+        modal.classList.remove('open');
+        $('confirmOkBtn').onclick = null;
+        $('confirmCancelBtn').onclick = null;
+        resolve(val);
+      };
+      $('confirmOkBtn').onclick = () => cleanup(true);
+      $('confirmCancelBtn').onclick = () => cleanup(false);
+    });
+  }
+
+  async function refreshInfoAndDash() {
+    if (!state.dbName) return;
+    const enc = encodeURIComponent(state.dbName);
+    const [info, schema, mon, snaps] = await Promise.all([
+      api('/api/info'),
+      api(`/api/db/${enc}/schema`),
+      api(`/api/db/${enc}/monitor`).catch(() => null),
+      api(`/api/db/${enc}/snapshots`).catch(() => ({ snapshots: [] })),
+    ]);
+    state.info = info;
+    state.schema = schema;
+    state.lastMonitor = mon;
+    state.snapshots = snaps.snapshots || [];
+    updateTopHitRate();
+    renderDashboard();
+  }
+
+  async function pollLiveMonitor() {
+    if (!state.dbName) return;
+    try {
+      const enc = encodeURIComponent(state.dbName);
+      const [info, mon] = await Promise.all([api('/api/info'), api(`/api/db/${enc}/monitor`)]);
+      state.info = info;
+      state.lastMonitor = mon;
+      updateTopHitRate();
+      renderMonitorPanel();
+    } catch {}
+  }
+
+  function renderMonitorPanel() {
+    const host = $('dashMonitorHost');
+    if (!host) return;
+    const m = state.lastMonitor;
+    if (!m) {
+      host.innerHTML = `<div class="card"><div class="card-head"><span>실시간 트랜잭션 · 락 모니터</span></div><div style="padding:14px;" class="mon-empty">모니터 데이터를 불러오는 중...</div></div>`;
+      return;
+    }
+    const tx = m.transactions || {};
+    const lk = m.locks || {};
+    const mv = m.mvcc || {};
+    const activeIds = tx.activeTxIds || [];
+    const waitEdges = lk.waitForEdges || [];
+    const tblLocks = lk.activeTableLocks || [];
+    const at = m.timestampMs ? new Date(m.timestampMs).toLocaleTimeString() : '';
+
+    host.innerHTML = `<div class="card">
+      <div class="card-head">
+        <span>실시간 트랜잭션 · 락 모니터</span>
+        <span style="font-size:11.5px;font-family:var(--mono);color:var(--muted);">기준 시각 ${esc(at)} · Lock Timeout ${fmtNum(lk.lockTimeoutMs)}ms</span>
+      </div>
+      <div class="mini-kpi-grid">
+        <div class="mini-kpi"><div class="mini-kpi-k">활성 트랜잭션</div><div class="mini-kpi-v ${activeIds.length > 0 ? 'warn' : 'ok'}">${fmtNum(tx.activeCount ?? activeIds.length)}</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-k">열린 MVCC 스냅샷</div><div class="mini-kpi-v">${fmtNum(tx.openSnapshotCount)}</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-k">보유 행 락</div><div class="mini-kpi-v">${fmtNum(lk.trackedRowLockCount)}</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-k">경합 행 락</div><div class="mini-kpi-v ${(lk.contendedRowLockCount || 0) > 0 ? 'err' : 'ok'}">${fmtNum(lk.contendedRowLockCount)}</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-k">Wait-For 대기</div><div class="mini-kpi-v ${waitEdges.length > 0 ? 'err' : 'ok'}">${fmtNum(waitEdges.length)}</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-k">MVCC 버전 페이지</div><div class="mini-kpi-v">${fmtNum(mv.versionedPageCount)}</div></div>
+      </div>
+      <div class="mon-strip">
+        <span>Next TX ID: <strong>${fmtNum(tx.nextTxId)}</strong></span>
+        <span>Safe GC Horizon: <strong>${fmtNum(tx.safeGcHorizon)}</strong></span>
+        <span>Pruned Horizon: <strong>${fmtNum(tx.prunedHorizon)}</strong></span>
+        <span>Tracked Commits: <strong>${fmtNum(tx.trackedCommitCount)}</strong></span>
+      </div>
+      <div class="mon-cols">
+        <div class="mon-box">
+          <div class="mon-box-title"><span>활성 트랜잭션 ID</span><span class="pill pill-muted">${activeIds.length}</span></div>
+          ${activeIds.length
+            ? `<div class="mon-list">${activeIds.map(id => `<span class="pill pill-warn">TX #${id}</span>`).join('')}</div>`
+            : `<div class="mon-empty">활성 트랜잭션 없음 (유휴 상태)</div>`}
+        </div>
+        <div class="mon-box">
+          <div class="mon-box-title"><span>Wait-For 락 대기 그래프</span><span class="pill ${waitEdges.length ? 'pill-err' : 'pill-ok'}">${waitEdges.length}</span></div>
+          ${waitEdges.length
+            ? waitEdges.map(e => `<div class="mon-row wait"><span>TX #${e.waiterTxId}</span><span>→ TX ${(e.blockerTxIds || []).map(b => '#' + b).join(', ')}</span></div>`).join('')
+            : `<div class="mon-empty">락 대기 및 데드락 없음</div>`}
+        </div>
+        <div class="mon-box">
+          <div class="mon-box-title"><span>활성 테이블 락</span><span class="pill pill-muted">${tblLocks.length}</span></div>
+          ${tblLocks.length
+            ? tblLocks.map(t => `<div class="mon-row"><span>${esc(t.tableName)}</span>${t.writeLocked ? '<span class="pill pill-err">WRITE LOCKED</span>' : `<span class="pill pill-info">Readers ${t.activeReaders}</span>`}</div>`).join('')
+            : `<div class="mon-empty">활성 테이블 락 없음</div>`}
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function defaultSnapshotName() {
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    return `snap-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  }
+
+  function renderSnapshotsPanel() {
+    const host = $('dashSnapHost');
+    if (!host) return;
+    const snaps = state.snapshots || [];
+    const db = currentDbInfo();
+    const rowsHtml = snaps.map(s => {
+      const dt = s.createdAtMs ? new Date(s.createdAtMs).toLocaleString() : '—';
+      return `<tr>
+        <td><strong>${esc(s.name)}</strong></td>
+        <td>${esc(dt)}</td>
+        <td class="num">${s.tableCount >= 0 ? fmtNum(s.tableCount) : '—'}</td>
+        <td class="num">${fmtBytes(s.bytes)}</td>
+        <td><span class="pill pill-muted">${esc(s.mode || '')}</span></td>
+        <td style="white-space:nowrap;">
+          <button class="icon-btn" style="padding:3px 9px;font-size:11.5px;margin-right:4px;" data-snap-restore="${esc(s.name)}">복원</button>
+          <button class="btn-danger" data-snap-delete="${esc(s.name)}">삭제</button>
+        </td>
+      </tr>`;
+    }).join('');
+
+    host.innerHTML = `<div class="card">
+      <div class="card-head" style="flex-wrap:wrap;gap:8px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span>스냅샷 (DB 타임머신)</span>
+          <span class="pill pill-muted">${snaps.length}개 저장됨</span>
+        </div>
+        <div class="snap-form">
+          <input class="search-input" id="snapNameInput" type="text" placeholder="${esc(defaultSnapshotName())}" style="width:210px;padding:5px 9px;font-family:var(--mono);" />
+          <button class="btn-primary" id="createSnapBtn" style="padding:5px 12px;">스냅샷 생성</button>
+        </div>
+      </div>
+      ${snaps.length
+        ? `<div style="overflow-x:auto;"><table class="grid"><thead><tr><th>스냅샷 이름</th><th>생성 시각</th><th style="text-align:right;">테이블</th><th style="text-align:right;">크기</th><th>모드</th><th>작업</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`
+        : `<div style="padding:18px 16px;color:var(--muted);font-size:12.5px;">저장된 스냅샷이 없습니다. 마이그레이션이나 대량 테스트 전에 스냅샷을 생성해 두면 1클릭으로 복원할 수 있습니다.</div>`}
+      <div class="snap-note">${db?.mode === 'memory'
+        ? '메모리 DB 스냅샷은 현재 JVM 프로세스 메모리에 보관되며, 활성 트랜잭션이 없을 때 즉시 복원됩니다.'
+        : '파일 DB 스냅샷은 &lt;db&gt;.snapshots/&lt;name&gt;/ 폴더에 일관된 체크포인트 상태로 저장되며, 복원 시 모든 테이블·인덱스·시퀀스가 원복됩니다.'}</div>
+    </div>`;
+
+    $('createSnapBtn').onclick = async () => {
+      const raw = $('snapNameInput').value.trim();
+      const name = raw || defaultSnapshotName();
+      $('createSnapBtn').disabled = true;
+      try {
+        const res = await api(`/api/db/${encodeURIComponent(state.dbName)}/snapshots`, {
+          method: 'POST',
+          body: JSON.stringify({ name }),
+        });
+        toast(`스냅샷 '${res.snapshot.name}' 생성 완료 (${res.durationMs}ms · ${fmtBytes(res.snapshot.bytes)})`);
+        const list = await api(`/api/db/${encodeURIComponent(state.dbName)}/snapshots`);
+        state.snapshots = list.snapshots || [];
+        renderSnapshotsPanel();
+      } catch (err) {
+        toast('스냅샷 생성 실패: ' + err.message);
+      } finally {
+        if ($('createSnapBtn')) $('createSnapBtn').disabled = false;
+      }
+    };
+    $('snapNameInput').onkeydown = e => { if (e.key === 'Enter') $('createSnapBtn').click(); };
+
+    host.querySelectorAll('[data-snap-restore]').forEach(btn => {
+      btn.onclick = async () => {
+        const name = btn.dataset.snapRestore;
+        const ok = await openConfirm(
+          '스냅샷 복원',
+          `현재 데이터베이스 '${state.dbName}'의 상태를 스냅샷 '${name}' 시점으로 되돌립니다. 복원 이후의 변경 사항은 사라집니다. 계속할까요?`
+        );
+        if (!ok) return;
+        try {
+          const res = await api(`/api/db/${encodeURIComponent(state.dbName)}/snapshots/${encodeURIComponent(name)}/restore`, {
+            method: 'POST',
+            body: '{}',
+          });
+          toast(`스냅샷 '${name}' 복원 완료 (${res.durationMs}ms)`);
+          await refreshInfoAndDash();
+        } catch (err) {
+          toast('스냅샷 복원 실패: ' + err.message);
+        }
+      };
+    });
+
+    host.querySelectorAll('[data-snap-delete]').forEach(btn => {
+      btn.onclick = async () => {
+        const name = btn.dataset.snapDelete;
+        const ok = await openConfirm('스냅샷 삭제', `스냅샷 '${name}'을(를) 영구 삭제할까요?`);
+        if (!ok) return;
+        try {
+          await api(`/api/db/${encodeURIComponent(state.dbName)}/snapshots/${encodeURIComponent(name)}`, {
+            method: 'DELETE',
+          });
+          toast(`스냅샷 '${name}' 삭제됨`);
+          const list = await api(`/api/db/${encodeURIComponent(state.dbName)}/snapshots`);
+          state.snapshots = list.snapshots || [];
+          renderSnapshotsPanel();
+        } catch (err) {
+          toast('스냅샷 삭제 실패: ' + err.message);
+        }
+      };
+    });
+  }
+
+  function renderDashboard() {
+    const db = currentDbInfo();
+    const tables = [...(state.schema?.tables || [])].sort((a, b) => (b.pageCount - a.pageCount) || (b.rowCount - a.rowCount));
+    if (!db) return;
+
+    const totalScans = (db.indexHits || 0) + (db.fullScans || 0);
+    const hitPct = totalScans > 0 ? ((db.indexHits / totalScans) * 100).toFixed(1) : '—';
+    const bpPct = db.bufferPoolMaxPages > 0 ? Math.min(100, (db.bufferPoolCachedPages / db.bufferPoolMaxPages) * 100) : 0;
+    const maxPages = Math.max(1, ...tables.map(t => t.pageCount));
+
+    $('dashWrap').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div>
+          <h2 style="margin:0;font-size:18px;">엔진 · 스토리지 대시보드 — <span style="font-family:var(--mono);color:var(--accent);">${esc(db.name)}</span></h2>
+          <div style="font-size:12px;color:var(--muted);font-family:var(--mono);margin-top:3px;">${esc(db.path || db.key)} · ${db.mode.toUpperCase()} · Page Size ${db.pageSize}B</div>
+        </div>
+        <div class="toolbar-group">
+          <button class="icon-btn ${state.dashAutoRefresh ? 'active-live' : ''}" id="dashAutoBtn">${state.dashAutoRefresh ? '자동 갱신: 2초' : '자동 갱신: 꺼짐'}</button>
+          <button class="btn-primary" id="dashCkptBtn">지금 Checkpoint 실행</button>
+          <button class="icon-btn" id="dashRefreshBtn">새로고침</button>
+        </div>
+      </div>
+
+      <div class="kpi-row">
+        <div class="kpi-card">
+          <div class="kpi-k">데이터 파일 (.db)</div>
+          <div class="kpi-v">${fmtBytes(db.dbBytes)}</div>
+          <div class="kpi-sub">WAL: ${fmtBytes(db.walBytes)} · CAT: ${fmtBytes(db.catBytes)}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-k">인덱스 히트율</div>
+          <div class="kpi-v green">${hitPct}${hitPct === '—' ? '' : '%'}</div>
+          <div class="kpi-sub">Index: ${fmtNum(db.indexHits)} · FullScan: ${fmtNum(db.fullScans)}</div>
+          <div class="prog-track"><div class="prog-fill" style="width:${hitPct === '—' ? 0 : hitPct}%"></div></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-k">읽기 캐시 (Buffer Pool)</div>
+          <div class="kpi-v">${fmtBytes(db.bufferPoolCachedPages * db.pageSize)}</div>
+          <div class="kpi-sub">${fmtNum(db.bufferPoolCachedPages)} / ${fmtNum(db.bufferPoolMaxPages)} pages (${bpPct.toFixed(1)}%)</div>
+          <div class="prog-track"><div class="prog-fill" style="width:${bpPct.toFixed(1)}%"></div></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-k">스키마 규모</div>
+          <div class="kpi-v">${fmtNum(state.schema?.totalRows || 0)}</div>
+          <div class="kpi-sub">${db.tableCount} tables · ${db.indexCount} indexes · ${fmtNum(db.totalPages)} pages</div>
+        </div>
+      </div>
+
+      <div id="dashMonitorHost"></div>
+      <div id="dashSnapHost"></div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>테이블별 페이지 · 행 수 분포 (클릭하여 탐색)</span>
+          <span style="font-size:11.5px;color:var(--muted);font-family:var(--mono);">4KB SlottedPage 기준</span>
+        </div>
+        <div>
+          ${tables.map(t => {
+            const w = Math.max(1.5, (t.pageCount / maxPages) * 100);
+            return `<div class="bar-row" data-dash-table="${esc(t.name)}">
+              <strong style="overflow:hidden;text-overflow:ellipsis;">${esc(t.name)}</strong>
+              <div class="bar-bg"><div class="bar-fg" style="width:${w.toFixed(1)}%"></div></div>
+              <span style="text-align:right;color:var(--text-2);">${fmtNum(t.rowCount)}행</span>
+              <span style="text-align:right;color:var(--muted);">${fmtBytes(t.approxBytes)}</span>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>`;
+
+    renderMonitorPanel();
+    renderSnapshotsPanel();
+
+    $('dashAutoBtn').onclick = () => {
+      state.dashAutoRefresh = !state.dashAutoRefresh;
+      $('dashAutoBtn').classList.toggle('active-live', state.dashAutoRefresh);
+      $('dashAutoBtn').textContent = state.dashAutoRefresh ? '자동 갱신: 2초' : '자동 갱신: 꺼짐';
+      syncDashPolling();
+      if (state.dashAutoRefresh) pollLiveMonitor();
+    };
+    $('dashRefreshBtn').onclick = refreshInfoAndDash;
+    $('dashCkptBtn').onclick = runCheckpoint;
+    $('dashWrap').querySelectorAll('[data-dash-table]').forEach(el => {
+      el.onclick = () => openTableBrowser(el.dataset.dashTable);
+    });
+  }
+
+  async function runCheckpoint() {
+    if (!state.dbName) return;
+    try {
+      const res = await api(`/api/db/${encodeURIComponent(state.dbName)}/checkpoint`, { method: 'POST', body: '{}' });
+      toast(`Checkpoint 완료 (${res.durationMs}ms · WAL ${fmtBytes(res.walBytesBefore)} → ${fmtBytes(res.walBytesAfter)})`);
+      if (state.view === 'dash') {
+        await refreshInfoAndDash();
+      } else {
+        await loadInfo();
+      }
+    } catch (err) {
+      toast('Checkpoint 실패: ' + err.message);
+    }
+  }
+
+  // ---- Top Actions & Auth ----
+  $('dbSelect').onchange = async e => {
+    state.dbName = e.target.value;
+    state.selectedTable = null;
+    state.erd.nodes = {};
+    state.lastMonitor = null;
+    state.snapshots = [];
+    updateTopHitRate();
+    if (state.view === 'dash') {
+      await refreshInfoAndDash();
+    } else {
+      await loadSchema();
+    }
+  };
+  $('checkpointTopBtn').onclick = runCheckpoint;
+  $('refreshBtn').onclick = async () => { await loadInfo(); toast('스키마가 새로고침되었습니다'); };
+  $('toggleSidebarBtn').onclick = () => $('sidebar').classList.toggle('collapsed');
+  $('helpBtn').onclick = () => $('helpModal').classList.add('open');
+  $('closeHelpBtn').onclick = () => $('helpModal').classList.remove('open');
+
+  $('loginSubmitBtn').onclick = async () => {
+    const pw = $('loginPassword').value;
+    try {
+      await api('/api/login', { method: 'POST', body: JSON.stringify({ password: pw }) });
+      $('loginErr').style.display = 'none';
+      $('loginPassword').value = '';
+      await loadInfo();
+      toast('로그인되었습니다');
+    } catch (err) {
+      $('loginErr').textContent = err.message;
+      $('loginErr').style.display = 'block';
+    }
+  };
+  $('loginPassword').onkeydown = e => { if (e.key === 'Enter') $('loginSubmitBtn').click(); };
+
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      $('historyDrawer').classList.remove('open');
+      $('inspectorDrawer').classList.remove('open');
+      $('helpModal').classList.remove('open');
+      $('confirmModal').classList.remove('open');
+      hideAc();
+    }
+  });
+
+  // Boot
+  initTabs();
+  loadInfo().catch(err => toast('초기화 오류: ' + err.message));
+})();
+</script>
+</body>
+</html>

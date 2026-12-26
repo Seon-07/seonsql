@@ -41,6 +41,21 @@ public final class MemoryDiskManager implements DiskManager {
         return pages.size();
     }
 
+    public synchronized List<byte[]> snapshotPages() {
+        List<byte[]> copy = new ArrayList<>(pages.size());
+        for (byte[] p : pages) {
+            copy.add(Arrays.copyOf(p, PAGE_SIZE));
+        }
+        return copy;
+    }
+
+    public synchronized void restorePages(List<byte[]> snapshot) {
+        pages.clear();
+        for (byte[] p : snapshot) {
+            pages.add(Arrays.copyOf(p, PAGE_SIZE));
+        }
+    }
+
     @Override
     public void sync() {
     }

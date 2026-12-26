@@ -30,6 +30,14 @@ public final class BufferPoolManager {
         this.listener = listener;
     }
 
+    public int getPoolSize() {
+        return poolSize;
+    }
+
+    public synchronized int getCachedPageCount() {
+        return pageTable.size();
+    }
+
     /** @return the pinned frame of a page that is in memory already, or null */
     public synchronized BufferFrame fetchIfCached(int pageId) {
         Integer frameIndex = pageTable.get(pageId);

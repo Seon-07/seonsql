@@ -106,6 +106,29 @@ final class FastFilter {
         this.restSlots = slots(restColumns);
     }
 
+    /** @return number of predicates compiled to zero-allocation page/row-reader fast tests */
+    int fastTestCount() {
+        return tests.length;
+    }
+
+    /** @return true when at least one predicate can skip whole 4KB pages via PageBounds min/max */
+    boolean canSkipPages() {
+        if (isRestFallible) {
+            return false;
+        }
+        for (Test t : tests) {
+            if (t.kind == Kind.NUMBER || t.kind == Kind.DECIMAL) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @return null when no condition is left for the generic ExprEvaluator */
+    boolean hasFallbackRest() {
+        return rest != null;
+    }
+
     static int[] slots(BitSet columns) {
         int[] slots = new int[columns.cardinality()];
         for (int i = 0, next = columns.nextSetBit(0); next >= 0; next = columns.nextSetBit(next + 1)) {

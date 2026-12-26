@@ -403,6 +403,27 @@ public final class MvccVersionStore {
         }
     }
 
+    /** @return approximate count of pages currently holding MVCC version chains across all tables */
+    public int versionedPageCount() {
+        int total = 0;
+        for (TableVersions tv : tables.values()) {
+            total += tv.pageCount.get();
+        }
+        return total;
+    }
+
+    /** Clears all in-memory version chains; caller must hold the exclusive database writer barrier. */
+    public void clearAll() {
+        tables.clear();
+        synchronized (committed) {
+            committed.clear();
+            pendingDeletes = 0L;
+        }
+        synchronized (freed) {
+            freed.clear();
+        }
+    }
+
     /** @return what collectGarbage and dropFreedSlots still have to look at */
     List<RowChanges> findPending() {
         List<RowChanges> pending = new ArrayList<>();

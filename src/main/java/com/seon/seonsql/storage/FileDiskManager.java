@@ -82,6 +82,56 @@ public final class FileDiskManager implements DiskManager {
         return totalPageCount;
     }
 
+    public synchronized void copyTo(Path target) {
+        try {
+            Path parent = target.getParent();
+            if (parent != null && !Files.exists(parent)) {
+                Files.createDirectories(parent);
+            }
+            fsync();
+            long length = (long) totalPageCount * PAGE_SIZE;
+            file.seek(0L);
+            try (java.io.OutputStream out = new java.io.BufferedOutputStream(Files.newOutputStream(target), 64 * 1024)) {
+                byte[] buf = new byte[64 * 1024];
+                long remaining = length;
+                while (remaining > 0) {
+                    int n = file.read(buf, 0, (int) Math.min(buf.length, remaining));
+                    if (n < 0) {
+                        break;
+                    }
+                    out.write(buf, 0, n);
+                    remaining -= n;
+                }
+            }
+        } catch (IOException e) {
+            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to copy database file to snapshot: " + target, e);
+        }
+    }
+
+    public synchronized void replaceFrom(Path source) {
+        try {
+            long newLen = Files.size(source);
+            if (newLen % PAGE_SIZE != 0) {
+                throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Corrupt snapshot file size: " + newLen);
+            }
+            file.seek(0L);
+            file.setLength(newLen);
+            try (java.io.InputStream in = new java.io.BufferedInputStream(Files.newInputStream(source), 64 * 1024)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (n > 0) {
+                        file.write(buf, 0, n);
+                    }
+                }
+            }
+            totalPageCount = (int) (newLen / PAGE_SIZE);
+            fsync();
+        } catch (IOException e) {
+            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to restore database file from snapshot: " + source, e);
+        }
+    }
+
     @Override
     public synchronized void sync() {
         try {
