@@ -106,12 +106,12 @@ public final class SeonDriver implements Driver {
 
     @Override
     public int getMajorVersion() {
-        return 2;
+        return 3;
     }
 
     @Override
     public int getMinorVersion() {
-        return 1;
+        return 0;
     }
 
     @Override

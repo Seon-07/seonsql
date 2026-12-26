@@ -30,17 +30,17 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public String getDatabaseProductVersion() {
-        return connection.isH2CompatMode() ? "2.2.224" : "2.1.0";
+        return connection.isH2CompatMode() ? "2.2.224" : "3.0.0";
     }
 
     @Override
     public int getDatabaseMajorVersion() {
-        return 2;
+        return connection.isH2CompatMode() ? 2 : 3;
     }
 
     @Override
     public int getDatabaseMinorVersion() {
-        return connection.isH2CompatMode() ? 2 : 1;
+        return connection.isH2CompatMode() ? 2 : 0;
     }
 
     @Override
@@ -50,17 +50,17 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public String getDriverVersion() {
-        return "2.1.0";
+        return "3.0.0";
     }
 
     @Override
     public int getDriverMajorVersion() {
-        return 2;
+        return 3;
     }
 
     @Override
     public int getDriverMinorVersion() {
-        return 1;
+        return 0;
     }
 
     @Override

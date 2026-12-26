@@ -29,7 +29,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.seon:seonsql:2.1.0'
+    implementation 'com.seon:seonsql:3.0.0'
 }
 ```
 
@@ -183,7 +183,7 @@ Hibernate 를 원격으로 붙일 때는 URL 끝에 `;mode=h2` 를 붙입니다.
 아래 순서는 DataGrip 화면에서 직접 확인한 것이 아닙니다. 메뉴 이름은 버전마다 다를 수 있으니 입력할 값 위주로 참고하세요.
 
 1. 앱을 `;server=true` 로 실행합니다.
-2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-2.1.0.jar` 를 넣은 뒤 클래스를 `com.seon.seonsql.jdbc.SeonDriver` 로 고릅니다.
+2. DataGrip 에서 사용자 정의 드라이버를 추가하고 `seonsql-3.0.0.jar` 를 넣은 뒤 클래스를 `com.seon.seonsql.jdbc.SeonDriver` 로 고릅니다.
 3. 그 드라이버로 데이터 소스를 만들고 위 표의 URL 과 서버 비밀번호를 넣습니다. `;mode=h2` 는 붙이지 않습니다(제품 이름이 H2 로 보임).
 4. 트랜잭션 모드는 **Auto** 를 권장합니다. 수동 모드에서 커밋하지 않은 쓰기 트랜잭션은 자신이 수정한 행의 락을 쥐고 남습니다.
 
@@ -353,7 +353,7 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 
 ## 초경량 설계 근거
 
-SeonSQL 이 "초경량"을 표방하는 객관적 근거는 다음과 같습니다. 수치는 `2.1.0` 다음 버전의 지금 소스에서 잰 것입니다.
+SeonSQL `3.0.0` 이 "초경량"을 표방하는 객관적 근거는 다음과 같습니다.
 
 | 항목 | 실측치 | 비고 |
 | :--- | :--- | :--- |
@@ -366,7 +366,7 @@ SeonSQL 이 "초경량"을 표방하는 객관적 근거는 다음과 같습니�
 
 ### 측정 환경
 - **장비**: Apple Silicon macOS (로컬), Java 21, 2026-12-25
-- **SeonSQL**: `2.1.0` 다음 버전의 지금 소스, 파일 모드
+- **SeonSQL**: `3.0.0`, 파일 모드
 - **H2 2.3.232**: 내장 파일 모드. 같은 쿼리의 결과를 다시 쓰지 않게 `OPTIMIZE_REUSE_RESULTS=FALSE`
 - **PostgreSQL 18.6**: 같은 장비에서 직접 실행, TCP loopback, 병렬 조회 끔, `shared_buffers=128MB`
 - **데이터**: 주문 30만 행(`BIGINT` 기본 키, 회원 번호, 주문 번호, 상태, 금액, 결제 여부, 날짜, 일시, 메모, `UUID`)과 보조 인덱스 5개
