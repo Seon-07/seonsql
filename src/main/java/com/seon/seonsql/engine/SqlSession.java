@@ -1,5 +1,7 @@
 package com.seon.seonsql.engine;
 
+import com.seon.seonsql.exception.SeonSqlException;
+import com.seon.seonsql.sql.SqlParser;
 import com.seon.seonsql.tx.StatementLimit;
 import com.seon.seonsql.type.Value;
 
@@ -9,7 +11,7 @@ import java.util.List;
 
 /**
  * Statement execution and transaction state behind one JDBC connection.
- * @implNote not thread safe except isValid, setNetworkTimeout and abort; the caller serializes the rest
+ * @implNote not thread safe except countParameters, isValid, setNetworkTimeout and abort; the caller serializes the rest
  */
 public interface SqlSession {
     /**
@@ -25,6 +27,11 @@ public interface SqlSession {
      * @param limit stops and undoes the statement; a remote session passes on its time limit and does not see cancel()
      */
     QueryResult execute(String sql, List<Value> params, Expect expect, int maxRows, StatementLimit limit) throws SQLException;
+
+    /** @throws SeonSqlException 42000 when sql cannot be split into tokens */
+    default int countParameters(String sql) {
+        return SqlParser.countParameters(sql);
+    }
 
     /** Commits an open transaction when autocommit is switched on; a failed commit leaves the mode unchanged. */
     void setAutoCommit(boolean autoCommit) throws SQLException;

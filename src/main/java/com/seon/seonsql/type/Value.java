@@ -8,7 +8,7 @@ import java.io.Reader;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
-import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.Clob;
@@ -23,11 +23,13 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.IntSupplier;
@@ -112,6 +114,17 @@ public abstract sealed class Value implements Comparable<Value> {
         return d;
     }
 
+    /**
+     * Rounds half up to scale decimal places.
+     * @throws SeonSqlException 22003 before it computes more digits than a DECIMAL can have
+     */
+    public static BigDecimal rounded(BigDecimal d, int scale) {
+        if (scale > MAX_DECIMAL_EXPONENT && d.signum() != 0 && (long) d.precision() - d.scale() + scale > 2 * MAX_DECIMAL_EXPONENT) {
+            throw new SeonSqlException(SqlState.NUMERIC_OUT_OF_RANGE, "A DECIMAL cannot have " + scale + " decimal places");
+        }
+        return d.setScale(scale, RoundingMode.HALF_UP);
+    }
+
     private static BigDecimal parseDecimal(String s, String targetName) {
         try {
             return checkDecimalRange(new BigDecimal(s.trim()));
@@ -171,6 +184,55 @@ public abstract sealed class Value implements Comparable<Value> {
             throw new SeonSqlException(SqlState.NUMERIC_OUT_OF_RANGE, "DATE out of range");
         }
         return new DateValue((int) day);
+    }
+
+    /** Rounds to microseconds, but never past the end of the day. */
+    public static Value ofTime(LocalTime v) {
+        return v == null ? ofNull(DataType.TIME) : ofMicroOfDay(Math.min((v.toNanoOfDay() + 500) / 1000, MICROS_PER_DAY - 1));
+    }
+
+    /** @param micros since midnight, less than MICROS_PER_DAY */
+    static Value ofMicroOfDay(long micros) {
+        return new TimeValue(micros);
+    }
+
+    /** @param v is copied, for its owner may change it later */
+    public static Value ofBinary(byte[] v) {
+        return v == null ? ofNull(DataType.BINARY) : new BinaryValue(v.clone());
+    }
+
+    /** @param v is not copied and must never change again */
+    public static Value ofOwnBytes(byte[] v) {
+        return new BinaryValue(v);
+    }
+
+    /** @return the BINARY that a comparison finds equal to this text, or null when there is none */
+    public static Value binaryEqualTo(String text) {
+        byte[] uuid = uuidBytes(text);
+        if (uuid != null) {
+            return new BinaryValue(uuid);
+        }
+        try {
+            Value v = new BinaryValue(Base64.getDecoder().decode(text));
+            return v.asString().equals(text) ? v : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /** @return a BINARY in place of the text that a comparison finds equal to it, any other value as it is */
+    public final Value textAsBytes() {
+        Value bytes = this instanceof VarcharValue text ? binaryEqualTo(text.v) : null;
+        return bytes == null ? this : bytes;
+    }
+
+    /** @return 16 bytes for the text of a UUID in upper or lower case, else null */
+    private static byte[] uuidBytes(String text) {
+        byte[] key = text.length() == 36 ? RowCodec.textKey(text) : null;
+        if (key != null && key[0] != RowCodec.UUID_TEXT) {
+            key = RowCodec.textKey(text.toLowerCase(Locale.ROOT));
+        }
+        return key != null && key[0] == RowCodec.UUID_TEXT ? Arrays.copyOfRange(key, 1, key.length) : null;
     }
 
     public static Value fromJavaObject(Object obj) {
@@ -235,10 +297,10 @@ public abstract sealed class Value implements Comparable<Value> {
             return ofDate(ld);
         }
         if (obj instanceof Time t) {
-            return ofVarchar(t.toString());
+            return ofTime(Temporal.wallClock(t, Math.floorMod(t.getTime(), 1000) * 1_000_000).toLocalTime());
         }
         if (obj instanceof LocalTime lt) {
-            return ofVarchar(Time.valueOf(lt).toString());
+            return ofTime(lt);
         }
         if (obj instanceof java.util.Date ud) {
             return ofTimestamp(new Timestamp(ud.getTime()));
@@ -247,14 +309,7 @@ public abstract sealed class Value implements Comparable<Value> {
             return ofVarchar(e.name());
         }
         if (obj instanceof byte[] bytes) {
-            // 16 bytes keep the UUID text earlier versions stored, so existing rows still match
-            if (bytes.length == 16) {
-                ByteBuffer bb = ByteBuffer.wrap(bytes);
-                long msb = bb.getLong();
-                long lsb = bb.getLong();
-                return ofVarchar(new UUID(msb, lsb).toString());
-            }
-            return ofVarchar(Base64.getEncoder().encodeToString(bytes));
+            return ofBinary(bytes);
         }
         if (obj instanceof BigInteger bi) {
             return ofDecimal(new BigDecimal(bi));
@@ -288,10 +343,17 @@ public abstract sealed class Value implements Comparable<Value> {
             case VARCHAR -> ofVarchar(v.asString());
             case TIMESTAMP -> v.exactTimestamp().rounded();
             case DATE -> ofDate(v.asLocalDate());
+            case TIME -> v.exactTime();
+            case BINARY -> v.toBinary();
         };
     }
 
     public abstract DataType getType();
+
+    /** @return estimated memory of the characters or bytes, 0 for other types */
+    public long contentBytes() {
+        return 0;
+    }
 
     /** The Java object JDBC hands out, or null. */
     public abstract Object getRaw();
@@ -375,8 +437,65 @@ public abstract sealed class Value implements Comparable<Value> {
         throw cannotConvert("DATE");
     }
 
+    /** Keeps milliseconds, all that a java.sql.Time can hold. */
     public Time asTime() {
+        return time(asLocalTime());
+    }
+
+    private static Time time(LocalTime at) {
+        if (at == null) {
+            return null;
+        }
+        Time time = Time.valueOf(at);
+        time.setTime(time.getTime() + at.getNano() / 1_000_000);
+        return time;
+    }
+
+    public final LocalTime asLocalTime() {
+        return isNull() ? null : exactTime().toLocalTime();
+    }
+
+    TimeValue exactTime() {
         throw cannotConvert("TIME");
+    }
+
+    /**
+     * Rounds a TIME as a TIME(digits) column does; other values stay as they are.
+     * @param digits after the seconds, 0 to 6; the last one of the day is not rounded up to midnight
+     */
+    public final Value roundedTime(int digits) {
+        if (!(this instanceof TimeValue t)) {
+            return this;
+        }
+        long unit = POWERS_OF_TEN[6 - digits];
+        long rounded = Math.min((t.micros + unit / 2) / unit * unit, MICROS_PER_DAY - unit);
+        return rounded == t.micros ? this : new TimeValue(rounded);
+    }
+
+    BinaryValue toBinary() {
+        throw cannotConvert("BINARY");
+    }
+
+    /**
+     * The bytes of a BINARY, shared and not to be changed, or those that a text stands for.
+     * @return for a text that 3.1.0 stored for bytes, a UUID or exact Base64, those bytes; for any other its UTF-8
+     */
+    public byte[] asBytes() {
+        String s = asString();
+        byte[] uuid = uuidBytes(s);
+        if (uuid != null) {
+            return uuid;
+        }
+        try {
+            byte[] decoded = Base64.getDecoder().decode(s);
+            // text such as "abc" also decodes but is not what 3.1.0 wrote
+            if (Base64.getEncoder().encodeToString(decoded).equals(s)) {
+                return decoded;
+            }
+        } catch (IllegalArgumentException notBase64) {
+            // plain text
+        }
+        return s.getBytes(StandardCharsets.UTF_8);
     }
 
     /** The TIMESTAMP that comparisons with a TIMESTAMP or DATE use, nanoseconds included. */
@@ -556,7 +675,9 @@ public abstract sealed class Value implements Comparable<Value> {
         NUMERIC,
         TEMPORAL,
         STRING,
-        BOOLEAN
+        BOOLEAN,
+        TIME,
+        BINARY
     }
 
     private static Family family(DataType t) {
@@ -565,6 +686,8 @@ public abstract sealed class Value implements Comparable<Value> {
             case TIMESTAMP, DATE -> Family.TEMPORAL;
             case VARCHAR -> Family.STRING;
             case BOOLEAN -> Family.BOOLEAN;
+            case TIME -> Family.TIME;
+            case BINARY -> Family.BINARY;
         };
     }
 
@@ -577,7 +700,7 @@ public abstract sealed class Value implements Comparable<Value> {
     }
 
     /**
-     * A long in the order of {@link #compareTo} among values of one type; not for NULL and VARCHAR.
+     * A long in the order of {@link #compareTo} among values of one type; not for NULL, VARCHAR and BINARY.
      * @param scale digits a DECIMAL keeps after the point, rounded down; one beyond a long becomes the nearest long
      */
     public final long toOrderedLong(int scale) {
@@ -587,6 +710,7 @@ public abstract sealed class Value implements Comparable<Value> {
             case BooleanValue b -> b.v ? 1 : 0;
             case DateValue d -> d.days;
             case TimestampValue t -> t.micros;
+            case TimeValue t -> t.micros;
             case DoubleValue d -> {
                 long bits = Double.doubleToLongBits(d.v == 0 ? 0.0 : d.v);
                 yield bits ^ (bits >> 63 & Long.MAX_VALUE);
@@ -595,8 +719,14 @@ public abstract sealed class Value implements Comparable<Value> {
             case DecimalValue d -> orderedLong(BigDecimal.valueOf(d.unscaled, d.scale), scale);
             case BigDecimalValue d -> orderedLong(d.v, scale);
             case VarcharValue v -> throw v.cannotConvert("BIGINT");
+            case BinaryValue v -> throw v.cannotConvert("BIGINT");
             case NullValue v -> throw v.cannotConvert("BIGINT");
         };
+    }
+
+    /** @return a text in the order of {@link #compareTo} among values of one type: of a BINARY, a character per byte */
+    public final String toOrderedText() {
+        return this instanceof BinaryValue b ? new String(b.v, StandardCharsets.ISO_8859_1) : asString();
     }
 
     private static long orderedLong(BigDecimal d, int scale) {
@@ -623,7 +753,18 @@ public abstract sealed class Value implements Comparable<Value> {
         if ((fx == Family.NUMERIC && fy == Family.STRING) || (fx == Family.STRING && fy == Family.NUMERIC)) {
             return x.asBigDecimal().compareTo(y.asBigDecimal());
         }
-        return x.asString().compareTo(y.asString());
+        if ((fx == Family.TIME && fy == Family.STRING) || (fx == Family.STRING && fy == Family.TIME)) {
+            return x.exactTime().compareTo(y.exactTime());
+        }
+        String left = x.asString();
+        String right = y.asString();
+        int order = left.compareTo(right);
+        // a UUID in upper case is the text of the same 16 bytes
+        return order != 0 && (isUuid(x) || isUuid(y)) && left.equalsIgnoreCase(right) ? 0 : order;
+    }
+
+    private static boolean isUuid(Value v) {
+        return v instanceof BinaryValue b && b.v.length == 16;
     }
 
     private static int compareNumeric(Value x, Value y) {
@@ -747,11 +888,6 @@ public abstract sealed class Value implements Comparable<Value> {
 
         @Override
         public LocalDate asLocalDate() {
-            return null;
-        }
-
-        @Override
-        public Time asTime() {
             return null;
         }
 
@@ -1140,6 +1276,11 @@ public abstract sealed class Value implements Comparable<Value> {
             return v;
         }
 
+        @Override
+        public long contentBytes() {
+            return 2L * v.length();
+        }
+
         private SeonSqlException unreadable(String targetName, Throwable cause) {
             return new SeonSqlException(SqlState.DATA_TYPE_MISMATCH, "Cannot convert '" + v + "' to " + targetName, cause);
         }
@@ -1177,9 +1318,25 @@ public abstract sealed class Value implements Comparable<Value> {
             }
         }
 
+        /** A time with an offset, such as OffsetTime prints, becomes the local time of the JVM. */
         @Override
-        public Time asTime() {
-            return Time.valueOf(v.trim());
+        TimeValue exactTime() {
+            try {
+                return (TimeValue) ofTime(Temporal.parseTime(v.trim()));
+            } catch (IllegalArgumentException e) {
+                try {
+                    return (TimeValue) ofTime(OffsetTime.parse(v.trim())
+                            .withOffsetSameInstant(OffsetTime.now().getOffset()).toLocalTime());
+                } catch (DateTimeException noOffset) {
+                    throw unreadable("TIME", e);
+                }
+            }
+        }
+
+        @Override
+        BinaryValue toBinary() {
+            byte[] uuid = uuidBytes(v);
+            return new BinaryValue(uuid == null ? v.getBytes(StandardCharsets.UTF_8) : uuid);
         }
 
         @Override
@@ -1256,7 +1413,12 @@ public abstract sealed class Value implements Comparable<Value> {
 
         @Override
         public Time asTime() {
-            return Time.valueOf(toLocalDateTime().toLocalTime());
+            return time(toLocalDateTime().toLocalTime());
+        }
+
+        @Override
+        TimeValue exactTime() {
+            return (TimeValue) ofTime(toLocalDateTime().toLocalTime());
         }
 
         @Override
@@ -1324,6 +1486,99 @@ public abstract sealed class Value implements Comparable<Value> {
         @Override
         public String toString() {
             return Temporal.text(asLocalDate());
+        }
+    }
+
+    static final class TimeValue extends Value {
+        /** Since midnight, less than MICROS_PER_DAY. */
+        final long micros;
+
+        private TimeValue(long micros) {
+            this.micros = micros;
+        }
+
+        private LocalTime toLocalTime() {
+            return LocalTime.ofNanoOfDay(micros * 1000);
+        }
+
+        @Override
+        public DataType getType() {
+            return DataType.TIME;
+        }
+
+        @Override
+        public Object getRaw() {
+            return asTime();
+        }
+
+        @Override
+        TimeValue exactTime() {
+            return this;
+        }
+
+        @Override
+        public int compareTo(Value other) {
+            return other instanceof TimeValue o ? Long.compare(micros, o.micros) : compareMixed(this, other);
+        }
+
+        @Override
+        public int hashCode() {
+            return Long.hashCode(micros);
+        }
+
+        @Override
+        public String toString() {
+            return Temporal.text(toLocalTime());
+        }
+    }
+
+    static final class BinaryValue extends Value {
+        /** Never changes: ofBinary and getRaw copy, as JDBC callers may write into their arrays; asBytes shares it. */
+        final byte[] v;
+
+        private BinaryValue(byte[] v) {
+            this.v = v;
+        }
+
+        @Override
+        public DataType getType() {
+            return DataType.BINARY;
+        }
+
+        @Override
+        public Object getRaw() {
+            return v.clone();
+        }
+
+        @Override
+        public long contentBytes() {
+            return v.length;
+        }
+
+        @Override
+        BinaryValue toBinary() {
+            return this;
+        }
+
+        @Override
+        public byte[] asBytes() {
+            return v;
+        }
+
+        @Override
+        public int compareTo(Value other) {
+            return other instanceof BinaryValue o ? Arrays.compareUnsigned(v, o.v) : compareMixed(this, other);
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(v);
+        }
+
+        /** The text that a VARCHAR column holds for these bytes, unchanged since 3.1.0 so that its rows still match. */
+        @Override
+        public String toString() {
+            return v.length == 16 ? RowCodec.uuid(v, 0) : Base64.getEncoder().encodeToString(v);
         }
     }
 }

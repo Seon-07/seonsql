@@ -1,6 +1,7 @@
 package com.seon.seonsql.engine;
 
 import com.seon.seonsql.catalog.ColumnDefinition;
+import com.seon.seonsql.catalog.TableMetadata;
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.type.DataType;
@@ -20,6 +21,8 @@ public final class RowContext {
     }
 
     public static final class SchemaLayout {
+        static final String ROW_ID = "_rowid_";
+
         private final List<ColumnSlot> slots = new ArrayList<>();
         /** Per slot, both in lower case. */
         private final List<String> qualifiers = new ArrayList<>();
@@ -27,6 +30,9 @@ public final class RowContext {
         /** Slots of each name in order; most statements look up too few names to pay for it, so null at first. */
         private Map<String, List<Integer>> slotsByName;
         private int lookups;
+        private boolean hasDerivedTable;
+        /** Slots of _rowid_, which * leaves out; null for none. */
+        private BitSet rowIds;
 
         /** An alias hides the table name (standard scoping), so t.col can reach an outer t past "FROM t t2". */
         public void addTable(String tableName, String alias, List<ColumnDefinition> columns) {
@@ -39,6 +45,40 @@ public final class RowContext {
                 names.add(col.getName().toLowerCase());
             }
             slotsByName = null;
+        }
+
+        /** @param hasRowId true to add one more slot for _rowid_, unless the table has a column of that name */
+        void addTable(TableMetadata table, String alias, boolean hasRowId) {
+            addTable(table.getTableName(), alias, table.getColumns());
+            if (hasRowId && table.getColumnIndex(ROW_ID) < 0) {
+                rowIds = rowIds == null ? new BitSet() : rowIds;
+                rowIds.set(slots.size());
+                slots.add(new ColumnSlot(table.getTableName(), alias, ROW_ID, DataType.BIGINT, false, slots.size()));
+                qualifiers.add(qualifiers.get(qualifiers.size() - 1));
+                names.add(ROW_ID);
+            }
+        }
+
+        boolean isRowId(int slot) {
+            return rowIds != null && slot >= 0 && rowIds.get(slot);
+        }
+
+        /** @return true when the rows of the table added last have their _rowid_ behind the columns */
+        boolean endsWithRowId() {
+            return rowIds != null && rowIds.length() == slots.size();
+        }
+
+        void addDerivedColumn(String alias, String name, DataType type, boolean nullable) {
+            slots.add(new ColumnSlot("", alias, name, type, nullable, slots.size()));
+            qualifiers.add(alias == null ? "" : alias.toLowerCase());
+            names.add(name.toLowerCase());
+            slotsByName = null;
+            hasDerivedTable = true;
+        }
+
+        /** @return true when columns of one table may share a name, or a table may have no name */
+        boolean hasDerivedTable() {
+            return hasDerivedTable;
         }
 
         public List<ColumnSlot> getSlots() {
@@ -107,15 +147,16 @@ public final class RowContext {
             }
         }
 
+        /** @return what * stands for, or qualifier.* */
         public List<ColumnSlot> getSlotsForQualifier(String qualifier) {
             if (qualifier == null) {
-                return slots;
+                return rowIds == null ? slots : slots.stream().filter(slot -> !rowIds.get(slot.index())).toList();
             }
             String q = qualifier.toLowerCase();
             List<ColumnSlot> result = new ArrayList<>();
             for (ColumnSlot slot : slots) {
                 String visible = slot.alias() != null && !slot.alias().isEmpty() ? slot.alias() : slot.tableName();
-                if (visible.equalsIgnoreCase(q)) {
+                if (visible.equalsIgnoreCase(q) && !isRowId(slot.index())) {
                     result.add(slot);
                 }
             }
@@ -201,6 +242,17 @@ public final class RowContext {
             }
         }
         return false;
+    }
+
+    /** @return the type of the column that get would read, or null when there is none */
+    DataType typeOf(String qualifier, String columnName) {
+        for (RowContext ctx = this; ctx != null; ctx = ctx.parent) {
+            int idx = ctx.layout.tryResolve(qualifier, columnName);
+            if (idx >= 0) {
+                return ctx.layout.getSlots().get(idx).type();
+            }
+        }
+        return null;
     }
 
     private static SeonSqlException columnNotFound(String qualifier, String columnName) {

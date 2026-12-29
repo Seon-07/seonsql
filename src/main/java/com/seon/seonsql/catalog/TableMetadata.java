@@ -87,6 +87,14 @@ public final class TableMetadata {
         return columns.get(idx);
     }
 
+    /**
+     * The same columns with the upper and lower case of their declaration, which is all the catalog file keeps.
+     * @throws SeonSqlException 42703 for an unknown column
+     */
+    public List<String> declaredNames(List<String> columnNames) {
+        return columnNames.stream().map(name -> getColumn(name).getName()).toList();
+    }
+
     public List<String> getPrimaryKeyColumns() {
         return Collections.unmodifiableList(primaryKeyColumns);
     }

@@ -11,6 +11,7 @@ import com.seon.seonsql.engine.QueryExplainer;
 import com.seon.seonsql.engine.QueryResult;
 import com.seon.seonsql.engine.SeonDatabase;
 import com.seon.seonsql.engine.SqlSession;
+import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.storage.BufferPoolManager;
 import com.seon.seonsql.storage.DiskManager;
 import com.seon.seonsql.tx.LockManager;
@@ -23,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -34,6 +36,8 @@ final class ConsoleApi {
     private static final long QUERY_TIMEOUT_MS = 30_000L;
     private static final int DEFAULT_MAX_ROWS = 500;
     private static final int HARD_MAX_ROWS = 5_000;
+    /** Bytes of a longer BINARY that the page gets; a multiple of 3, so that their Base64 has no padding. */
+    private static final int SHOWN_BYTES = 768;
 
     private ConsoleApi() {
     }
@@ -77,12 +81,16 @@ final class ConsoleApi {
         EmbeddedSession session = new EmbeddedSession(db);
         List<Map<String, Object>> tableList = new ArrayList<>(allTables.size());
         long totalRows = 0;
-        for (TableMetadata meta : allTables) {
-            long rowCount = countTableRows(session, meta.getTableName());
-            if (rowCount > 0) {
-                totalRows += rowCount;
+        try {
+            for (TableMetadata meta : allTables) {
+                long rowCount = countTableRows(session, meta.getTableName());
+                if (rowCount > 0) {
+                    totalRows += rowCount;
+                }
+                tableList.add(describeTable(db, meta, rowCount));
             }
-            tableList.add(describeTable(db, meta, rowCount));
+        } finally {
+            close(session);
         }
 
         List<SequenceMetadata> allSeqs = new ArrayList<>(db.getCatalog().getAllSequences());
@@ -146,8 +154,7 @@ final class ConsoleApi {
             fm.put("name", fk.getConstraintName());
             fm.put("columns", fk.getColumnNames());
             fm.put("referencedTable", fk.getReferencedTable());
-            fm.put("referencedColumns", fk.getReferencedColumns().isEmpty()
-                    ? List.of(fk.getReferencedColumn()) : fk.getReferencedColumns());
+            fm.put("referencedColumns", referencedColumns(db, fk));
             fm.put("onDelete", fk.getOnDelete().name());
             fm.put("onUpdate", fk.getOnUpdate().name());
             fks.add(fm);
@@ -232,7 +239,15 @@ final class ConsoleApi {
             return out;
         } catch (SQLException e) {
             throw new IllegalArgumentException(e.getMessage(), e);
+        } finally {
+            close(session);
         }
+    }
+
+    /** @return empty for a key that names no columns while its parent does not exist */
+    private static List<String> referencedColumns(SeonDatabase db, ForeignKeyDefinition fk) {
+        return db.getCatalog().hasTable(fk.getReferencedTable())
+                ? fk.referencedColumnsIn(db.getCatalog().getTable(fk.getReferencedTable())) : fk.getReferencedColumns();
     }
 
     static Map<String, Object> buildDdl(SeonDatabase db, String tableName) {
@@ -250,7 +265,9 @@ final class ConsoleApi {
                 line.append(" AUTO_INCREMENT");
             }
             if (c.getDefaultLiteral() != null) {
-                line.append(" DEFAULT ").append(c.getDefaultLiteral());
+                boolean isQuoted = c.getType() == DataType.BINARY
+                        || c.getType() == DataType.TIME && !"CURRENT_TIME".equals(c.getDefaultLiteral());
+                line.append(" DEFAULT ").append(isQuoted ? "'" + c.getDefaultLiteral().replace("'", "''") + "'" : c.getDefaultLiteral());
             }
             lines.add(line.toString());
         }
@@ -264,9 +281,8 @@ final class ConsoleApi {
             }
             line.append("FOREIGN KEY (").append(String.join(", ", fk.getColumnNames())).append(") REFERENCES ")
                     .append(fk.getReferencedTable());
-            List<String> refs = fk.getReferencedColumns().isEmpty()
-                    ? List.of(fk.getReferencedColumn()) : fk.getReferencedColumns();
-            if (!refs.isEmpty() && !refs.get(0).isEmpty()) {
+            List<String> refs = referencedColumns(db, fk);
+            if (!refs.isEmpty()) {
                 line.append(" (").append(String.join(", ", refs)).append(')');
             }
             if (fk.getOnDelete() != ForeignKeyDefinition.Action.NO_ACTION) {
@@ -313,50 +329,80 @@ final class ConsoleApi {
         EmbeddedSession session = new EmbeddedSession(db);
         List<Map<String, Object>> results = new ArrayList<>(statements.size());
         long totalStart = System.nanoTime();
-        for (String stmt : statements) {
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("sql", stmt);
-            long hitsBefore = db.getIndexHitCount();
-            long scansBefore = db.getFullScanCount();
-            long t0 = System.nanoTime();
-            try {
-                // Fetch maxRows + 1 to detect truncation accurately without pulling unbounded rows
-                QueryResult res = session.execute(stmt, List.of(), SqlSession.Expect.ANY, maxRows + 1,
-                        new StatementLimit(QUERY_TIMEOUT_MS));
-                double durationMs = round3((System.nanoTime() - t0) / 1_000_000.0);
-                item.put("ok", true);
-                item.put("durationMs", durationMs);
-                item.put("indexHitsDelta", Math.max(0L, db.getIndexHitCount() - hitsBefore));
-                item.put("fullScansDelta", Math.max(0L, db.getFullScanCount() - scansBefore));
-                if (res.isResultSet()) {
-                    List<Value[]> rawRows = res.getRows();
-                    boolean truncated = rawRows.size() > maxRows;
-                    int count = truncated ? maxRows : rawRows.size();
-                    item.put("type", "RESULT_SET");
-                    item.put("columns", serializeColumns(res.getColumns()));
-                    item.put("rows", serializeRows(rawRows, count));
-                    item.put("rowCount", count);
-                    item.put("truncated", truncated);
-                } else {
-                    item.put("type", "UPDATE");
-                    item.put("affectedRows", res.getUpdateCount());
+        boolean isLeftOpen;
+        try {
+            for (String stmt : statements) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("sql", stmt);
+                long hitsBefore = db.getIndexHitCount();
+                long scansBefore = db.getFullScanCount();
+                long t0 = System.nanoTime();
+                try {
+                    // Fetch maxRows + 1 to detect truncation accurately without pulling unbounded rows
+                    QueryResult res = session.execute(stmt, List.of(), SqlSession.Expect.ANY, maxRows + 1,
+                            new StatementLimit(QUERY_TIMEOUT_MS));
+                    double durationMs = round3((System.nanoTime() - t0) / 1_000_000.0);
+                    item.put("ok", true);
+                    item.put("durationMs", durationMs);
+                    item.put("indexHitsDelta", Math.max(0L, db.getIndexHitCount() - hitsBefore));
+                    item.put("fullScansDelta", Math.max(0L, db.getFullScanCount() - scansBefore));
+                    if (res.isResultSet()) {
+                        List<Value[]> rawRows = res.getRows();
+                        boolean truncated = rawRows.size() > maxRows;
+                        int count = truncated ? maxRows : rawRows.size();
+                        item.put("type", "RESULT_SET");
+                        item.put("columns", serializeColumns(res.getColumns()));
+                        item.put("rows", serializeRows(rawRows, count));
+                        item.put("rowCount", count);
+                        item.put("truncated", truncated);
+                    } else {
+                        item.put("type", "UPDATE");
+                        item.put("affectedRows", res.getUpdateCount());
+                    }
+                } catch (SQLException e) {
+                    double durationMs = round3((System.nanoTime() - t0) / 1_000_000.0);
+                    item.put("ok", false);
+                    item.put("durationMs", durationMs);
+                    item.put("sqlState", e.getSQLState());
+                    item.put("error", e.getMessage());
+                    results.add(item);
+                    break;
                 }
-            } catch (SQLException e) {
-                double durationMs = round3((System.nanoTime() - t0) / 1_000_000.0);
-                item.put("ok", false);
-                item.put("durationMs", durationMs);
-                item.put("sqlState", e.getSQLState());
-                item.put("error", e.getMessage());
                 results.add(item);
-                break;
             }
-            results.add(item);
+        } finally {
+            isLeftOpen = session.hasOpenTransaction();
+            close(session);
+        }
+        if (isLeftOpen) {
+            String notice = "The transaction was still open at the end of the request and was rolled back";
+            Map<String, Object> last = results.getLast();
+            if (Boolean.FALSE.equals(last.get("ok"))) {
+                last.put("error", last.get("error") + ". " + notice);
+            } else {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("sql", "ROLLBACK");
+                item.put("ok", false);
+                item.put("durationMs", 0.0);
+                item.put("sqlState", SqlState.INVALID_TRANSACTION_STATE.getCode());
+                item.put("error", notice);
+                results.add(item);
+            }
         }
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("totalDurationMs", round3((System.nanoTime() - totalStart) / 1_000_000.0));
         out.put("results", results);
         return out;
+    }
+
+    /** Rolls back what the request left open, so that no lock or transaction outlives it. */
+    private static void close(EmbeddedSession session) {
+        try {
+            session.close();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Rollback at the end of the request failed: " + e.getMessage(), e);
+        }
     }
 
     static Map<String, Object> checkpoint(SeonDatabase db, Path basePath) {
@@ -625,7 +671,12 @@ final class ConsoleApi {
             case DECIMAL -> v.asBigDecimal().toPlainString();
             case DATE -> v.asDate().toString();
             case TIMESTAMP -> v.asTimestamp().toString();
-            case VARCHAR -> v.asString();
+            case VARCHAR, TIME -> v.asString();
+            case BINARY -> {
+                byte[] bytes = v.asBytes();
+                yield bytes.length <= SHOWN_BYTES ? v.asString()
+                        : Value.ofOwnBytes(Arrays.copyOf(bytes, SHOWN_BYTES)).asString() + "... (" + bytes.length + " bytes)";
+            }
         };
     }
 
@@ -639,16 +690,20 @@ final class ConsoleApi {
             case DECIMAL -> Value.ofDecimal(new java.math.BigDecimal(trimmed));
             case DATE -> Value.ofDate(java.sql.Date.valueOf(trimmed));
             case TIMESTAMP -> Value.ofTimestamp(java.sql.Timestamp.valueOf(trimmed.replace('T', ' ')));
+            case TIME -> Value.coerce(Value.ofVarchar(trimmed), type);
             case VARCHAR -> Value.ofVarchar(raw);
+            case BINARY -> Value.ofOwnBytes(Value.ofVarchar(trimmed).asBytes());
         };
     }
 
     private static String formatColumnType(ColumnDefinition c) {
         return switch (c.getType()) {
             case VARCHAR -> c.getLength() > 0 && c.getLength() < 1_000_000
-                    ? "VARCHAR(" + c.getLength() + ")" : "TEXT";
+                    ? c.getSqlName() + "(" + c.getLength() + ")" : c.getScale() == 0 ? "TEXT" : c.getSqlName();
             case DECIMAL -> c.getPrecision() > 0
                     ? "DECIMAL(" + c.getPrecision() + "," + c.getScale() + ")" : "DECIMAL";
+            case TIME -> c.getScale() > 0 ? "TIME(" + c.getScale() + ")" : "TIME";
+            case BINARY -> c.getSqlName() + (c.getLength() > 0 ? "(" + c.getLength() + ")" : "");
             default -> c.getType().name();
         };
     }

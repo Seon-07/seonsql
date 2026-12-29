@@ -46,7 +46,7 @@ class RowKeyReaderTest {
                 Value[] row = Arrays.copyOf(RandomRows.row(random, columns), meta.getColumns().size());
                 for (int c = 0; c < row.length; c++) {
                     row[c] = random.nextInt(3) > 0 ? base[c] : row[c];
-                    if (random.nextInt(60) == 0 && columns.get(c).getType() == DataType.VARCHAR) {
+                    if (random.nextInt(40) == 0 && columns.get(c).getType() == DataType.VARCHAR) {
                         row[c] = Value.ofVarchar(RandomRows.text(i, 3_000 + random.nextInt(9_000)));
                     }
                 }

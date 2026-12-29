@@ -15,9 +15,12 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Random;
 
@@ -62,6 +65,11 @@ class FastFilterTest {
             case VARCHAR -> List.of(Value.ofVarchar(""), Value.ofVarchar("?"), Value.ofVarchar("PAID"), Value.ofVarchar("paid"),
                     Value.ofVarchar("007"), Value.ofVarchar("7"), Value.ofVarchar("\ud55c\uae00"),
                     Value.ofVarchar("0d9f3c1e-5b7a-4c2d-8e6f-001122334455"));
+            case TIME -> List.of(Value.ofTime(LocalTime.MIDNIGHT), Value.ofTime(LocalTime.NOON), Value.ofTime(LocalTime.NOON.plusNanos(1000)),
+                    Value.ofTime(LocalTime.of(12, 0, 1)), Value.ofTime(LocalTime.MAX));
+            case BINARY -> List.of(Value.ofBinary(new byte[0]), Value.ofBinary(new byte[] {0}), Value.ofBinary(new byte[] {-1, 1}),
+                    Value.ofBinary("PAID".getBytes(StandardCharsets.UTF_8)), Value.ofBinary(new byte[16]),
+                    Value.ofBinary(HexFormat.of().parseHex("0d9f3c1e5b7a4c2d8e6f001122334455")));
         };
     }
 
@@ -85,6 +93,8 @@ class FastFilterTest {
         constants.add(Value.ofVarchar("\ud83d"));
         constants.add(Value.ofVarchar("2026-02-01"));
         constants.add(Value.ofVarchar("1.23"));
+        constants.add(Value.ofVarchar("12:00"));
+        constants.add(Value.ofVarchar("UEFJRA=="));
         return constants;
     }
 

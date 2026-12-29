@@ -34,6 +34,7 @@ import com.seon.seonsql.tx.Savepoint.TableMark;
 import com.seon.seonsql.tx.Savepoint.VersionImage;
 import com.seon.seonsql.tx.Snapshot;
 import com.seon.seonsql.tx.Transaction;
+import com.seon.seonsql.tx.Transaction.UserSavepoint;
 import com.seon.seonsql.tx.TransactionManager;
 import com.seon.seonsql.type.RowCodec;
 import com.seon.seonsql.type.RowReader;
@@ -46,9 +47,11 @@ import com.seon.seonsql.wal.WalRecordType;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -62,6 +65,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -94,6 +98,8 @@ public final class SeonDatabase implements AutoCloseable {
     private final String key;
     private final boolean inMemory;
     private final Path catalogPath;
+    /** Names the snapshot of a restore that has begun and not ended; the next open repeats it. Null in memory. */
+    private final Path restoreMarker;
     private final DatabaseFileLock fileLock;
     private final DiskManager diskManager;
     private final WalManager walManager;
@@ -104,8 +110,11 @@ public final class SeonDatabase implements AutoCloseable {
     private final MvccVersionStore versionStore = new MvccVersionStore();
     private final Map<String, TableHeap> tableHeaps;
     private final Map<String, Map<String, BPlusTree>> tableIndexes;
+    private final ForeignKeys foreignKeys = new ForeignKeys(this);
+    final TempTables tempTables = new TempTables();
+    final ParsedStatements parsedStatements = new ParsedStatements();
     private final Map<String, MemorySnapshot> memorySnapshots = new ConcurrentHashMap<>();
-    private static final Pattern SNAPSHOT_NAME = Pattern.compile("^[a-zA-Z0-9._-]{1,64}$");
+    private static final Pattern SNAPSHOT_NAME = Pattern.compile("^(?!\\.+$)[a-zA-Z0-9._-]{1,64}$");
 
     /** Metadata of one saved database snapshot. */
     public record SnapshotInfo(String name, long createdAtMs, long bytes, int tableCount, String mode) {
@@ -120,6 +129,11 @@ public final class SeonDatabase implements AutoCloseable {
             byte[] catalogImage
     ) {
     }
+
+    /** Content of a file snapshot that was checked, so that a restore can begin. */
+    private record FileSnapshot(SnapshotInfo info, Path dataFile, byte[] catalogImage) {
+    }
+
     private final long walCheckpointBytes = Long.getLong("seonsql.walCheckpointBytes", DEFAULT_WAL_CHECKPOINT_BYTES);
     private final AtomicInteger commitsSinceCheckpoint = new AtomicInteger(0);
     private final PauseMark firstPauseMark = new PauseMark(64 * CHECKPOINT_INTERVAL, walCheckpointBytes);
@@ -128,6 +142,8 @@ public final class SeonDatabase implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean gcRunning = new AtomicBoolean(false);
     private final Object gcLock = new Object();
+    /** Keeps a close and the deletion of a snapshot out while a restore replaces the files. */
+    private final Object restoreLock = new Object();
 
     private record PauseMark(long commits, long walBytes) {
     }
@@ -165,6 +181,7 @@ public final class SeonDatabase implements AutoCloseable {
 
         if (inMemory) {
             this.catalogPath = null;
+            this.restoreMarker = null;
             this.fileLock = null;
             this.diskManager = new MemoryDiskManager();
             this.walManager = new WalManager(null);
@@ -174,20 +191,36 @@ public final class SeonDatabase implements AutoCloseable {
             return;
         }
         this.catalogPath = Path.of(basePath + ".cat");
+        this.restoreMarker = Path.of(basePath + ".restore");
         // before any other file is opened: recovery and checkpoint already write to them
         this.fileLock = DatabaseFileLock.acquire(basePath);
-        DiskManager disk = null;
+        FileDiskManager disk = null;
         WalManager wal = null;
         try {
             if (Files.exists(catalogPath)) {
                 try (InputStream in = Files.newInputStream(catalogPath)) {
-                    CatalogManager.requireCurrentFormat(in.readNBytes(8));
+                    CatalogManager.requireKnownFormat(in.readNBytes(8));
                 } catch (IOException e) {
                     throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to load catalog", e);
                 }
             }
+            FileSnapshot unfinishedRestore = null;
+            if (Files.exists(restoreMarker)) {
+                String snapshotName = "?";
+                try {
+                    snapshotName = Files.readString(restoreMarker);
+                    unfinishedRestore = readFileSnapshot(validateSnapshotName(snapshotName));
+                } catch (IOException | RuntimeException e) {
+                    throw new SeonSqlException(SqlState.OBJECT_NOT_IN_PREREQUISITE_STATE, "Database " + key
+                            + " was closed during the restore of snapshot '" + snapshotName + "' and cannot be opened until "
+                            + "that snapshot is readable again in " + snapshotDir() + ": " + e.getMessage(), e);
+                }
+            }
             disk = new FileDiskManager(Path.of(basePath + ".db"));
             wal = new WalManager(Path.of(basePath + ".wal"));
+            if (unfinishedRestore != null) {
+                replaceFiles(disk, wal, unfinishedRestore);
+            }
             RecoveryResult recovery = recoverFromWal(disk, wal);
             this.catalog = recovery.catalog();
             for (WalRecord autoInc : recovery.autoIncAdvances()) {
@@ -242,7 +275,7 @@ public final class SeonDatabase implements AutoCloseable {
             if (r.type() == WalRecordType.COMMIT) {
                 committed.add(r.txId());
             } else if (r.type() == WalRecordType.CATALOG_SNAPSHOT) {
-                CatalogManager.requireCurrentFormat(r.payload());
+                CatalogManager.requireKnownFormat(r.payload());
             }
         }
         RecoveredPages pages = new RecoveredPages(disk);
@@ -501,9 +534,18 @@ public final class SeonDatabase implements AutoCloseable {
         });
         Map<String, BPlusTree> idxMap = new ConcurrentHashMap<>();
         for (int i = 0; i < loaders.length; i++) {
-            idxMap.put(defs.get(i).getName().toLowerCase(), loaders[i].build());
+            try {
+                idxMap.put(defs.get(i).getName().toLowerCase(), loaders[i].build());
+            } catch (SeonSqlException e) {
+                throw e.getSqlState() == SqlState.UNIQUE_VIOLATION ? uniqueViolation(defs.get(i), e.getMessage(), e) : e;
+            }
         }
         return idxMap;
+    }
+
+    static SeonSqlException uniqueViolation(IndexDefinition def, String detail, Throwable cause) {
+        return new SeonSqlException(SqlState.UNIQUE_VIOLATION,
+                "Unique constraint violation: \"" + def.constraintName() + " ON " + def.getTableName() + "\", " + detail, cause);
     }
 
     private BPlusTree newTree(TableMetadata meta, IndexDefinition def) {
@@ -548,6 +590,10 @@ public final class SeonDatabase implements AutoCloseable {
         }
     }
 
+    ForeignKeys foreignKeys() {
+        return foreignKeys;
+    }
+
     public List<IndexDefinition> collectEffectiveIndexes(TableMetadata meta) {
         List<IndexDefinition> defs = new ArrayList<>();
         if (!meta.getPrimaryKeyColumns().isEmpty()) {
@@ -587,7 +633,7 @@ public final class SeonDatabase implements AutoCloseable {
                 if (!def.isUnique()) {
                     tree.insertUnchecked(key, rid);
                 } else {
-                    insertUniqueWithMvccWait(tx, meta.getTableName(), tree, key, rid);
+                    insertUniqueWithMvccWait(tx, def, tree, key, rid);
                 }
                 inserted.add(def);
             }
@@ -603,7 +649,8 @@ public final class SeonDatabase implements AutoCloseable {
         }
     }
 
-    private void insertUniqueWithMvccWait(Transaction tx, String tableName, BPlusTree tree, IndexKey key, RecordId newRid) {
+    private void insertUniqueWithMvccWait(Transaction tx, IndexDefinition def, BPlusTree tree, IndexKey key, RecordId newRid) {
+        String tableName = def.getTableName();
         long selfTxId = tx.getTxId();
         TableHeap heap = getTableHeap(tableName);
         KeyConflict[] judged = new KeyConflict[1];
@@ -632,7 +679,7 @@ public final class SeonDatabase implements AutoCloseable {
                 continue;
             }
             if (heap.read(conflict) != null) {
-                throw new SeonSqlException(SqlState.UNIQUE_VIOLATION, "Duplicate key value: " + key);
+                throw uniqueViolation(def, "Duplicate key value: " + key, null);
             }
             // the entry and then the row went away after the tree was unlocked
             missing[0] = conflict;
@@ -988,6 +1035,7 @@ public final class SeonDatabase implements AutoCloseable {
      */
     public void beforeCatalogChange(Transaction tx, String tableName) {
         ensureWriter(tx);
+        foreignKeys.clear();
         CatalogManager.Snapshot image = null;
         VersionImage versions = tableName == null ? null
                 : new VersionImage(versionStore.copyTable(tableName), tx.getRowUndoLog().size());
@@ -1139,6 +1187,9 @@ public final class SeonDatabase implements AutoCloseable {
         if (tx.exitStatement() > 0) {
             return;
         }
+        if (tx.getTempRows() != null) {
+            tx.getTempRows().endStatement(success, tx.hasUserSavepoint());
+        }
         Savepoint scope = tx.takeStatementScope();
         boolean interrupted = Thread.interrupted();
         try {
@@ -1172,7 +1223,7 @@ public final class SeonDatabase implements AutoCloseable {
     /**
      * Undoes everything since scope and undoMark. An image holds the row changes logged before it and none after.
      * @param scope null while the transaction has not run DDL
-     * @param logCompensatingWal true on statement rollback (tx may still commit later!), false on full tx rollback
+     * @param logCompensatingWal true when tx may still commit later (statement, savepoint), false on full tx rollback
      */
     private void undoChanges(Transaction tx, Savepoint scope, int undoMark, boolean logCompensatingWal) {
         Map<Integer, PageImage> pageImages = scope == null ? Map.of() : scope.getPageImages();
@@ -1243,6 +1294,7 @@ public final class SeonDatabase implements AutoCloseable {
         }
         if (scope.getCatalogImage() != null) {
             catalog.restore(scope.getCatalogImage());
+            foreignKeys.clear();
             Set<String> liveTables = new HashSet<>();
             for (TableMetadata meta : catalog.getAllTables()) {
                 String tKey = meta.getTableName().toLowerCase();
@@ -1430,6 +1482,42 @@ public final class SeonDatabase implements AutoCloseable {
                 if (interrupted) {
                     Thread.currentThread().interrupt();
                 }
+            }
+        }
+    }
+
+    /**
+     * Undoes the row changes since a savepoint and gives up the row locks taken since then; the transaction goes on.
+     * @throws SeonSqlException UNSUPPORTED_FEATURE, with nothing changed, once the transaction has run DDL
+     * @implNote a kept lock on an undone insert would block whoever inserts into the slot that is free again
+     */
+    void rollbackToSavepoint(Transaction tx, UserSavepoint savepoint) {
+        checkNotPoisoned();
+        checkOpen();
+        checkUsable(tx);
+        if (tx.isExclusiveWriter()) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "ROLLBACK TO SAVEPOINT is not supported after DDL in the "
+                    + "same transaction; roll back the whole transaction");
+        }
+        boolean interrupted = Thread.interrupted();
+        try {
+            if (tx.getTempRows() != null) {
+                tx.getTempRows().undo(savepoint.tempUndoMark());
+            }
+            if (tx.getRowUndoLog().size() > savepoint.rowUndoMark()) {
+                try {
+                    fireCrashHook("restore.begin");
+                    undoChanges(tx, null, savepoint.rowUndoMark(), true);
+                } catch (RuntimeException | Error e) {
+                    tx.markFailed();
+                    poison("rollback of transaction " + tx.getTxId() + " to a savepoint failed", e);
+                    throw e;
+                }
+            }
+            lockManager.releaseRowLocks(tx.getTxId(), tx.takeRowLocks(savepoint.rowLockMark()));
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
         }
     }
@@ -1625,7 +1713,7 @@ public final class SeonDatabase implements AutoCloseable {
                 return new SnapshotInfo(name, now, bytes, tableCount, "memory");
             }
             checkpointLocked(false);
-            Path snapDir = snapshotDir().resolve(name);
+            Path snapDir = snapshotPath(name);
             try {
                 Files.createDirectories(snapDir);
                 Path dataTarget = snapDir.resolve("data.db");
@@ -1695,67 +1783,95 @@ public final class SeonDatabase implements AutoCloseable {
         return out;
     }
 
-    /** Restores the database in-place to the exact state captured in the named snapshot. */
+    /**
+     * Restores the database in-place to the exact state captured in the named snapshot.
+     * @throws SeonSqlException DATABASE_POISONED after a failure halfway; a reopen of a file database ends the restore
+     */
     public SnapshotInfo restoreSnapshot(String rawName) {
         String name = validateSnapshotName(rawName);
         checkNotPoisoned();
         LockHandle permit = lockManager.acquireWriterPermit();
         boolean interrupted = Thread.interrupted();
+        Set<String> lockOrder = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        List<LockHandle> tableLocks = new ArrayList<>();
         try {
             checkNotPoisoned();
-            if (!txManager.inspect().activeTxIds().isEmpty()) {
-                throw new SeonSqlException(SqlState.OBJECT_NOT_IN_PREREQUISITE_STATE,
-                        "Cannot restore snapshot while active transactions are open");
-            }
-            if (inMemory) {
-                MemorySnapshot snap = memorySnapshots.get(name);
-                if (snap == null) {
-                    throw new SeonSqlException(SqlState.INVALID_ARGUMENT, "Snapshot not found: " + name);
-                }
-                bufferPool.clear();
-                versionStore.clearAll();
-                tableHeaps.clear();
-                tableIndexes.clear();
-                ((MemoryDiskManager) diskManager).restorePages(snap.pages());
-                catalog.restoreAll(snap.catalogImage());
-                initTablesAndIndexes();
-                committedTables = catalog.copyTables();
-                return new SnapshotInfo(snap.name(), snap.createdAtMs(), snap.bytes(), snap.tableCount(), "memory");
-            }
-            Path snapDir = snapshotDir().resolve(name);
-            Path dataFile = snapDir.resolve("data.db");
-            Path catFile = snapDir.resolve("data.cat");
-            if (!Files.exists(dataFile) || !Files.exists(catFile)) {
+            requireNoActiveTransaction();
+            MemorySnapshot memorySnapshot = memorySnapshots.get(name);
+            if (inMemory && memorySnapshot == null) {
                 throw new SeonSqlException(SqlState.INVALID_ARGUMENT, "Snapshot not found: " + name);
             }
-            try {
-                byte[] catBytes = Files.readAllBytes(catFile);
-                CatalogManager.requireCurrentFormat(catBytes);
-                bufferPool.clear();
-                versionStore.clearAll();
-                tableHeaps.clear();
-                tableIndexes.clear();
-                ((FileDiskManager) diskManager).replaceFrom(dataFile);
-                catalog.restoreAll(catBytes);
-                synchronized (sequenceWalLock) {
-                    catalog.save();
-                    walManager.truncate();
-                    unsyncedPageWalPos.clear();
-                    commitsSinceCheckpoint.set(0);
-                    checkpointedPageCount = diskManager.getTotalPageCount();
-                    pauseMark.set(firstPauseMark);
+            byte[] catalogImage = inMemory ? memorySnapshot.catalogImage() : readFileSnapshot(name).catalogImage();
+
+            // the snapshot can hold tables that were dropped since, and a reader may wait for one of them
+            for (CatalogManager tables : List.of(catalog, new CatalogManager(null, catalogImage))) {
+                tables.getAllTables().forEach(table -> lockOrder.add(table.getTableName()));
+            }
+            for (String table : lockOrder) {
+                tableLocks.add(lockManager.acquireWrite(table));
+            }
+            // one may have begun while this waited for the locks
+            requireNoActiveTransaction();
+
+            synchronized (restoreLock) {
+                checkOpen();
+                // read again: it may have been deleted while this waited for the locks
+                FileSnapshot fileSnapshot = inMemory ? null : readFileSnapshot(name);
+                if (!inMemory) {
+                    try {
+                        CatalogManager.writeAtomically(restoreMarker, name.getBytes(StandardCharsets.UTF_8));
+                    } catch (RuntimeException | Error e) {
+                        try {
+                            CatalogManager.deleteDurably(restoreMarker);
+                        } catch (RuntimeException undeleted) {
+                            // the next open may find the marker and restore, so no later write may be accepted
+                            poison("the marker of a restore that did not begin could not be deleted", undeleted);
+                        }
+                        throw e;
+                    }
                 }
-                initTablesAndIndexes();
-                committedTables = catalog.copyTables();
-                long bytes = Files.size(dataFile) + Files.size(catFile);
-                return new SnapshotInfo(name, Files.getLastModifiedTime(dataFile).toMillis(),
-                        bytes, catalog.getAllTables().size(), "file");
-            } catch (IOException e) {
-                poison("Failed to restore database from snapshot '" + name + "'", e);
-                throw new SeonSqlException(SqlState.DATABASE_POISONED,
-                        "Snapshot restore failed for '" + name + "': " + e.getMessage(), e);
+                try {
+                    // the GC and NEXT VALUE FOR change pages, the catalog and the WAL without a table lock
+                    synchronized (gcLock) {
+                        synchronized (sequenceWalLock) {
+                            fireCrashHook("snapshotRestore.afterMarker");
+                            bufferPool.clear();
+                            versionStore.clearAll();
+                            tableHeaps.clear();
+                            tableIndexes.clear();
+                            if (inMemory) {
+                                ((MemoryDiskManager) diskManager).restorePages(memorySnapshot.pages());
+                                fireCrashHook("snapshotRestore.afterDataFile");
+                            } else {
+                                replaceFiles((FileDiskManager) diskManager, walManager, fileSnapshot);
+                                unsyncedPageWalPos.clear();
+                                commitsSinceCheckpoint.set(0);
+                                checkpointedPageCount = diskManager.getTotalPageCount();
+                                pauseMark.set(firstPauseMark);
+                            }
+                            catalog.restoreAll(catalogImage);
+                            tempTables.giveWayTo(catalog);
+                            foreignKeys.clear();
+                            initTablesAndIndexes();
+                            committedTables = catalog.copyTables();
+                        }
+                    }
+                } catch (RuntimeException | Error e) {
+                    poison("the restore of snapshot '" + name + "' failed halfway", e);
+                    if (e instanceof Error error) {
+                        throw error;
+                    }
+                    throw new SeonSqlException(SqlState.DATABASE_POISONED,
+                            "Snapshot restore failed for '" + name + "': " + e.getMessage(), e);
+                }
+                return inMemory
+                        ? new SnapshotInfo(name, memorySnapshot.createdAtMs(), memorySnapshot.bytes(),
+                                memorySnapshot.tableCount(), "memory")
+                        : fileSnapshot.info();
             }
         } finally {
+            tableLocks.forEach(LockHandle::release);
+            discardMissingTables(lockOrder);
             permit.release();
             if (interrupted) {
                 Thread.currentThread().interrupt();
@@ -1763,23 +1879,82 @@ public final class SeonDatabase implements AutoCloseable {
         }
     }
 
-    /** Deletes a saved snapshot by name. */
+    private void requireNoActiveTransaction() {
+        if (!txManager.inspect().activeTxIds().isEmpty()) {
+            throw new SeonSqlException(SqlState.OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "Cannot restore snapshot while active transactions are open");
+        }
+    }
+
+    /** Reads the snapshot and fails if a restore from it could not succeed; changes nothing. */
+    private FileSnapshot readFileSnapshot(String name) {
+        Path snapDir = snapshotPath(name);
+        Path dataFile = snapDir.resolve("data.db");
+        Path catFile = snapDir.resolve("data.cat");
+        if (!Files.exists(dataFile) || !Files.exists(catFile)) {
+            throw new SeonSqlException(SqlState.INVALID_ARGUMENT, "Snapshot not found: " + name);
+        }
+        try (FileChannel data = FileChannel.open(dataFile, StandardOpenOption.READ)) {
+            byte[] catalogImage = Files.readAllBytes(catFile);
+            Collection<TableMetadata> tables = new CatalogManager(null, catalogImage).getAllTables();
+            long pageCount = data.size() / DiskManager.PAGE_SIZE;
+            boolean isCutOff = data.size() % DiskManager.PAGE_SIZE != 0
+                    || tables.stream().anyMatch(table -> table.getPageIds().stream().anyMatch(id -> id >= pageCount));
+            if (isCutOff) {
+                throw new SeonSqlException(SqlState.INTERNAL_ERROR,
+                        "Corrupt snapshot '" + name + "': data.db has only " + data.size() + " bytes");
+            }
+            // a restore that is repeated after a power loss reads the snapshot again
+            data.force(true);
+            CatalogManager.forceDirectory(snapshotDir());
+            return new FileSnapshot(new SnapshotInfo(name, Files.getLastModifiedTime(dataFile).toMillis(),
+                    data.size() + catalogImage.length, tables.size(), "file"), dataFile, catalogImage);
+        } catch (IOException e) {
+            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to read snapshot '" + name + "'", e);
+        }
+    }
+
+    /**
+     * Puts the snapshot in place of the database files and ends the restore by deleting its marker.
+     * @implNote every step replaces a whole file, so it can be repeated after a crash at any point
+     */
+    private void replaceFiles(FileDiskManager disk, WalManager wal, FileSnapshot snapshot) {
+        disk.replaceFrom(snapshot.dataFile());
+        fireCrashHook("snapshotRestore.afterDataFile");
+        CatalogManager.writeAtomically(catalogPath, snapshot.catalogImage());
+        fireCrashHook("snapshotRestore.afterCatalogSave");
+        wal.truncate();
+        fireCrashHook("snapshotRestore.afterWalTruncate");
+        CatalogManager.deleteDurably(restoreMarker);
+    }
+
+    /**
+     * Deletes a saved snapshot by name.
+     * @throws SeonSqlException OBJECT_NOT_IN_PREREQUISITE_STATE while an unfinished restore still needs the snapshot
+     */
     public boolean deleteSnapshot(String rawName) {
         String name = validateSnapshotName(rawName);
         if (inMemory) {
             return memorySnapshots.remove(name) != null;
         }
-        Path snapDir = snapshotDir().resolve(name);
-        if (!Files.isDirectory(snapDir)) {
-            return false;
-        }
-        try (var stream = Files.list(snapDir)) {
-            for (Path p : stream.toList()) {
-                Files.deleteIfExists(p);
+        Path snapDir = snapshotPath(name);
+        synchronized (restoreLock) {
+            if (!Files.isDirectory(snapDir)) {
+                return false;
             }
-            return Files.deleteIfExists(snapDir);
-        } catch (IOException e) {
-            throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to delete snapshot '" + name + "'", e);
+            try (var stream = Files.list(snapDir)) {
+                // file systems that ignore case keep "snap" and "SNAP" in one directory
+                if (Files.exists(restoreMarker) && Files.readString(restoreMarker).equalsIgnoreCase(name)) {
+                    throw new SeonSqlException(SqlState.OBJECT_NOT_IN_PREREQUISITE_STATE, "Snapshot '" + name
+                            + "' is needed to finish its restore; reopen the database first");
+                }
+                for (Path p : stream.toList()) {
+                    Files.deleteIfExists(p);
+                }
+                return Files.deleteIfExists(snapDir);
+            } catch (IOException e) {
+                throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to delete snapshot '" + name + "'", e);
+            }
         }
     }
 
@@ -1789,10 +1964,20 @@ public final class SeonDatabase implements AutoCloseable {
         return Path.of(prefix + ".snapshots");
     }
 
+    /** @throws SeonSqlException INVALID_ARGUMENT unless the name leads to a direct child of the snapshot directory */
+    private Path snapshotPath(String name) {
+        Path parent = snapshotDir().normalize();
+        Path path = parent.resolve(name).normalize();
+        if (!parent.equals(path.getParent())) {
+            throw new SeonSqlException(SqlState.INVALID_ARGUMENT, "Snapshot name leads out of " + parent + ": " + name);
+        }
+        return path;
+    }
+
     private static String validateSnapshotName(String rawName) {
         if (rawName == null || !SNAPSHOT_NAME.matcher(rawName.trim()).matches()) {
             throw new SeonSqlException(SqlState.INVALID_ARGUMENT,
-                    "Snapshot name must match [a-zA-Z0-9._-]{1,64}: " + rawName);
+                    "Snapshot name must match [a-zA-Z0-9._-]{1,64} and not consist of dots only: " + rawName);
         }
         return rawName.trim();
     }
@@ -1879,7 +2064,10 @@ public final class SeonDatabase implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        LockHandle permit = inMemory ? null : lockManager.tryAcquireWriterPermitNow();
+        LockHandle permit;
+        synchronized (restoreLock) {
+            permit = inMemory ? null : lockManager.tryAcquireWriterPermitNow();
+        }
         boolean interrupted = Thread.interrupted();
         try {
             if (permit != null && !isPoisoned()) {

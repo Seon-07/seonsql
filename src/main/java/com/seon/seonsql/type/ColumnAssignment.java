@@ -5,7 +5,6 @@ import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 
 /** Store assignment (INSERT/UPDATE/DEFAULT/backfill): stricter than CAST, which rounds. */
@@ -15,7 +14,7 @@ public final class ColumnAssignment {
 
     /**
      * Converts v for storage in col.
-     * @throws SeonSqlException 22003 fractional or out-of-range number, 22001 VARCHAR(n) overflow
+     * @throws SeonSqlException 22003 fractional or out-of-range number, 22001 VARCHAR(n) or VARBINARY(n) overflow
      */
     public static Value assign(Value v, ColumnDefinition col) {
         DataType target = col.getType();
@@ -54,12 +53,22 @@ public final class ColumnAssignment {
                 if (precision <= 0) {
                     yield Value.ofDecimal(d);
                 }
-                BigDecimal scaled = d.setScale(col.getScale(), RoundingMode.HALF_UP);
+                BigDecimal scaled = Value.rounded(d, col.getScale());
                 if (scaled.precision() - scaled.scale() > precision - col.getScale()) {
                     throw new SeonSqlException(SqlState.NUMERIC_OUT_OF_RANGE, "Value " + v + " out of range for column "
                             + col.getName() + " DECIMAL(" + precision + "," + col.getScale() + ")");
                 }
                 yield Value.ofDecimal(scaled);
+            }
+            case TIME -> Value.coerce(v, target).roundedTime(col.getScale());
+            case BINARY -> {
+                Value bytes = Value.coerce(v, target);
+                int max = col.getLength();
+                if (max > 0 && ((Value.BinaryValue) bytes).v.length > max) {
+                    throw new SeonSqlException(SqlState.VALUE_TOO_LONG,
+                            "Value too long for column " + col.getName() + " VARBINARY(" + max + ")");
+                }
+                yield bytes;
             }
             default -> Value.coerce(v, target);
         };

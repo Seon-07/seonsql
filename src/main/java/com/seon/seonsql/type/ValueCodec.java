@@ -10,7 +10,7 @@ import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
-/** Network form of a Value: a tag byte and a payload whose integers and lengths are zigzag varints. */
+/** Network form of a Value: a tag byte and a payload of zigzag varints and bytes; those of TIME and BINARY are unsigned. */
 public final class ValueCodec {
     private static final int NULL_FLAG = 0x80;
     /** On a TIMESTAMP: the nanoseconds after its last microsecond follow. */
@@ -51,6 +51,12 @@ public final class ValueCodec {
                 if (hasNanos) {
                     writeVarint(out, at.rest);
                 }
+            }
+            case TIME -> Varint.write(out, RowCodec.timeRaw(((Value.TimeValue) v).micros));
+            case BINARY -> {
+                byte[] bytes = ((Value.BinaryValue) v).v;
+                Varint.write(out, bytes.length);
+                out.write(bytes);
             }
         }
     }
@@ -94,6 +100,14 @@ public final class ValueCodec {
                 case DATE -> Value.ofEpochDay(readVarint(in, -Value.MAX_EPOCH_DAY, Value.MAX_EPOCH_DAY));
                 case TIMESTAMP -> Value.ofEpochMicros(readVarint(in, -Value.MAX_EPOCH_DAY * Value.MICROS_PER_DAY, Long.MAX_VALUE),
                         hasNanos ? (int) readVarint(in, 1, 999) : 0);
+                case TIME -> {
+                    long micros = RowCodec.timeMicros(readUnsigned(in));
+                    if (micros < 0) {
+                        throw malformed(null);
+                    }
+                    yield Value.ofMicroOfDay(micros);
+                }
+                case BINARY -> Value.ofOwnBytes(readBytes(in, readUnsigned(in)));
             };
         } catch (BufferUnderflowException e) {
             throw malformed(e);
@@ -112,6 +126,10 @@ public final class ValueCodec {
             throw malformed(null);
         }
         return n;
+    }
+
+    private static long readUnsigned(ByteBuffer in) {
+        return Varint.zigzag(readVarint(in, Long.MIN_VALUE, Long.MAX_VALUE));
     }
 
     private static SeonSqlException malformed(Throwable cause) {

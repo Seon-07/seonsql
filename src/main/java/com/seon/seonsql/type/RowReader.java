@@ -428,6 +428,19 @@ public final class RowReader {
         return n;
     }
 
+    /** @return the microseconds since midnight of a TIME that is not NULL */
+    public long timeValue(int column) {
+        return microOfDay(number(column));
+    }
+
+    private static long microOfDay(long n) {
+        long micros = RowCodec.timeMicros(RowCodec.zigzag(n));
+        if (micros < 0) {
+            throw RowCodec.corrupt();
+        }
+        return micros;
+    }
+
     /** @return a DOUBLE that is not NULL */
     public double doubleValue(int column) {
         return toDouble(number(column));
@@ -448,7 +461,7 @@ public final class RowReader {
         return false;
     }
 
-    /** @param key RowCodec.textKey of the text to compare with; a NULL equals none */
+    /** @param key RowCodec.textKey of the text, or binaryKey of the BINARY, to compare with; a NULL equals none */
     public boolean textEquals(int column, byte[] key) {
         if (isNull(column)) {
             return false;
@@ -528,10 +541,32 @@ public final class RowReader {
                     return cmp;
                 }
             }
+            case TIME -> {
+                if (other instanceof Value.TimeValue o) {
+                    return Long.compare(timeValue(column), o.micros);
+                }
+            }
+            case BINARY -> {
+                if (other instanceof Value.BinaryValue o && rowKinds[column] != TEXT) {
+                    return compareBinary(column, o.v);
+                }
+            }
             default -> {
             }
         }
         return value(column).compareTo(other);
+    }
+
+    private int compareBinary(int column, byte[] other) {
+        int code = code(column);
+        int at = contentAt(column);
+        int to = at + contentBytes(column, at);
+        if (code == RowCodec.TEXT) {
+            at += RowCodec.varintLength(RowCodec.varint(data, at, end));
+        } else if (code != RowCodec.UUID_TEXT) {
+            throw RowCodec.corrupt();
+        }
+        return Arrays.compareUnsigned(data, at, to, other, 0, other.length);
     }
 
     private int compareText(int column, String other) {
@@ -638,13 +673,15 @@ public final class RowReader {
             case DECIMAL -> Value.ofStoredDecimal(n, scales[column]);
             case DOUBLE -> Value.ofDouble(toDouble(n));
             case BOOLEAN -> Value.ofBoolean(booleanValue(column));
-            case VARCHAR -> throw RowCodec.corrupt();
+            case TIME -> Value.ofMicroOfDay(microOfDay(n));
+            case VARCHAR, BINARY -> throw RowCodec.corrupt();
         };
     }
 
     private Value contentValue(int column) {
         return switch (types[column]) {
             case VARCHAR -> text(column);
+            case BINARY -> binary(column);
             case BOOLEAN -> Value.ofBoolean(booleanValue(column));
             case DECIMAL -> {
                 int at = contentAt(column);
@@ -673,14 +710,8 @@ public final class RowReader {
                 return frequentValues[slot];
             }
             if (code == SHARED_PREFIX) {
-                int at = contentAt(column);
-                int bytes = contentBytes(column, at);
-                int shared = sharedLength(column, at);
-                int rest = RowCodec.varint(data, at + 1, end);
-                byte[] text = scratch(shared + rest);
-                System.arraycopy(template, prefixAt[column] + 1, text, 0, shared);
-                System.arraycopy(data, at + bytes - rest, text, shared, rest);
-                return Value.ofVarchar(new String(text, 0, shared + rest, StandardCharsets.UTF_8));
+                int length = joinText(column);
+                return Value.ofVarchar(new String(scratch, 0, length, StandardCharsets.UTF_8));
             }
             code += TEXT_CODES;
         }
@@ -691,6 +722,41 @@ public final class RowReader {
         contentBytes(column, at);
         int length = code == RowCodec.UUID_TEXT ? 0 : RowCodec.varint(data, at, end);
         return RowCodec.text(data, code == RowCodec.UUID_TEXT ? at : at + RowCodec.varintLength(length), code, length);
+    }
+
+    /** Puts a text with SHARED_PREFIX into scratch and returns its length. */
+    private int joinText(int column) {
+        int at = contentAt(column);
+        int bytes = contentBytes(column, at);
+        int shared = sharedLength(column, at);
+        int rest = RowCodec.varint(data, at + 1, end);
+        byte[] text = scratch(shared + rest);
+        System.arraycopy(template, prefixAt[column] + 1, text, 0, shared);
+        System.arraycopy(data, at + bytes - rest, text, shared, rest);
+        return shared + rest;
+    }
+
+    private Value binary(int column) {
+        int code = code(column);
+        // a page keeps its template when the VARCHAR column that stood here is dropped
+        if (rowKinds[column] == TEXT) {
+            if (code >= FIRST_FREQUENT) {
+                int at = frequentAt(column, code);
+                int head = template[at] & 0xFF;
+                return RowCodec.binary(template, head == UUID_HEAD ? at + 1 : at, frequentCode(head));
+            }
+            if (code == SHARED_PREFIX) {
+                int length = joinText(column);
+                if (length == 16) {
+                    throw RowCodec.corrupt();
+                }
+                return Value.ofOwnBytes(Arrays.copyOf(scratch, length));
+            }
+            code += TEXT_CODES;
+        }
+        int at = contentAt(column);
+        contentBytes(column, at);
+        return RowCodec.binary(data, at, code);
     }
 
     private byte[] scratch(int size) {

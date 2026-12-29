@@ -13,7 +13,7 @@ abstract sealed class Accumulator {
     /** First error of the function itself. */
     private RuntimeException failure;
 
-    /** @param name one of ExprEvaluator.isAggregateFunction; without COUNT(*), which needs no argument */
+    /** @param name an aggregate function other than LISTAGG; without COUNT(*), which needs no argument */
     static Accumulator of(String name, boolean isDistinct) {
         Accumulator plain = switch (name) {
             case "COUNT" -> new Count();
@@ -21,6 +21,12 @@ abstract sealed class Accumulator {
             case "AVG" -> new Avg();
             case "MIN" -> new Extreme(false);
             case "MAX" -> new Extreme(true);
+            case "STDDEV", "STDDEV_SAMP" -> new Variance(true, true);
+            case "STDDEV_POP" -> new Variance(false, true);
+            case "VARIANCE", "VAR_SAMP" -> new Variance(true, false);
+            case "VAR_POP" -> new Variance(false, false);
+            case "EVERY", "BOOL_AND" -> new Truth(false);
+            case "ANY", "SOME", "BOOL_OR" -> new Truth(true);
             default -> throw new IllegalArgumentException("Unknown aggregate: " + name);
         };
         return isDistinct ? new Distinct(plain) : plain;
@@ -363,6 +369,59 @@ abstract sealed class Accumulator {
         @Override
         Value total() {
             return best == null ? Value.NULL : best;
+        }
+    }
+
+    /** Welford's method: the mean and the sum of squared distances from it are corrected by every value. */
+    private static final class Variance extends Accumulator {
+        private final boolean isSample;
+        private final boolean isRoot;
+        private long count;
+        private double mean;
+        private double squares;
+
+        private Variance(boolean isSample, boolean isRoot) {
+            this.isSample = isSample;
+            this.isRoot = isRoot;
+        }
+
+        @Override
+        void accept(Value v) {
+            double x = v.asDouble();
+            double distance = x - mean;
+            mean += distance / ++count;
+            squares += distance * (x - mean);
+        }
+
+        @Override
+        Value total() {
+            long divisor = isSample ? count - 1 : count;
+            if (divisor < 1) {
+                return Value.NULL;
+            }
+            return Value.ofDouble(isRoot ? Math.sqrt(squares / divisor) : squares / divisor);
+        }
+    }
+
+    /** BOOL_OR, which one TRUE decides, or BOOL_AND, which one FALSE decides. */
+    private static final class Truth extends Accumulator {
+        private final boolean deciding;
+        private Value result = Value.NULL;
+
+        private Truth(boolean deciding) {
+            this.deciding = deciding;
+        }
+
+        @Override
+        void accept(Value v) {
+            if (result.isNull() || v.asBoolean() == deciding) {
+                result = Value.ofBoolean(v.asBoolean());
+            }
+        }
+
+        @Override
+        Value total() {
+            return result;
         }
     }
 

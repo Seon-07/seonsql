@@ -35,22 +35,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CatalogCompatibilityTest {
 
     @ParameterizedTest
-    @ValueSource(ints = {1, 2, 3, 5})
-    @DisplayName("a catalog of another format is rejected with both format numbers, and its file is not changed")
+    @ValueSource(ints = {1, 2, 3, 6})
+    @DisplayName("a catalog of another format is rejected with the format numbers, and its file is not changed")
     void rejectsOtherFormats(int version, @TempDir Path dir) throws IOException {
         // given
         byte[] catalog = catalogHead(0x53454F4E, version);
         Path file = dir.resolve("catalog.bin");
         Files.write(file, catalog);
 
-        for (Executable read : List.<Executable>of(() -> new CatalogManager(file), () -> CatalogManager.requireCurrentFormat(catalog),
+        for (Executable read : List.<Executable>of(() -> new CatalogManager(file), () -> CatalogManager.requireKnownFormat(catalog),
                 () -> new CatalogManager(null).restore(new CatalogManager.Snapshot(catalog, Map.of())))) {
             // when
             SeonSqlException e = assertThrows(SeonSqlException.class, read);
 
             // then
             assertEquals(SqlState.UNSUPPORTED_FEATURE, e.getSqlState());
-            assertTrue(e.getMessage().contains("file format " + version) && e.getMessage().contains("format 4"), e.getMessage());
+            assertTrue(e.getMessage().contains("file format " + version) && e.getMessage().contains("format 4 or 5"), e.getMessage());
         }
         assertArrayEquals(catalog, Files.readAllBytes(file));
     }
@@ -58,7 +58,7 @@ class CatalogCompatibilityTest {
     @Test
     @DisplayName("a file that is no catalog is corrupt")
     void rejectsOtherFiles() throws IOException {
-        byte[] other = catalogHead(0x12345678, 4);
+        byte[] other = catalogHead(0x12345678, 5);
         SeonSqlException e = assertThrows(SeonSqlException.class,
                 () -> new CatalogManager(null).restore(new CatalogManager.Snapshot(other, Map.of())));
         assertTrue(e.getMessage().contains("Corrupt catalog file"), e.getMessage());
@@ -88,7 +88,7 @@ class CatalogCompatibilityTest {
         List<ForeignKeyDefinition> fks = new java.util.ArrayList<>();
         ForeignKeyDefinition.Action[] actions = ForeignKeyDefinition.Action.values();
         for (int i = 0; i < actions.length; i++) {
-            fks.add(new ForeignKeyDefinition("fk_" + i, "a", "p", "id", actions[i], actions[actions.length - 1 - i]));
+            fks.add(new ForeignKeyDefinition("fk_" + i, List.of("a"), "p", List.of("id"), actions[i], actions[actions.length - 1 - i]));
         }
         catalog.registerTable(new TableMetadata("f", List.of(
                 new ColumnDefinition("a", DataType.INT, true, false, false, false, null, 0, 0, 0)),
@@ -141,7 +141,7 @@ class CatalogCompatibilityTest {
         // given: the page list of a table without pages is one byte, followed by four empty lists
         byte[] empty = withPages(List.of());
         ByteArrayOutputStream damaged = new ByteArrayOutputStream();
-        damaged.write(empty, 0, empty.length - 17);
+        damaged.write(empty, 0, empty.length - 5);
         DataOutputStream out = new DataOutputStream(damaged);
         String[] parts = numbers.split(", ");
         for (int i = 0; i < parts.length; i++) {
@@ -149,7 +149,7 @@ class CatalogCompatibilityTest {
             // count, then pairs of a signed distance and a length
             Varint.write(out, i % 2 == 1 ? Varint.zigzag(number) : number);
         }
-        out.write(empty, empty.length - 16, 16);
+        out.write(empty, empty.length - 4, 4);
 
         // when
         SeonSqlException e = assertThrows(SeonSqlException.class,

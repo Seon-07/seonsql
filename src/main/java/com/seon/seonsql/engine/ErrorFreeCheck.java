@@ -43,7 +43,8 @@ final class ErrorFreeCheck {
             case Expr.CastExpr c -> c.expr() instanceof Expr.Literal || c.expr() instanceof Expr.Parameter ? constantType(c) : null;
             case Expr.Binary b -> switch (b.op().toUpperCase()) {
                 case "AND", "OR" -> booleanIf(isCondition(b.left()) && isCondition(b.right()));
-                case "=", "!=", "<>", "<", "<=", ">", ">=" -> booleanIf(isComparable(b.left(), List.of(b.right())));
+                case "=", "!=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM" ->
+                        booleanIf(isComparable(b.left(), List.of(b.right())));
                 case "||" -> typeOf(b.left()) != null && typeOf(b.right()) != null ? DataType.VARCHAR : null;
                 default -> null;
             };
@@ -55,18 +56,34 @@ final class ErrorFreeCheck {
                     && (l.escape() == null || typeOf(l.escape()) != null));
             case Expr.FunctionCall f when f.args().size() == 1 && List.of("LOWER", "UPPER").contains(f.name().toUpperCase()) ->
                     typeOf(f.args().get(0)) != null ? DataType.VARCHAR : null;
+            case Expr.BoundCall c when "IN".equals(c.call().name()) -> booleanIf(c.call().args().stream().allMatch(arg -> typeOf(arg) != null));
+            case Expr.BoundCall c -> typeOf(c.call());
             default -> null;
         };
     }
 
     private boolean isComparable(Expr expr, List<Expr> others) {
         DataType type = typeOf(expr);
-        return type != null && others.stream().map(this::typeOf).allMatch(t -> t != null && Value.sameFamily(type, t));
+        return type != null && others.stream().allMatch(other -> {
+            DataType t = typeOf(other);
+            return t != null ? Value.sameFamily(type, t) : isNull(other);
+        });
+    }
+
+    /** @return true for a NULL without a type, which compares with anything */
+    private boolean isNull(Expr expr) {
+        Value v = expr instanceof Expr.Literal || expr instanceof Expr.Parameter ? constant(expr) : null;
+        return v != null && v.isNull();
     }
 
     private DataType constantType(Expr constant) {
+        Value v = constant(constant);
+        return v == null ? null : v.getType();
+    }
+
+    private Value constant(Expr expr) {
         try {
-            return evaluator.eval(constant, null).getType();
+            return evaluator.eval(expr, null);
         } catch (SeonSqlException e) {
             return null;
         }

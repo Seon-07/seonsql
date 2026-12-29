@@ -7,9 +7,12 @@ import com.seon.seonsql.type.Value;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.UUID;
@@ -29,7 +32,7 @@ public final class RandomRows {
         List<ColumnDefinition> columns = new ArrayList<>();
         for (int i = 0; i < count; i++) {
             DataType type = DataType.values()[random.nextInt(DataType.values().length)];
-            columns.add(column(type, type == DataType.DECIMAL ? random.nextInt(3) : 0));
+            columns.add(column(type, type == DataType.DECIMAL ? random.nextInt(3) : type == DataType.TIME ? 6 : 0));
         }
         return columns;
     }
@@ -45,6 +48,11 @@ public final class RandomRows {
 
     public static Value[] row(Random random, List<ColumnDefinition> columns) {
         return columns.stream().map(c -> random.nextInt(8) == 0 ? Value.ofNull(c.getType()) : value(random, c)).toArray(Value[]::new);
+    }
+
+    /** @return what equals has to compare to tell every difference: a java.sql.Time lacks microseconds, an array has no equals */
+    public static Object exact(Value v) {
+        return v.getType() == DataType.TIME || v.getType() == DataType.BINARY ? v.toString() : v.getRaw();
     }
 
     /** @return the same letters for the same seed; rows made of them share nothing a page could leave out */
@@ -89,6 +97,19 @@ public final class RandomRows {
                 String piece = pieces[random.nextInt(pieces.length)];
                 yield Value.ofVarchar(s.substring(0, at) + piece + (random.nextBoolean() ? s.substring(at) : ""));
             }
+            case TIME -> random.nextInt(4) == 0 ? Value.ofVarchar(v.asString())
+                    : Value.ofTime(v.asLocalTime().plusNanos(1000L * (random.nextInt(3) - 1)));
+            case BINARY -> {
+                byte[] bytes = (byte[]) v.getRaw();
+                if (random.nextInt(4) == 0) {
+                    yield Value.ofVarchar(v.asString());
+                }
+                if (bytes.length > 0 && random.nextBoolean()) {
+                    bytes[random.nextInt(bytes.length)] ^= (byte) (1 << random.nextInt(8));
+                    yield Value.ofBinary(bytes);
+                }
+                yield Value.ofBinary(Arrays.copyOf(bytes, Math.max(0, bytes.length + random.nextInt(3) - 1)));
+            }
             default -> v;
         };
     }
@@ -105,6 +126,16 @@ public final class RandomRows {
                 long[] units = {1_000_000_000L, 1_000_000L, 1000L};
                 LocalDateTime base = LocalDateTime.of(random.nextInt(8) == 0 ? 1931 : 2026, 1, 1, 0, 0);
                 yield Value.ofTimestamp(base.plusNanos(random.nextInt() * units[random.nextInt(3)]));
+            }
+            case TIME -> {
+                long[] units = {60_000_000_000L, 1_000_000_000L, 1_000_000L, 1000L};
+                long unit = units[random.nextInt(4)];
+                yield Value.ofTime(LocalTime.ofNanoOfDay(random.nextLong(86_400_000_000_000L / unit) * unit));
+            }
+            case BINARY -> {
+                byte[] bytes = new byte[random.nextInt(3) == 0 ? 16 : random.nextInt(random.nextInt(8) == 0 ? 300 : 20)];
+                random.nextBytes(bytes);
+                yield Value.ofBinary(random.nextInt(4) > 0 ? bytes : TEXTS[random.nextInt(TEXTS.length)].getBytes(StandardCharsets.UTF_8));
             }
             case DECIMAL -> Value.ofDecimal(random.nextInt(4) == 0
                     ? new BigDecimal(new BigInteger(random.nextInt(200), random), random.nextInt(9))

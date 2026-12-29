@@ -270,6 +270,14 @@ class RowReaderTest {
                     assertCorrupt(() -> reader.longValue(column));
                 }
             }
+            case TIME -> assertEquals(((Value.TimeValue) expected).micros, reader.timeValue(column));
+            case BINARY -> {
+                assertTrue(reader.textEquals(column, RowCodec.binaryKey(expected)), expected.toString());
+                Value other = RandomRows.near(random, expected);
+                if (other.getType() == DataType.BINARY) {
+                    assertEquals(expected.equals(other), reader.textEquals(column, RowCodec.binaryKey(other)), expected + " = " + other);
+                }
+            }
             case VARCHAR -> {
                 String text = expected.asString();
                 assertTrue(reader.textEquals(column, RowCodec.textKey(text)), text);
@@ -295,6 +303,8 @@ class RowReaderTest {
                     case DOUBLE -> reader.doubleValue(c);
                     case BOOLEAN -> reader.booleanValue(c);
                     case VARCHAR -> reader.textEquals(c, RowCodec.textKey("ORD-2026-7"));
+                    case BINARY -> reader.textEquals(c, RowCodec.binaryKey(Value.ofBinary(new byte[16])));
+                    case TIME -> reader.timeValue(c);
                     default -> {
                         if (reader.isLong(c)) {
                             reader.longValue(c);
@@ -318,7 +328,7 @@ class RowReaderTest {
         if (expected instanceof Value.DoubleValue d) {
             assertEquals(Double.doubleToRawLongBits(d.v), Double.doubleToRawLongBits(actual.asDouble()));
         } else {
-            assertEquals(expected.getRaw(), actual.getRaw());
+            assertEquals(RandomRows.exact(expected), RandomRows.exact(actual));
         }
     }
 

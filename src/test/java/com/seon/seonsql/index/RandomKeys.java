@@ -5,8 +5,10 @@ import com.seon.seonsql.type.Value;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.List;
 import java.util.Random;
 import java.util.UUID;
@@ -14,7 +16,7 @@ import java.util.UUID;
 /** Keys that are close together, far apart, equal in different spellings, and at the ends of their types. */
 final class RandomKeys {
     enum Kind {
-        INT, BIGINT, DOUBLE, DECIMAL, BOOLEAN, DATE, TIMESTAMP, UUID_TEXT, UPPER_HEX, NUMBERED, WORD, ANY_TEXT
+        INT, BIGINT, DOUBLE, DECIMAL, BOOLEAN, DATE, TIMESTAMP, UUID_TEXT, UPPER_HEX, NUMBERED, WORD, ANY_TEXT, TIME, UUID_BYTES, BYTES
     }
 
     private static final List<String> PIECES = List.of("a", "b", "ab", "0", "9", ":", "g", "A", "-", " ", "\0", "\u00ff", "\u0100",
@@ -100,6 +102,17 @@ final class RandomKeys {
                 }
                 yield Value.ofVarchar(text.toString());
             }
+            case TIME -> Value.ofTime(isNear ? LocalTime.of(9, 30).plusNanos(1000L * random.nextInt(60))
+                    : pick(LocalTime.MIN, LocalTime.MAX, LocalTime.ofSecondOfDay(random.nextInt(86_400))));
+            case UUID_BYTES -> Value.ofBinary(ByteBuffer.allocate(16).putLong(isNear ? uuidStart + random.nextInt(4) : random.nextLong())
+                    .putLong(random.nextInt(50)).array());
+            case BYTES -> {
+                byte[] bytes = new byte[random.nextInt(12)];
+                for (int i = isNear ? 6 : 0; i < bytes.length; i++) {
+                    bytes[i] = pick((byte) 0, (byte) 1, (byte) 0x7F, (byte) 0x80, (byte) 0xFF);
+                }
+                yield Value.ofBinary(bytes);
+            }
         };
     }
 
@@ -112,6 +125,8 @@ final class RandomKeys {
             case BOOLEAN -> DataType.BOOLEAN;
             case DATE -> DataType.DATE;
             case TIMESTAMP -> DataType.TIMESTAMP;
+            case TIME -> DataType.TIME;
+            case UUID_BYTES, BYTES -> DataType.BINARY;
             default -> DataType.VARCHAR;
         };
     }

@@ -86,9 +86,9 @@ public final class WalManager implements AutoCloseable {
             return false;
         }
         ByteBuffer header = ByteBuffer.wrap(head);
-        if (header.getInt() != MAGIC || header.getInt() != CatalogManager.VERSION) {
-            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "The WAL " + walPath + " does not have file format "
-                    + CatalogManager.VERSION + ", the only one this version of SeonSQL opens; the file was not changed");
+        if (header.getInt() != MAGIC || !CatalogManager.isKnownVersion(header.getInt())) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "The WAL " + walPath + " has neither file format 4 nor "
+                    + CatalogManager.VERSION + ", the only ones this version of SeonSQL opens; the file was not changed");
         }
         return true;
     }

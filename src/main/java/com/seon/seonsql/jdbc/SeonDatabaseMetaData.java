@@ -179,17 +179,19 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
         Arrays.sort(types, Comparator.comparingInt(DataType::getJdbcType));
         List<Value[]> rows = new ArrayList<>();
         for (DataType dt : types) {
-            boolean isQuoted = dt == DataType.VARCHAR || dt == DataType.DATE || dt == DataType.TIMESTAMP;
+            boolean isQuoted = dt == DataType.VARCHAR || dt == DataType.DATE || dt == DataType.TIMESTAMP || dt == DataType.TIME
+                    || dt == DataType.BINARY;
             String createParams = switch (dt) {
                 case DECIMAL -> "precision,scale";
-                case VARCHAR -> "length";
+                case VARCHAR, BINARY -> "length";
+                case TIME -> "scale";
                 default -> null;
             };
             rows.add(new Value[]{
                     Value.ofVarchar(dt.getSqlName()),
                     Value.ofInt(dt.getJdbcType()),
                     Value.ofInt(dt.getDisplaySize()),
-                    Value.ofVarchar(isQuoted ? "'" : null),
+                    Value.ofVarchar(dt == DataType.BINARY ? "X'" : isQuoted ? "'" : null),
                     Value.ofVarchar(isQuoted ? "'" : null),
                     Value.ofVarchar(createParams),
                     Value.ofInt(typeNullable),
@@ -200,7 +202,7 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
                     Value.ofBoolean(dt == DataType.INT || dt == DataType.BIGINT),
                     Value.NULL,
                     Value.ofInt(0),
-                    Value.ofInt(dt == DataType.DECIMAL ? dt.getDisplaySize() : 0),
+                    Value.ofInt(dt == DataType.DECIMAL ? dt.getDisplaySize() : dt == DataType.TIME ? 6 : 0),
                     Value.ofInt(0),
                     Value.ofInt(0),
                     dt.isNumeric() ? Value.ofInt(10) : Value.NULL
@@ -284,7 +286,7 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsMixedCaseQuotedIdentifiers() {
-        return true;
+        return false;
     }
 
     @Override
@@ -294,12 +296,12 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean storesLowerCaseQuotedIdentifiers() {
-        return false;
+        return true;
     }
 
     @Override
     public boolean storesMixedCaseQuotedIdentifiers() {
-        return true;
+        return false;
     }
 
     @Override
@@ -314,22 +316,25 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public String getNumericFunctions() {
-        return "ABS";
+        return "ABS,ACOS,ASIN,ATAN,ATAN2,CEILING,COS,COT,DEGREES,EXP,FLOOR,LOG,LOG10,MOD,PI,POWER,RADIANS,ROUND,SIGN,SIN,SQRT,"
+                + "TAN,TRUNCATE";
     }
 
     @Override
     public String getStringFunctions() {
-        return "CONCAT,LENGTH,LOWER,SUBSTRING,TRIM,UPPER";
+        return "ASCII,CHAR,CONCAT,INSERT,LEFT,LENGTH,LOCATE,LOWER,LPAD,LTRIM,OVERLAY,REPEAT,REPLACE,RIGHT,RPAD,RTRIM,SPACE,"
+                + "SUBSTRING,TRIM,UPPER";
     }
 
     @Override
     public String getSystemFunctions() {
-        return "COALESCE,NULLIF,VERSION";
+        return "COALESCE,GREATEST,LEAST,NULLIF,VERSION";
     }
 
     @Override
     public String getTimeDateFunctions() {
-        return "CURRENT_DATE,CURRENT_TIMESTAMP,NOW";
+        return "CURRENT_DATE,CURRENT_TIME,CURRENT_TIMESTAMP,DATEADD,DATEDIFF,DATE_TRUNC,EXTRACT,FORMATDATETIME,HOUR,MINUTE,MONTH,NOW,QUARTER,"
+                + "SECOND,TIMESTAMPADD,TIMESTAMPDIFF,TO_CHAR,WEEK,YEAR";
     }
 
     @Override
@@ -599,12 +604,12 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsUnion() {
-        return false;
+        return true;
     }
 
     @Override
     public boolean supportsUnionAll() {
-        return false;
+        return true;
     }
 
     @Override
@@ -944,7 +949,7 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean supportsSavepoints() {
-        return false;
+        return true;
     }
 
     @Override
@@ -1028,7 +1033,7 @@ public final class SeonDatabaseMetaData implements DatabaseMetaData {
 
     @Override
     public boolean locatorsUpdateCopy() {
-        return false;
+        return true;
     }
 
     @Override

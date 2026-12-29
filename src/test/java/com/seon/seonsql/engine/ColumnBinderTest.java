@@ -107,6 +107,21 @@ class ColumnBinderTest {
     }
 
     @Test
+    @DisplayName("같은 컬럼들을 상수와 비교하는 OR 가지가 여섯이면 한 번에 찾고, 사이에 다른 가지가 있거나 종류가 다르면 남긴다")
+    void longOr() {
+        String five = "x.id = 1 AND x.a = 1 OR 2 = x.id AND x.a = 2 OR x.id = 3 AND x.a = 3 OR x.id = 4 AND x.a = 4 OR x.id = 5 AND x.a = 5";
+
+        assertInstanceOf(Expr.BoundCall.class, bind("(x.id, x.a) IN ((1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6))"));
+        assertInstanceOf(Expr.BoundCall.class, bind(five + " OR x.id = '6' AND x.a = 6.0"));
+        assertInstanceOf(Expr.BoundCall.class, bind("x.a = 1 OR x.a = 2 OR (x.a = 3 OR (x.a = 4 OR (x.a = 5 OR x.a = 6)))"));
+        assertInstanceOf(Expr.BoundCall.class, assertInstanceOf(Expr.Binary.class, bind(five + " OR x.id = 6 AND x.a = 6 OR y.a = 1")).left());
+        assertInstanceOf(Expr.Binary.class, bind(five));
+        for (String other : List.of("x.id = 6", "x.id = 6 AND y.a = 6", "x.id = 6 AND x.a = NULL", "x.id = 6 AND x.a = TRUE", "x.id = 6 AND x.a > 6")) {
+            assertInstanceOf(Expr.Binary.class, bind(five + " OR " + other), other);
+        }
+    }
+
+    @Test
     @DisplayName("하위 질의는 결과를 기억하는 열쇠라서 같은 객체로 남는다")
     void subqueryStaysTheSameObject() {
         Expr.InSubquery written = (Expr.InSubquery) SqlParser.parseStandaloneExpression("a IN (SELECT id FROM t)");

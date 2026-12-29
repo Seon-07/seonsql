@@ -1,17 +1,16 @@
 # SeonSQL TODO
 
-2026-12-25 기준, `2.1.0` 다음 버전 작업 중. 끝난 항목은 표시만 하지 않고 지운다. 예전 버전으로 만든 DB 파일은 지원하지 않아도 되므로 파일 형식을 바꿔도 됨. 형식을 바꿀 때는 형식 번호를 올려, 예전 파일을 잘못 읽지 않고 분명한 오류로 거부하게 한다.
+2026-12-29 기준, `3.1.0` 다음 버전 작업 중. 끝난 항목은 표시만 하지 않고 지운다. 예전 버전으로 만든 DB 파일은 지원하지 않아도 되므로 파일 형식을 바꿔도 됨. 형식을 바꿀 때는 형식 번호를 올려, 예전 파일을 잘못 읽지 않고 분명한 오류로 거부하게 한다.
 
 ## 1. 다음 순서
 
 1. 앱을 멈추게 하는 결함 두 가지: 조회가 겹칠 때 `ALTER TABLE` 이 실패하며 모든 쓰기를 막는 것, 조인 `FOR UPDATE` 가 상관없는 행까지 잠그는 것 (8절)
-2. 자주 쓰는데 없는 기능: 기본 함수, `@Lob` 과 `LocalTime`, `INSERT ... SELECT` 와 `MERGE`, `UNION` 과 FROM 절 서브쿼리 (5절)
-3. 결과가 틀리거나 오류를 숨기는 결함 (8절)
-4. H2 보다 아직 느린 것. 앞에서부터 이득이 큼
+2. 결과가 틀리거나 오류를 숨기는 결함 (8절)
+3. H2 보다 아직 느린 것. 앞에서부터 이득이 큼
    - 인덱스를 디스크에 저장해 여는 시간 줄이기 (10절). 30만 행에 0.45초, H2 는 0.13초
    - 조회의 전역 락 줄이기 (9절). 동시성의 핵심이라 다른 일과 섞지 않음
    - 많은 행을 한 번에 넣기. 30만 행(기본 키만)에 2.3초, H2 는 0.6초
-   - SQL 분석 결과 보관 (9, 10절), 동시 커밋 묶기 (9절)
+   - 동시 커밋 묶기 (9절)
 
 ## 2. 직접 확인할 것
 
@@ -25,7 +24,7 @@
 - [ ] `gradle/wrapper/gradle-wrapper.jar` 가 없어 `./gradlew` 가 안 됨
 - [ ] seonsql 은 폴더가 아니라 **jar** 로 의존
 - [ ] 라이선스 키와 서버 비밀번호(`SEONSQL_SERVER_PASSWORD`) 환경변수. 서버 비밀번호는 **12자 이상**, 바꾸면 앱 재시작 필요
-- [ ] `ddl-auto: validate` 를 쓰면 `hibernate.type.preferred_uuid_jdbc_type: VARCHAR` 추가
+- [ ] 3.1.0 으로 만든 DB 를 `ddl-auto: validate` 로 열면 `update` 로 먼저 한 번 기동하거나 `hibernate.type.preferred_uuid_jdbc_type: VARCHAR` 추가
 - [ ] 실제 기동. `BaseEntity` 는 소스를 못 봐서 모양을 추정해 테스트함
 - [ ] `com.seon.core` 안의 엔티티와 쿼리(파일, 코드, 감사 로그)가 seonsql 에서 되는지. **전혀 확인 못 함**
 - [ ] 수익 통계 화면은 데이터가 있는 상태로 확인. 빈 테이블이면 오류가 안 드러날 수 있음
@@ -59,28 +58,24 @@
 - [ ] 원격 접속에서 실행 중인 쿼리 취소 (DataGrip 중지 버튼)
 - [ ] 읽기 전용 접속 계정. 지금은 비밀번호 하나로 테이블 삭제까지 가능
 - [ ] 백업과 복원 명령, SQL 덤프
-- [ ] Hibernate 예외 분류. 락 대기 초과가 `LockTimeoutException` 이 아니라 `GenericJDBCException` 으로 나옴 (중복 키는 `ConstraintViolationException` 으로 나옴)
 
 ### SQL
-2026-12-24 에 H2 와 비교. 흔히 쓰는 SQL 119개 중 53개, JPQL 37개 중 14개, JPA 매핑 14개 중 9개가 됨. 위에서부터 급한 순서.
+2026-12-29 에 Hibernate 7.4.5 가 H2Dialect 로 보내는 SQL 과 매핑 138가지를 H2 와 비교해 136가지가 같음. 남은 것은 대부분 손으로 쓰는 네이티브 SQL 용.
 
-- [ ] 기본 함수. 33개 중 27개가 없음: `REPLACE`, `ROUND`, `FLOOR`, `CEIL`, `MOD`, `POWER`, `SQRT`, `SIGN`, `GREATEST`, `LEAST`, `IFNULL`, `NVL`, `LEFT`, `RIGHT`, `LPAD`, `LTRIM`, `RTRIM`, `LOCATE`, `POSITION`, `INSTR`, `REPEAT`, `RAND`, `RANDOM_UUID`, `YEAR`, `EXTRACT`, `DATEADD`, `DATEDIFF`
-- [ ] `@Lob`(문자열, 바이트)과 `LocalTime` 매핑. `createClob`, `createBlob`, `TIME` 타입이 없음
-- [ ] `INSERT ... SELECT` 와 `MERGE`. JPA 의 상속 엔티티 일괄 수정, JPQL `insert ... select`, `on conflict` 가 막힘
-- [ ] `UNION`, FROM 절 서브쿼리, CTE(`WITH`). `TABLE_PER_CLASS` 상속도 막힘
-- [ ] 날짜 표기 `DATE '...'`, `TIMESTAMP '...'` 와 날짜 더하기/빼기(`INTERVAL`)
-- [ ] 연관 엔티티 조건이 든 JPQL `delete`, `update` (`_rowid_` 를 씀)
-- [ ] `STRING_AGG`, `LISTAGG`, `ANY`, `ALL`, `EXCEPT`, `INTERSECT`, `(a, b) = (1, 2)`, `JOIN ... USING`, `TRUNCATE`
+- [ ] 기본 배열 매핑(`String[]`, `List<Integer>` 의 `array` 컬럼). 지금은 테이블을 만들 때 오류. `@ElementCollection` 이나 변환기로 대신할 수 있음
+- [ ] `DECIMAL` 나눗셈이 소수 10자리까지 (H2 는 22자리)
+- [ ] CTE(`WITH`). Hibernate 는 FROM 절 서브쿼리로 풀어 보내므로 손으로 쓰는 SQL 과 HQL 의 재귀 조회만 막힘
+- [ ] `DATE_TRUNC` 의 시각 단위(`hour`, `minute`, `second`)
+- [ ] 다른 DB 의 함수 이름: `IFNULL`, `NVL`, `INSTR`, `RAND`, `RANDOM_UUID`, `STRING_AGG`
+- [ ] `INTERVAL` 로 날짜 더하기/빼기 (`DATEADD` 는 됨), `JOIN ... USING`, `TRUNCATE`
 - [ ] `ALTER TABLE` 의 `RENAME`, `SET DEFAULT`, `INT` 를 `BIGINT` 로 넓히기
-- [ ] `INFORMATION_SCHEMA` 의 `TABLES`, `COLUMNS`
-- [ ] `EXPLAIN` (인덱스를 타는지 확인)
-- [ ] 윈도 함수, `VIEW`
-- [ ] UUID, JSON, 바이너리 전용 타입 (카탈로그 저장 형식이 바뀜)
-- [ ] 여러 컬럼 외래키
+- [ ] `INFORMATION_SCHEMA` 의 `TABLES`, `COLUMNS`, SQL 로 쓰는 `EXPLAIN` (콘솔에는 있음)
+- [ ] `VIEW`, `JSON` 타입, `TIME WITH TIME ZONE`(`OffsetTime`)
+- [ ] `@Enumerated(STRING) @Column(length = 20)` 은 `ddl-auto: update` 로 켤 때마다 `ALTER ... SET DATA TYPE enum (..)` 이 나감. Hibernate 가 비교하는 길이가 DDL 에 없기 때문이고 행은 그대로임. 타입 코드를 H2 처럼 바꾸면 없어지지만 `enum` 컬럼에 `String` 을 맞춘 앱의 `validate` 가 실패함
+- [ ] `VERSION()` 이 `SeonSQL 2.0.0` 을 돌려줌
 
 ### 엔진
 - [ ] 결과를 나눠 읽는 스트리밍 조회
-- [ ] Savepoint. Spring 의 `NESTED` 전파에 필요
 - [ ] 큰 정렬이 도는 동안에는 정렬이 끝나야 취소와 시간 제한이 들음. 40만 행에서 최대 0.36초 늦음
 - [ ] 테스트 추가: `GROUP BY` 가 도는 중의 시간 초과, `NEXT VALUE FOR` 가 든 조인은 `WHERE` 를 미리 적용하지 않는 것
 - [ ] 같은 SQL 을 H2 와 seonsql 에 돌려 결과를 비교하는 테스트 (오류 없이 결과만 틀리는 버그 찾기)
@@ -134,10 +129,9 @@
 - [ ] 쉼표와 `JOIN` 을 섞은 `FROM` 의 묶는 순서가 표준과 다름. `FROM a, b RIGHT JOIN c ON ...` 은 `b RIGHT JOIN c` 를 먼저 묶어야 하는데 왼쪽부터 차례로 묶어 결과 행이 달라짐. 쉼표 앞 테이블을 `ON` 에서 쓰는 것도 오류 없이 받음. H2 와 비교해 확인 (`SqlParser`, `QueryExecutor`)
 - [ ] `SHOW TABLES` 같은 `SHOW` 문이 성공한 척하고 아무것도 안 돌려줌
 - [ ] `SELECT ... FOR SHARE` 를 받아들이지만 행을 잠그지 않음. 코드로만 확인 (`SqlParser`)
-- [ ] 지원하지 않는 조인 이름을 테이블 별칭으로 읽어 오류 없이 틀린 결과를 냄. `emp NATURAL JOIN dept` 는 모든 조합(9행, H2 는 0행)이 되고, `emp FULL JOIN dept ON ...` 은 일반 조인이 됨. `INTERSECT` 도 별칭이 됨. 재현됨. 예약어로 막아 오류를 내거나 지원하기 (`SqlParser`)
-- [ ] `CROSS JOIN ... ON 조건` 의 `ON` 을 오류 없이 무시함. 코드로만 확인 (`QueryExecutor`)
 - [ ] `IN` 목록에 같은 값이 아주 많이 반복되면 메모리가 바닥남. 맞는 행이 2만 건인 값을 3,000번 반복하면 힙 160MB 에서 재현됨. 목록에서 처음 나온 값만 남기면 됨 (`IndexPlanner` 의 `IndexScan.rids`)
 - [ ] `DOUBLE` 무한대와 `1E+999` 같은 아주 큰 `DECIMAL` 이 비교하면 같다고 나오는데 해시가 다름. 해시 조인이나 `GROUP BY` 에서 짝을 못 찾을 수 있음 (`Value`)
+- [ ] 무한대가 든 `DOUBLE` 컬럼을 글자와 비교하면(`d = '0.5'`) `22003` 오류. 재현됨 (`Value.compareTo`)
 - [ ] `INT` 컬럼 조건에 숫자로 읽을 수 없는 글자가 섞여도(`id < 'abc' AND id > 1000000`) 다른 조건으로 인덱스를 쓰면 오류 없이 지나갈 수 있음. 코드로만 확인 (`IndexPlanner`)
 
 ### 복구와 동시 쓰기 수정으로 새로 생긴 것
@@ -167,21 +161,22 @@
 - [ ] 조건에 행 대부분이 맞으면 인덱스 대신 전체 읽기 고르기
 - [ ] 여러 명이 동시에 조회해도 빨라지지 않음. 조회 한 번에 전역 락을 네 번 잡기 때문 (`TransactionManager` 의 시작, 스냅샷 만들기, 끝내기, 스냅샷 놓기). 30만 행 PK 조회가 1명 초당 49만 건, 8명 60만 건. H2 는 28만 건 -> 104만 건
 - [ ] 동시 커밋이 `fsync` 를 잘 나눠 쓰지 못함. 8명 초당 570건, 32명 573건으로 더 안 늘고 `fsync` 한 번에 약 2건만 묶임. 가장 오래 기다리는 곳은 새 행을 모두 마지막 페이지에 넣으며 잡는 페이지 락 (`TableHeap.insertPreAllocated`)
-- [ ] `PreparedStatement` 도 실행할 때마다 SQL 을 다시 분석함 (`EmbeddedSession`). PK 조회 시간의 약 12%, 테이블 3개 조인은 한 번에 1.4us. 분석 결과를 보관하면 됨
 - [ ] 정렬 값이 겹치는 컬럼의 깊은 `OFFSET`. 모든 페이지의 순서를 맞추느라 전체를 정렬함
 - [ ] `ORDER BY ... LIMIT 1 FOR UPDATE SKIP LOCKED` 가 매번 맞는 행을 모두 읽고 정렬함. 대기 1만 건을 하나씩 꺼내면 모두 약 5천만 행을 읽음(추정). `ORDER BY` 가 없으면 필요한 만큼만 읽고, 있으면 인덱스 순서로 읽으면 됨 (`QueryExecutor.lockFirstMatches`)
-- [ ] `IN (서브쿼리)` 와 `NOT IN (서브쿼리)` 가 행 수의 제곱으로 느려짐. 행마다 서브쿼리 결과를 처음부터 훑기 때문. 5천, 1만, 2만 행에서 0.13초, 0.40초, 1.49초이고 40만 행은 1분 안에 안 끝남. 결과를 해시 집합에 담아 찾으면 됨 (`ExprEvaluator`)
+- [ ] `EXPLAIN` 이 `IN (서브쿼리)` 결과로 인덱스를 찾는 것을 보여 주지 않고, 전역 임시 테이블이 첫 테이블이면 `Table not found` 를 냄. 조회 결과에는 영향 없음 (`QueryExplainer`)
 - [ ] 키 없는 조인이 느림. 2만 x 2만 행(4억 짝)에 22.8초. 짝마다 배열과 `RowContext`, 컬럼 이름 문자열을 새로 만들기 때문(추정). 조건을 먼저 확인하고 맞는 짝만 만들면 됨 (`QueryExecutor`)
-- [ ] 조인 오른쪽 테이블에만 걸린 조건으로 오른쪽을 먼저 거르기. 지금은 거르지 않고 해시 표를 만든 뒤 짝마다 확인함. 왼쪽이 0행이어도 오른쪽을 전부 읽고, `=` 조건이 여럿이어도 첫 번째만 키로 씀 (`QueryExecutor.executeJoin`)
+- [ ] 조인 오른쪽 테이블에만 걸린 조건으로 오른쪽을 먼저 거르기. `=` 와 `IN` 은 먼저 거르고(`ImpliedConditions`), 범위나 `LIKE` 같은 나머지는 해시 표를 만든 뒤 짝마다 확인함. 왼쪽이 0행이어도 오른쪽을 전부 읽고, `=` 조건이 여럿이어도 첫 번째만 키로 씀 (`QueryExecutor.executeJoin`)
 - [ ] `FOR UPDATE`, `RIGHT JOIN`, `NEXT VALUE FOR` 가 있는 조인은 `WHERE` 의 `=` 를 조인 키로 쓰지 않아 모든 조합을 만듦. 크면 `53200` 으로 실패 (`QueryExecutor`)
 - [ ] 오래 열어 둔 읽기가 있는 동안 같은 행을 계속 고치면 고칠수록 느려짐. 0~1천 번째는 한 번에 0.2ms, 3천~4천 번째는 0.7ms (2.1.0 과 같음). 키가 그대로인데도 유일 키 검사가 옛 버전을 모두 확인하기 때문. 카운터, 재고 행이 해당. 키가 그대로면 검사를 건너뛰면 됨 (`BPlusTree`, `SeonDatabase.insertIntoIndexes`)
 - [ ] 인덱스의 행 비교가 그 인덱스 전체를 잠근 채 행을 읽음. 메모리에 없는 페이지면 다른 조회도 디스크를 같이 기다림. 버퍼 풀의 전체 잠금(10절)을 나눈 다음에 할 것 (`BPlusTree`)
+- [ ] FROM 절 서브쿼리에 건 `LIMIT` 이 안쪽으로 내려가지 않아 원본을 모두 읽음. `TABLE_PER_CLASS` 목록의 첫 20건이 10만 행 둘에서 11.2ms (H2 6.7ms). `ORDER BY` 가 없으면 필요한 만큼만 읽으면 됨 (`DerivedTable`)
+- [ ] 8,192자를 넘는 SQL 은 분석 결과를 보관하지 않음. 복합 키 1,000개를 `OR` 로 풀어 보내는 조회(1.2ms)는 시간의 약 1/3 이 분석 (`ParsedStatements`)
 - [ ] 상관 서브쿼리가 바깥 행마다 읽기용 객체와 4KB 버퍼를 새로 만듦. 재지 않음 (`HeapCursor`, `MatchReader`)
 
 ## 10. 밑바닥부터 메모리 줄이기
 
 - [ ] 인덱스를 디스크에 저장하고 필요한 것만 읽기. 지금은 인덱스 전체를 힙에 두고 열 때마다 모든 행을 읽어 다시 만듦. 30만 행에 인덱스 6개면 여는 데 0.45초 (H2 는 0.13초). 인덱스 자체는 행마다 6B 로 줄어 힙은 큰 문제가 아니고, 남은 이득은 여는 시간. 크래시 복구까지 맞춰야 해서 가장 큰 작업
-- [ ] 한 건 조회의 임시 객체 7.6KB (H2 는 2.2KB). SQL 분석 1,064B, 트랜잭션 번호와 스냅샷 602B, 서브쿼리 캐시 336B 는 조회마다 새로 만들 필요가 없음
+- [ ] 한 건 조회의 임시 객체 12.2KB (컬럼 10개, H2 는 2.0KB). 트랜잭션 번호와 스냅샷 602B, 서브쿼리 캐시 336B 는 조회마다 새로 만들 필요가 없음
 - [ ] 버퍼 풀보다 큰 테이블에서 값 종류가 적은 컬럼이 앞에 오는 인덱스(예: `(status, created_at)`)를 만들면 테이블을 값 종류 수만큼 다시 읽음. 풀 2MB, 테이블 11MB, 읽기마다 80us 일 때 348ms -> 1,438ms. 파일을 열 때 인덱스를 다시 만드는 것도 같은 영향을 받을 수 있음(재지 않음). 두 번째 컬럼의 값까지 모아 정렬하면 됨 (`TreeLoader`)
 - [ ] 값이 많이 겹치는 컬럼(`status`)을 인덱스로 32개씩 읽는 것이 키를 담던 때의 약 2배(217 -> 431ns), UUID 찾기는 약 10% 느림 (`Leaf.Probe`)
 - [ ] 버퍼 풀이 전체를 잠근 채 디스크를 읽음. 메모리에 없는 페이지를 여러 명이 읽으면 1명일 때보다 빨라지지 않음 (`BufferPoolManager.fetchPage`)
@@ -199,6 +194,7 @@
 - [ ] `BYTEA` 를 Base64 글자 대신 바이트로 저장하기. 지금은 원래 크기의 약 1.33배 (`RowCodec`)
 - [ ] `UPDATE` 가 WAL 에 옛 행과 새 행을 모두 적음. 달라진 컬럼만 적으면 더 줄일 수 있음 (`SeonDatabase.logRowInsert`, `logRowDelete`)
 - [ ] 메모리 한도를 DB 전체로 넓히기. 지금은 조인 하나의 결과만 최대 힙의 절반으로 막음(`53200`). 큰 조회 여럿이 동시에 돌거나, 서브쿼리 안의 조인, 정렬, `GROUP BY`, `DISTINCT`, 긴 문자열을 이어 붙인 결과는 막지 못해 앱 메모리를 다 쓸 수 있음. 코드로만 확인 (`QueryExecutor`)
+- [ ] 조인이 있는 `INSERT ... SELECT` 로 임시 테이블을 채울 때, 조인이 읽은 글자와 바이트의 크기는 결과 행을 만들 때부터 셈. 큰 글자 컬럼을 조인하면 그 전에 메모리가 모자랄 수 있음. 코드로만 확인 (`QueryExecutor`, `DerivedSelect`)
 - [ ] 3개 이상 조인에서 `WHERE` 의 비교 값이 `NULL` 파라미터이면 조건을 마지막에야 적용해 중간 결과가 커짐. 답은 맞음. 코드로만 확인 (`ErrorFreeCheck`)
 
 ## 11. 버전별 평가 그래프

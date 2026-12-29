@@ -7,7 +7,8 @@ import java.nio.ByteBuffer;
 
 /** Unsigned 64-bit numbers with seven bits a byte, lowest first; the top bit says that another byte follows. */
 public final class Varint {
-    private static final int MAX_SIZE = 10;
+    /** The most bytes write uses for a number. */
+    public static final int MAX_SIZE = 10;
 
     private Varint() {
     }

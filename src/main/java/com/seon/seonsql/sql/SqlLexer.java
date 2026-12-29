@@ -10,6 +10,7 @@ public final class SqlLexer {
     private final String sql;
     private final int length;
     private int pos;
+    private boolean hasRowId;
 
     public SqlLexer(String sql) {
         this.sql = sql;
@@ -33,7 +34,9 @@ public final class SqlLexer {
             } else if (Character.isDigit(c) || (c == '.' && startsFraction(tokens))) {
                 tokens.add(readNumber(start));
             } else if (Character.isLetter(c) || c == '_') {
-                tokens.add(readIdentifier(start));
+                Token identifier = readIdentifier(start);
+                tokens.add(identifier);
+                hasRowId |= c == '_' && identifier.isKeyword("_rowid_");
             } else if (c == '?') {
                 pos++;
                 tokens.add(new Token(TokenType.PARAM, "?", start, false));
@@ -50,6 +53,11 @@ public final class SqlLexer {
         }
         tokens.add(new Token(TokenType.EOF, "", pos, false));
         return tokens;
+    }
+
+    /** @return true when a token that was read is the name _rowid_ */
+    boolean hasRowId() {
+        return hasRowId;
     }
 
     /** '.5' is a number unless the dot is glued to an operand ("t.5", "(x).5" stay qualified references). */

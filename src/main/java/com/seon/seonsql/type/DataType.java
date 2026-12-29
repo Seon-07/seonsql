@@ -5,6 +5,7 @@ import com.seon.seonsql.exception.SqlState;
 
 import java.math.BigDecimal;
 import java.sql.Date;
+import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
 
@@ -16,7 +17,10 @@ public enum DataType {
     BOOLEAN(5, Types.BOOLEAN, "BOOLEAN", Boolean.class.getName(), 5),
     VARCHAR(6, Types.VARCHAR, "VARCHAR", String.class.getName(), 65535),
     TIMESTAMP(7, Types.TIMESTAMP, "TIMESTAMP", Timestamp.class.getName(), 29),
-    DATE(8, Types.DATE, "DATE", Date.class.getName(), 10);
+    DATE(8, Types.DATE, "DATE", Date.class.getName(), 10),
+    TIME(9, Types.TIME, "TIME", Time.class.getName(), 15),
+    /** Bytes of any length, for which a UUID may be given as text too. */
+    BINARY(10, Types.VARBINARY, "VARBINARY", byte[].class.getName(), 65535);
 
     private final byte code;
     private final int jdbcType;
@@ -73,9 +77,11 @@ public enum DataType {
             case "DOUBLE", "DOUBLE PRECISION", "FLOAT", "FLOAT4", "FLOAT8", "REAL" -> DOUBLE;
             case "DECIMAL", "NUMERIC", "DEC", "NUMBER" -> DECIMAL;
             case "BOOLEAN", "BOOL", "BIT" -> BOOLEAN;
-            case "VARCHAR", "CHARACTER VARYING", "NVARCHAR", "CHAR", "CHARACTER", "NCHAR", "TEXT", "CLOB", "UUID", "ENUM", "STRING", "BINARY", "VARBINARY", "BYTEA", "BLOB" -> VARCHAR;
+            case "VARCHAR", "CHARACTER VARYING", "NVARCHAR", "CHAR", "CHARACTER", "NCHAR", "TEXT", "CLOB", "UUID", "ENUM", "STRING" -> VARCHAR;
+            case "BINARY", "VARBINARY", "BINARY VARYING", "BYTEA", "BLOB", "BINARY LARGE OBJECT" -> BINARY;
             case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP WITH TIME ZONE", "DATETIME", "TIMESTAMPTZ" -> TIMESTAMP;
             case "DATE" -> DATE;
+            case "TIME", "TIME WITHOUT TIME ZONE" -> TIME;
             default -> throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Unsupported data type: " + raw);
         };
     }

@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -36,7 +37,7 @@ class RowCodecTest {
             if (expected[i] instanceof Value.DoubleValue d) {
                 assertEquals(Double.doubleToRawLongBits(d.v), Double.doubleToRawLongBits(actual[i].asDouble()));
             } else {
-                assertEquals(expected[i].getRaw(), actual[i].getRaw());
+                assertEquals(RandomRows.exact(expected[i]), RandomRows.exact(actual[i]));
             }
         }
     }
@@ -68,6 +69,14 @@ class RowCodecTest {
         assertBytes("010e0242", Value.ofVarchar("42"), 0);
         assertBytes("010e03007f", Value.ofVarchar("007"), 0);
         assertBytes("010d00112233445566778899aabbccddeeff", Value.ofVarchar("00112233-4455-6677-8899-aabbccddeeff"), 0);
+        assertBytes("0101", Value.ofTime(LocalTime.MIDNIGHT), 6);
+        assertBytes("0103e808", Value.ofTime(LocalTime.of(9, 30)), 6);
+        assertBytes("01049d1602", Value.ofTime(LocalTime.of(9, 30, 15)), 6);
+        assertBytes("01054e532808", Value.ofTime(LocalTime.parse("09:30:15.123")), 6);
+        assertBytes("0106036885dd1f", Value.ofTime(LocalTime.parse("09:30:15.123456")), 6);
+        assertBytes("010c00", Value.ofBinary(new byte[0]), 0);
+        assertBytes("010c0300ff37", Value.ofBinary(new byte[] {0, -1, '7'}), 0);
+        assertBytes("010d00112233445566778899aabbccddeeff", Value.ofBinary(HexFormat.of().parseHex("00112233445566778899aabbccddeeff")), 0);
     }
 
     @Test

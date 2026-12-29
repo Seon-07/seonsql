@@ -122,7 +122,7 @@ class WalFormatTest {
     }
 
     @Test
-    @DisplayName("one flipped bit ends the log before the record that holds it; in the magic or format it rejects the file")
+    @DisplayName("one flipped bit ends the log before the record that holds it; in the magic or format it rejects the file, except from 5 to 4")
     void flipEveryBit() throws IOException {
         // given
         List<Long> ends = new ArrayList<>();
@@ -136,7 +136,9 @@ class WalFormatTest {
             Files.write(damaged, bytes);
 
             // when, then
-            if (bit / 8 < 8) {
+            if (bit == 7 * 8) {
+                assertEquals(records, read(damaged), "format 4 has the same records");
+            } else if (bit / 8 < 8) {
                 assertRejected(damaged, bytes);
             } else {
                 assertEquals(records.subList(0, countUpTo(ends, bit / 8)), read(damaged), "bit " + bit);
@@ -182,12 +184,12 @@ class WalFormatTest {
     }
 
     @Test
-    @DisplayName("a log of the format before, of a later format, or another file is rejected and not changed")
+    @DisplayName("a log of an older or a later format, or another file is rejected and not changed")
     void rejectsOtherFiles() throws IOException {
         byte[] before = ByteBuffer.allocate(4 + 21 + 8).putInt(21).putLong(1).putLong(1).put((byte) 1).putInt(-1).putLong(77).array();
         writeLog(file, 1, new ArrayList<>());
         byte[] format3 = ByteBuffer.wrap(Files.readAllBytes(file)).putInt(4, 3).array();
-        byte[] later = ByteBuffer.wrap(Files.readAllBytes(file)).putInt(4, 5).array();
+        byte[] later = ByteBuffer.wrap(Files.readAllBytes(file)).putInt(4, 6).array();
         for (byte[] other : List.of(before, format3, later, "This is some other file".getBytes())) {
             Files.write(file, other);
             assertRejected(file, other);
@@ -374,7 +376,7 @@ class WalFormatTest {
     private static void assertRejected(Path file, byte[] content) throws IOException {
         SeonSqlException e = assertThrows(SeonSqlException.class, () -> new WalManager(file));
         assertEquals(SqlState.UNSUPPORTED_FEATURE, e.getSqlState());
-        assertTrue(e.getMessage().contains("format 4"), e.getMessage());
+        assertTrue(e.getMessage().contains("format 4 nor 5"), e.getMessage());
         assertArrayEquals(content, Files.readAllBytes(file));
     }
 

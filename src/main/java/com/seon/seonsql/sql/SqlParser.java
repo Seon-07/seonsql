@@ -11,21 +11,33 @@ import com.seon.seonsql.type.DataType;
 import com.seon.seonsql.type.Value;
 
 import java.math.BigDecimal;
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 
 public final class SqlParser {
     private final String sql;
     private final List<Token> tokens;
+    private final boolean hasRowId;
     private static final int MAX_DEPTH = 200;
 
     private int pos;
     private int paramCounter;
     private int depth;
+    private int nextValueCalls;
+    /** Window functions of the SELECT that is being read, or outside of any. */
+    private int windowCalls;
+    /** Tokens that row values stand for beyond those of the text, as their comparisons use a value more than once. */
+    private long repeated;
 
     public SqlParser(String sql) {
         this.sql = sql;
-        this.tokens = new SqlLexer(sql).tokenize();
+        SqlLexer lexer = new SqlLexer(sql);
+        this.tokens = lexer.tokenize();
+        this.hasRowId = lexer.hasRowId();
         this.pos = 0;
         this.paramCounter = 0;
     }
@@ -38,6 +50,7 @@ public final class SqlParser {
         if (parser.peek().type() != TokenType.EOF) {
             throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Unexpected token: " + parser.peek().text());
         }
+        parser.expectNoWindowSince(0);
         return stmt;
     }
 
@@ -90,8 +103,8 @@ public final class SqlParser {
     }
 
     private Statement parseStatement() {
-        if (peek().isKeyword("SELECT")) {
-            return parseSelect();
+        if (peek().isKeyword("SELECT") || check(TokenType.LPAREN)) {
+            return parseQuery();
         }
         if (peek().isKeyword("INSERT")) {
             return parseInsert();
@@ -101,6 +114,9 @@ public final class SqlParser {
         }
         if (peek().isKeyword("DELETE")) {
             return parseDelete();
+        }
+        if (peek().isKeyword("MERGE")) {
+            return parseMerge();
         }
         if (peek().isKeyword("CREATE")) {
             return parseCreate();
@@ -124,7 +140,18 @@ public final class SqlParser {
             advance();
             matchKeyword("TRANSACTION");
             matchKeyword("WORK");
+            if (matchKeyword("TO")) {
+                matchKeyword("SAVEPOINT");
+                return new Statement.TransactionStmt(Statement.TransactionStmt.TxAction.ROLLBACK_TO, expectIdentifier());
+            }
             return new Statement.TransactionStmt(Statement.TransactionStmt.TxAction.ROLLBACK);
+        }
+        if (matchKeyword("SAVEPOINT")) {
+            return new Statement.TransactionStmt(Statement.TransactionStmt.TxAction.SAVEPOINT, expectIdentifier());
+        }
+        if (matchKeyword("RELEASE")) {
+            matchKeyword("SAVEPOINT");
+            return new Statement.TransactionStmt(Statement.TransactionStmt.TxAction.RELEASE, expectIdentifier());
         }
         if (peek().isKeyword("CALL")) {
             advance();
@@ -150,7 +177,26 @@ public final class SqlParser {
             }
             return new Statement.NoOpStmt("session");
         }
+        if (matchKeyword("COMMENT")) {
+            return parseComment();
+        }
         throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Unsupported or invalid SQL statement near: " + peek().text());
+    }
+
+    /** Comments are not kept, so nobody checks that the table or column exists. */
+    private Statement parseComment() {
+        expectKeyword("ON");
+        if (!matchKeyword("TABLE")) {
+            expectKeyword("COLUMN");
+        }
+        do {
+            expectIdentifier();
+        } while (match(TokenType.DOT));
+        expectKeyword("IS");
+        if (!matchKeyword("NULL")) {
+            expect(TokenType.STRING);
+        }
+        return new Statement.NoOpStmt("comment");
     }
 
     private Statement parseBegin() {
@@ -167,7 +213,12 @@ public final class SqlParser {
     private Statement parseCreate() {
         expectKeyword("CREATE");
         if (matchKeyword("TABLE")) {
-            return parseCreateTable();
+            return parseCreateTable(false);
+        }
+        if (matchKeyword("GLOBAL")) {
+            expectKeyword("TEMPORARY");
+            expectKeyword("TABLE");
+            return parseCreateTable(true);
         }
         if (matchKeyword("UNIQUE")) {
             expectKeyword("INDEX");
@@ -182,7 +233,7 @@ public final class SqlParser {
         throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Unexpected CREATE target: " + peek().text());
     }
 
-    private Statement.CreateTableStmt parseCreateTable() {
+    private Statement.CreateTableStmt parseCreateTable(boolean isTemporary) {
         boolean ifNotExists = false;
         if (matchKeyword("IF")) {
             expectKeyword("NOT");
@@ -225,7 +276,16 @@ public final class SqlParser {
             columns = updated;
         }
 
-        return new Statement.CreateTableStmt(tableName, ifNotExists, columns, primaryKeyColumns, foreignKeys, uniqueConstraints, checks);
+        if (isTemporary) {
+            if (matchKeyword("ON")) {
+                expectKeyword("COMMIT");
+                expectKeyword("DELETE");
+                expectKeyword("ROWS");
+            }
+            matchKeyword("TRANSACTIONAL");
+        }
+        return new Statement.CreateTableStmt(tableName, ifNotExists, columns, primaryKeyColumns, foreignKeys, uniqueConstraints, checks,
+                isTemporary);
     }
 
     private boolean isTableConstraintStart() {
@@ -369,6 +429,12 @@ public final class SqlParser {
         if (matchKeyword("CURRENT_DATE")) {
             return "CURRENT_DATE";
         }
+        if (matchKeyword("CURRENT_TIME") || matchKeyword("LOCALTIME")) {
+            if (check(TokenType.LPAREN)) {
+                skipBalancedParens();
+            }
+            return "CURRENT_TIME";
+        }
         if (match(TokenType.MINUS)) {
             Token num = expect(TokenType.NUMBER);
             return "-" + num.text();
@@ -436,11 +502,14 @@ public final class SqlParser {
         String full = first;
         if ("DOUBLE".equals(first) && matchKeyword("PRECISION")) {
             full = "DOUBLE PRECISION";
-        } else if ("CHARACTER".equals(first) && matchKeyword("VARYING")) {
-            full = "CHARACTER VARYING";
+        } else if (("CHARACTER".equals(first) || "BINARY".equals(first)) && matchKeyword("VARYING")) {
+            full = first + " VARYING";
+        } else if ("BINARY".equals(first) && matchKeyword("LARGE")) {
+            expectKeyword("OBJECT");
+            full = "BINARY LARGE OBJECT";
         }
 
-        // 0 = unbounded; only character types with an explicit (n) are length-checked on assignment
+        // 0 = unbounded; only character and binary types with an explicit (n) are length-checked on assignment
         int length = 0;
         int precision = 0;
         int scale = 0;
@@ -461,27 +530,43 @@ public final class SqlParser {
                 scale = intArgument(secondNum);
             } else {
                 precision = n1;
-                if (isCharacterType(full)) {
+                if (hasLength(full)) {
                     length = n1;
+                } else if ("TIME".equals(full)) {
+                    precision = 0;
+                    scale = Math.min(n1, 6);
                 }
             }
             expect(TokenType.RPAREN);
         }
 
         if ("TIMESTAMP".equals(full) || "TIME".equals(full)) {
-            if (matchKeyword("WITH") || matchKeyword("WITHOUT")) {
+            boolean isZoned = matchKeyword("WITH");
+            if (isZoned || matchKeyword("WITHOUT")) {
                 expectKeyword("TIME");
                 expectKeyword("ZONE");
+                full += isZoned ? " WITH TIME ZONE" : " WITHOUT TIME ZONE";
             }
         }
 
         DataType dataType = DataType.fromSqlName(full);
+        if (dataType == DataType.BINARY) {
+            scale = "BINARY".equals(full) ? ColumnDefinition.BINARY_SCALE
+                    : "BLOB".equals(full) || "BINARY LARGE OBJECT".equals(full) ? ColumnDefinition.BLOB_SCALE : 0;
+        } else if (dataType == DataType.VARCHAR) {
+            scale = switch (full) {
+                case "UUID" -> ColumnDefinition.UUID_SCALE;
+                case "CHAR", "CHARACTER", "NCHAR" -> ColumnDefinition.CHAR_SCALE;
+                case "CLOB" -> ColumnDefinition.CLOB_SCALE;
+                default -> 0;
+            };
+        }
         return new ParsedType(dataType, serial, length, precision, scale);
     }
 
-    private static boolean isCharacterType(String typeName) {
+    private static boolean hasLength(String typeName) {
         return switch (typeName) {
-            case "VARCHAR", "CHARACTER VARYING", "NVARCHAR", "CHAR", "CHARACTER", "NCHAR" -> true;
+            case "VARCHAR", "CHARACTER VARYING", "NVARCHAR", "CHAR", "CHARACTER", "NCHAR", "BINARY", "VARBINARY", "BINARY VARYING" -> true;
             default -> false;
         };
     }
@@ -721,8 +806,11 @@ public final class SqlParser {
         expectKeyword("INTO");
         String tableName = parseObjectName();
         List<String> columns = new ArrayList<>();
-        if (check(TokenType.LPAREN)) {
+        if (check(TokenType.LPAREN) && peekAt(1).type() != TokenType.LPAREN && !peekAt(1).isKeyword("SELECT")) {
             columns = parseIdentifierListInParens();
+        }
+        if (peek().isKeyword("SELECT") || check(TokenType.LPAREN)) {
+            return new Statement.InsertStmt(tableName, columns, List.of(), parseQuery());
         }
         List<List<Expr>> rows = new ArrayList<>();
         if (matchKeyword("DEFAULT")) {
@@ -750,8 +838,87 @@ public final class SqlParser {
         return new Statement.InsertStmt(tableName, columns, rows);
     }
 
+    /** Reads a query wherever one may stand; UNION and its like become SELECT * of what they combine. */
+    private Statement.SelectStmt parseQuery() {
+        Statement.QuerySource query = parseCombinedQuery();
+        return query instanceof Statement.SelectStmt select ? select
+                : Statement.SelectStmt.ofAll(query, List.of(), null, null, false, Statement.LockWait.DEFAULT);
+    }
+
+    /** @throws SeonSqlException 54001 when UNION, UNION ALL and EXCEPT alternate more than MAX_DEPTH times */
+    private Statement.QuerySource parseCombinedQuery() {
+        boolean isPlainSelect = peek().isKeyword("SELECT");
+        Statement.QuerySource query = parseIntersection();
+        int depthBefore = depth;
+        while (true) {
+            Statement.SetOperator operator;
+            if (matchKeyword("UNION")) {
+                operator = matchKeyword("ALL") ? Statement.SetOperator.UNION_ALL : matchDistinct(Statement.SetOperator.UNION);
+            } else if (matchKeyword("EXCEPT")) {
+                operator = matchDistinct(Statement.SetOperator.EXCEPT);
+            } else {
+                break;
+            }
+            if (query instanceof Statement.SetOperation chain && chain.operator() != operator) {
+                descend();
+            }
+            query = combine(operator, query, parseIntersection());
+        }
+        depth = depthBefore;
+        return parseQueryEnd(query, isPlainSelect && query instanceof Statement.SelectStmt);
+    }
+
+    private Statement.QuerySource parseIntersection() {
+        Statement.QuerySource query = parseOperand();
+        while (matchKeyword("INTERSECT")) {
+            matchDistinct(Statement.SetOperator.INTERSECT);
+            query = combine(Statement.SetOperator.INTERSECT, query, parseOperand());
+        }
+        return query;
+    }
+
+    private Statement.QuerySource parseOperand() {
+        if (!match(TokenType.LPAREN)) {
+            return parseSelect();
+        }
+        descend();
+        try {
+            Statement.QuerySource query = parseCombinedQuery();
+            expect(TokenType.RPAREN);
+            return query;
+        } finally {
+            depth--;
+        }
+    }
+
+    /** A chain of one operator becomes one operation, so that a long UNION ALL does not nest. */
+    private static Statement.SetOperation combine(Statement.SetOperator operator, Statement.QuerySource left, Statement.QuerySource right) {
+        int leftCount = columnCount(left);
+        int rightCount = columnCount(right);
+        if (leftCount >= 0 && rightCount >= 0 && leftCount != rightCount) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, operator.name().replace('_', ' ') + " of " + leftCount + " and "
+                    + rightCount + " columns");
+        }
+        if (left instanceof Statement.SetOperation chain && chain.operator() == operator) {
+            chain.inputs().add(right);
+            return chain;
+        }
+        return new Statement.SetOperation(operator, new ArrayList<>(List.of(left, right)));
+    }
+
+    /** @return operator, whose name was just read; DISTINCT is what it does without ALL */
+    private Statement.SetOperator matchDistinct(Statement.SetOperator operator) {
+        if (!matchKeyword("DISTINCT") && peek().isKeyword("ALL")) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, operator + " ALL is not supported");
+        }
+        return operator;
+    }
+
+    /** Reads a SELECT up to HAVING. */
     private Statement.SelectStmt parseSelect() {
         expectKeyword("SELECT");
+        int outerWindowCalls = windowCalls;
+        windowCalls = 0;
         boolean distinct = matchKeyword("DISTINCT");
 
         List<Statement.SelectItem> items = new ArrayList<>();
@@ -769,6 +936,7 @@ public final class SqlParser {
                 items.add(new Statement.SelectItem(expr, alias, false, null));
             }
         } while (match(TokenType.COMMA));
+        int selected = windowCalls;
 
         Statement.TableRef from = null;
         List<Statement.JoinClause> joins = new ArrayList<>();
@@ -780,6 +948,10 @@ public final class SqlParser {
                     joins.add(new Statement.JoinClause(Statement.JoinType.CROSS, right, null));
                 } else if (isJoinStart()) {
                     joins.add(parseJoinClause());
+                } else if (isUnsupportedJoin()) {
+                    boolean isNatural = peek().isKeyword("NATURAL");
+                    throw new SeonSqlException(isNatural ? SqlState.SYNTAX_ERROR : SqlState.UNSUPPORTED_FEATURE,
+                            isNatural ? "NATURAL JOIN is not supported, write the columns behind ON" : "FULL JOIN is not supported");
                 } else {
                     break;
                 }
@@ -804,27 +976,35 @@ public final class SqlParser {
             having = parseExpression();
         }
 
+        expectNoWindowSince(selected);
+        windowCalls = outerWindowCalls;
+        return new Statement.SelectStmt(distinct, items, from, joins, where, groupBy, having, List.of(), null, null, false,
+                Statement.LockWait.DEFAULT, selected > 0);
+    }
+
+    /** @throws SeonSqlException 0A000 when windowCalls has grown, which only the select list and ORDER BY may do */
+    private void expectNoWindowSince(int before) {
+        if (windowCalls != before) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE,
+                    "Window functions are only supported in the select list and ORDER BY of a SELECT");
+        }
+    }
+
+    /**
+     * Reads ORDER BY, LIMIT and FOR UPDATE.
+     * @param isPlainSelect they belong to query itself, not to a SELECT * of it
+     */
+    private Statement.QuerySource parseQueryEnd(Statement.QuerySource query, boolean isPlainSelect) {
+        int start = pos;
+        int outerWindowCalls = windowCalls;
         List<Statement.OrderByItem> orderBy = new ArrayList<>();
         if (matchKeyword("ORDER")) {
             expectKeyword("BY");
-            do {
-                Expr expr = parseExpression();
-                boolean asc = true;
-                if (matchKeyword("ASC")) {
-                    asc = true;
-                } else if (matchKeyword("DESC")) {
-                    asc = false;
-                }
-                Boolean nullsFirst = null;
-                if (matchKeyword("NULLS")) {
-                    if (matchKeyword("FIRST")) {
-                        nullsFirst = Boolean.TRUE;
-                    } else if (matchKeyword("LAST")) {
-                        nullsFirst = Boolean.FALSE;
-                    }
-                }
-                orderBy.add(new Statement.OrderByItem(expr, asc, nullsFirst));
-            } while (match(TokenType.COMMA));
+            orderBy = parseOrderByItems();
+        }
+        boolean isOrderedByWindow = isPlainSelect && windowCalls != outerWindowCalls;
+        if (isOrderedByWindow) {
+            windowCalls = outerWindowCalls;
         }
 
         Expr limit = null;
@@ -871,8 +1051,49 @@ public final class SqlParser {
             }
         }
 
-        return new Statement.SelectStmt(distinct, items, from, joins, where, groupBy, having, orderBy, limit, offset, forUpdate,
-                lockWait);
+        if (pos == start) {
+            return query;
+        }
+        expectNoWindowSince(outerWindowCalls);
+        if (!isPlainSelect) {
+            return Statement.SelectStmt.ofAll(query, orderBy, limit, offset, forUpdate, lockWait);
+        }
+        Statement.SelectStmt s = (Statement.SelectStmt) query;
+        return new Statement.SelectStmt(s.distinct(), s.items(), s.from(), s.joins(), s.where(), s.groupBy(), s.having(), orderBy,
+                limit, offset, forUpdate, lockWait, s.hasWindow() || isOrderedByWindow);
+    }
+
+    private List<Statement.OrderByItem> parseOrderByItems() {
+        List<Statement.OrderByItem> items = new ArrayList<>();
+        do {
+            Expr expr = parseExpression();
+            boolean asc = !matchKeyword("DESC");
+            if (asc) {
+                matchKeyword("ASC");
+            }
+            Boolean nullsFirst = null;
+            if (matchKeyword("NULLS")) {
+                if (matchKeyword("FIRST")) {
+                    nullsFirst = Boolean.TRUE;
+                } else if (matchKeyword("LAST")) {
+                    nullsFirst = Boolean.FALSE;
+                }
+            }
+            items.add(new Statement.OrderByItem(expr, asc, nullsFirst));
+        } while (match(TokenType.COMMA));
+        return items;
+    }
+
+    /** @return true at NATURAL or FULL in front of a join, where they are no alias */
+    private boolean isUnsupportedJoin() {
+        boolean isNatural = peek().isKeyword("NATURAL");
+        if (!isNatural && !peek().isKeyword("FULL")) {
+            return false;
+        }
+        Token next = peekAt(1);
+        return next.isKeyword("JOIN") || (isNatural
+                ? next.isKeyword("INNER") || next.isKeyword("LEFT") || next.isKeyword("RIGHT") || next.isKeyword("FULL")
+                : next.isKeyword("OUTER"));
     }
 
     private boolean isJoinStart() {
@@ -905,15 +1126,56 @@ public final class SqlParser {
         Statement.TableRef table = parseTableRef();
         Expr on = null;
         if (matchKeyword("ON")) {
+            if (joinType == Statement.JoinType.CROSS) {
+                throw new SeonSqlException(SqlState.SYNTAX_ERROR, "CROSS JOIN takes no ON condition");
+            }
             on = parseExpression();
         }
         return new Statement.JoinClause(joinType, table, on);
     }
 
     private Statement.TableRef parseTableRef() {
+        if (check(TokenType.LPAREN)) {
+            return parseDerivedTable();
+        }
+        if (peek().isKeyword("LATERAL") && peekAt(1).type() == TokenType.LPAREN) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "LATERAL is not supported");
+        }
         String tableName = parseObjectName();
         String alias = parseOptionalTableAlias();
-        return new Statement.TableRef(tableName, alias);
+        return new Statement.TableRef(tableName, alias, hasRowId);
+    }
+
+    private Statement.TableRef parseDerivedTable() {
+        expect(TokenType.LPAREN);
+        descend();
+        Statement.QuerySource source;
+        try {
+            source = matchKeyword("VALUES") ? new Statement.RowValues(parseRowValues()) : parseCombinedQuery();
+        } finally {
+            depth--;
+        }
+        expect(TokenType.RPAREN);
+        String alias = parseOptionalTableAlias();
+        List<String> columns = alias != null && check(TokenType.LPAREN) ? parseIdentifierListInParens() : List.of();
+        return new Statement.TableRef("", alias == null ? "" : alias, source, columns);
+    }
+
+    private List<List<Expr>> parseRowValues() {
+        List<List<Expr>> rows = new ArrayList<>();
+        do {
+            expect(TokenType.LPAREN);
+            List<Expr> row = new ArrayList<>();
+            do {
+                row.add(parseExpression());
+            } while (match(TokenType.COMMA));
+            expect(TokenType.RPAREN);
+            rows.add(row);
+            if (row.size() != rows.get(0).size()) {
+                throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Rows of VALUES have " + rows.get(0).size() + " and " + row.size() + " columns");
+            }
+        } while (match(TokenType.COMMA));
+        return rows;
     }
 
     private Statement.UpdateStmt parseUpdate() {
@@ -923,23 +1185,68 @@ public final class SqlParser {
         if (!peek().isKeyword("SET")) {
             alias = parseOptionalTableAlias();
         }
+        List<Statement.SetClause> assignments = parseSet(null);
+        Expr where = null;
+        if (matchKeyword("WHERE")) {
+            where = parseExpression();
+        }
+        return new Statement.UpdateStmt(tableName, alias, assignments, where, hasRowId);
+    }
+
+    /** @param target the only qualifier a column may have, null to take any */
+    private List<Statement.SetClause> parseSet(String target) {
         expectKeyword("SET");
         List<Statement.SetClause> assignments = new ArrayList<>();
         do {
             String colName = expectIdentifier();
             if (match(TokenType.DOT)) {
+                if (target != null && !target.equalsIgnoreCase(colName)) {
+                    throw new SeonSqlException(SqlState.TABLE_NOT_FOUND, "SET must name columns of " + target + ", not of " + colName);
+                }
                 colName = expectIdentifier();
             }
             expect(TokenType.EQ);
-            Expr val = parseExpression();
-            assignments.add(new Statement.SetClause(colName, val));
+            assignments.add(new Statement.SetClause(colName, parseExpression()));
         } while (match(TokenType.COMMA));
+        return assignments;
+    }
 
-        Expr where = null;
-        if (matchKeyword("WHERE")) {
-            where = parseExpression();
-        }
-        return new Statement.UpdateStmt(tableName, alias, assignments, where);
+    private Statement.MergeStmt parseMerge() {
+        expectKeyword("MERGE");
+        expectKeyword("INTO");
+        String tableName = parseObjectName();
+        String alias = peek().isKeyword("USING") ? null : parseOptionalTableAlias();
+        expectKeyword("USING");
+        Statement.TableRef source = parseTableRef();
+        expectKeyword("ON");
+        Expr on = parseExpression();
+        List<Statement.MergeAction> actions = new ArrayList<>();
+        do {
+            expectKeyword("WHEN");
+            boolean isMatched = !matchKeyword("NOT");
+            expectKeyword("MATCHED");
+            Expr condition = matchKeyword("AND") ? parseExpression() : null;
+            expectKeyword("THEN");
+            if (!isMatched) {
+                expectKeyword("INSERT");
+                List<String> columns = check(TokenType.LPAREN) ? parseIdentifierListInParens() : List.of();
+                expectKeyword("VALUES");
+                expect(TokenType.LPAREN);
+                List<Expr> values = new ArrayList<>();
+                do {
+                    values.add(parseExpression());
+                } while (match(TokenType.COMMA));
+                expect(TokenType.RPAREN);
+                actions.add(new Statement.MergeAction(Statement.MergeAction.Kind.INSERT, condition, List.of(), columns, values));
+            } else if (matchKeyword("DELETE")) {
+                actions.add(new Statement.MergeAction(Statement.MergeAction.Kind.DELETE, condition, List.of(), List.of(), List.of()));
+            } else {
+                expectKeyword("UPDATE");
+                List<Statement.SetClause> sets = parseSet(alias == null ? tableName : alias);
+                actions.add(new Statement.MergeAction(Statement.MergeAction.Kind.UPDATE, condition, sets, List.of(), List.of()));
+            }
+        } while (peek().isKeyword("WHEN"));
+        return new Statement.MergeStmt(tableName, alias, source, on, actions);
     }
 
     private Statement.DeleteStmt parseDelete() {
@@ -954,7 +1261,7 @@ public final class SqlParser {
         if (matchKeyword("WHERE")) {
             where = parseExpression();
         }
-        return new Statement.DeleteStmt(tableName, alias, where);
+        return new Statement.DeleteStmt(tableName, alias, where, hasRowId);
     }
 
     private Expr parseExpression() {
@@ -1005,7 +1312,17 @@ public final class SqlParser {
     }
 
     private Expr parseComparison() {
+        int nextValuesBefore = nextValueCalls;
+        long start = pos + repeated;
         Expr left = parseAdditive();
+        if (left instanceof Expr.Row row) {
+            Expr result = parseRowComparison(row, start);
+            if (nextValueCalls != nextValuesBefore) {
+                // the comparisons it is written out as may evaluate a value twice
+                throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "NEXT VALUE FOR is not supported next to a row value");
+            }
+            return result;
+        }
 
         if (matchKeyword("IS")) {
             boolean negated = matchKeyword("NOT");
@@ -1021,7 +1338,11 @@ public final class SqlParser {
             if (matchKeyword("UNKNOWN")) {
                 return new Expr.IsNull(left, negated);
             }
-            throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Expected NULL/TRUE/FALSE after IS");
+            if (matchKeyword("DISTINCT")) {
+                expectKeyword("FROM");
+                return new Expr.Binary(negated ? "IS NOT DISTINCT FROM" : "IS DISTINCT FROM", left, scalar(parseAdditive()));
+            }
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Expected NULL/TRUE/FALSE/UNKNOWN/DISTINCT FROM after IS");
         }
 
         boolean negated = false;
@@ -1031,12 +1352,10 @@ public final class SqlParser {
         }
 
         if (matchKeyword("IN")) {
-            expect(TokenType.LPAREN);
-            if (peek().isKeyword("SELECT")) {
-                Statement.SelectStmt sub = parseSelect();
-                expect(TokenType.RPAREN);
-                return new Expr.InSubquery(left, sub, negated);
+            if (isQueryInParens(0)) {
+                return new Expr.InSubquery(left, parseSubquery(1), negated);
             }
+            expect(TokenType.LPAREN);
             List<Expr> list = new ArrayList<>();
             if (!check(TokenType.RPAREN)) {
                 do {
@@ -1048,18 +1367,18 @@ public final class SqlParser {
         }
 
         if (matchKeyword("BETWEEN")) {
-            Expr low = parseAdditive();
+            Expr low = scalar(parseAdditive());
             expectKeyword("AND");
-            Expr high = parseAdditive();
+            Expr high = scalar(parseAdditive());
             return new Expr.Between(left, low, high, negated);
         }
 
         if (matchKeyword("LIKE") || matchKeyword("ILIKE")) {
             boolean ci = tokens.get(pos - 1).text().equalsIgnoreCase("ILIKE");
-            Expr pattern = parseAdditive();
+            Expr pattern = scalar(parseAdditive());
             Expr escape = null;
             if (matchKeyword("ESCAPE")) {
-                escape = parseAdditive();
+                escape = scalar(parseAdditive());
             }
             return new Expr.Like(left, pattern, escape, negated, ci);
         }
@@ -1068,17 +1387,162 @@ public final class SqlParser {
             pos = savedPos;
         }
 
-        TokenType t = peek().type();
-        if (t == TokenType.EQ || t == TokenType.NEQ || t == TokenType.LT || t == TokenType.LTE || t == TokenType.GT || t == TokenType.GTE) {
-            String op = advance().text();
-            if ("<>".equals(op)) {
-                op = "!=";
-            }
-            Expr right = parseAdditive();
-            return new Expr.Binary(op, left, right);
+        String op = matchComparison();
+        if (op == null) {
+            return left;
         }
+        boolean isAll = peek().isKeyword("ALL");
+        if ((isAll || peek().isKeyword("ANY") || peek().isKeyword("SOME"))
+                && isQueryInParens(1)) {
+            advance();
+            Statement.SelectStmt sub = parseSubquery(1);
+            return op.equals(isAll ? "!=" : "=") ? new Expr.InSubquery(left, sub, isAll) : new Expr.Quantified(left, op, isAll, sub);
+        }
+        return new Expr.Binary(op, left, scalar(parseAdditive()));
+    }
 
-        return left;
+    /** @return the comparison operator that was read, with != for both ways to write it, or null when there is none */
+    private String matchComparison() {
+        TokenType t = peek().type();
+        if (t != TokenType.EQ && t != TokenType.NEQ && t != TokenType.LT && t != TokenType.LTE && t != TokenType.GT && t != TokenType.GTE) {
+            return null;
+        }
+        String op = advance().text();
+        return "<>".equals(op) ? "!=" : op;
+    }
+
+    /** Reads a query in parentheses that has to return so many columns. */
+    private Statement.SelectStmt parseSubquery(int columns) {
+        expect(TokenType.LPAREN);
+        Statement.SelectStmt sub = parseQuery();
+        expect(TokenType.RPAREN);
+        int found = columnCount(sub);
+        if (found >= 0 && found != columns) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Subquery returns " + found + " columns, not " + columns);
+        }
+        return sub;
+    }
+
+    /** @return the number of columns of query, or -1 when that takes the columns of a table */
+    private static int columnCount(Statement.QuerySource query) {
+        return switch (query) {
+            case Statement.RowValues values -> values.rows().get(0).size();
+            case Statement.SetOperation operation ->
+                    operation.inputs().stream().mapToInt(SqlParser::columnCount).filter(count -> count >= 0).findFirst().orElse(-1);
+            case Statement.SelectStmt s when s.items().stream().noneMatch(Statement.SelectItem::allColumns) -> s.items().size();
+            case Statement.SelectStmt s -> s.items().size() == 1 && s.joins().isEmpty() && s.from() != null && s.from().source() != null
+                    ? columnCount(s.from().source()) : -1;
+        };
+    }
+
+    /**
+     * Tells a query with parentheses of its own, as in ((SELECT ...) UNION (SELECT ...)), from an expression like ((SELECT ...) + 1).
+     * @param offset of an opening parenthesis from here
+     */
+    private boolean isQueryInParens(int offset) {
+        int opened = 0;
+        while (peekAt(offset + opened).type() == TokenType.LPAREN) {
+            opened++;
+        }
+        if (opened < 2 || !peekAt(offset + opened).isKeyword("SELECT")) {
+            return opened == 1 && peekAt(offset + 1).isKeyword("SELECT");
+        }
+        int level = opened;
+        for (int i = offset + opened; opened > 1; i++) {
+            TokenType type = peekAt(i).type();
+            if (type == TokenType.EOF) {
+                return false;
+            }
+            level += type == TokenType.LPAREN ? 1 : type == TokenType.RPAREN ? -1 : 0;
+            if (level < opened) {
+                opened = level;
+                if (peekAt(i + 1).type() != TokenType.RPAREN && !isQueryContinued(peekAt(i + 1))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isQueryContinued(Token t) {
+        return t.isKeyword("UNION") || t.isKeyword("INTERSECT") || t.isKeyword("EXCEPT") || t.isKeyword("ORDER")
+                || t.isKeyword("LIMIT") || t.isKeyword("OFFSET") || t.isKeyword("FETCH");
+    }
+
+    /** @throws SeonSqlException 42000 for a row value where only a single value makes sense */
+    private static Expr scalar(Expr expr) {
+        if (expr instanceof Expr.Row) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, "A row value can only be compared with another one or looked up with IN");
+        }
+        return expr;
+    }
+
+    /**
+     * Reads what follows a row value and writes it out as comparisons of the single values, except for IN (SELECT ...).
+     * @param start pos + repeated in front of left
+     */
+    private Expr parseRowComparison(Expr.Row left, long start) {
+        long leftSize = pos + repeated - start;
+        boolean negated = matchKeyword("NOT");
+        if (matchKeyword("IN")) {
+            if (isQueryInParens(0)) {
+                return new Expr.InSubquery(left, parseSubquery(left.items().size()), negated);
+            }
+            expect(TokenType.LPAREN);
+            List<Expr> matches = new ArrayList<>();
+            matches.add(compareRows("=", left, parseAdditive()));
+            while (match(TokenType.COMMA)) {
+                repeat(leftSize);
+                matches.add(compareRows("=", left, parseAdditive()));
+            }
+            expect(TokenType.RPAREN);
+            return negated ? new Expr.Unary("NOT", anyOf(matches)) : anyOf(matches);
+        }
+        String op = negated ? null : matchComparison();
+        if (op == null) {
+            return scalar(left);
+        }
+        Expr right = parseAdditive();
+        if (!"=".equals(op) && !"!=".equals(op)) {
+            repeat(pos + repeated - start);
+        }
+        return compareRows(op, left, right);
+    }
+
+    /** Every row value inside of another one multiplies the size of the condition, so a short text could stand for a huge one. */
+    private void repeat(long size) {
+        repeated += size;
+        if (repeated > (1 << 18) + 16L * tokens.size()) {
+            throw new SeonSqlException(SqlState.STATEMENT_TOO_COMPLEX,
+                    "Row values are compared inside of other row values too often; compare their columns one by one");
+        }
+    }
+
+    /** Compares from the first column on; a later one only counts where all before it are equal. */
+    private static Expr compareRows(String op, Expr.Row left, Expr other) {
+        int last = left.items().size() - 1;
+        if (!(other instanceof Expr.Row right) || right.items().size() != last + 1) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Expected a row value of " + (last + 1) + " columns");
+        }
+        Expr result = new Expr.Binary(op, left.items().get(last), right.items().get(last));
+        for (int i = last - 1; i >= 0; i--) {
+            Expr a = left.items().get(i);
+            Expr b = right.items().get(i);
+            result = switch (op) {
+                case "=" -> new Expr.Binary("AND", new Expr.Binary("=", a, b), result);
+                case "!=" -> new Expr.Binary("OR", new Expr.Binary("!=", a, b), result);
+                default -> new Expr.Binary("OR", new Expr.Binary(op.substring(0, 1), a, b),
+                        new Expr.Binary("AND", new Expr.Binary("=", a, b), result));
+            };
+        }
+        return result;
+    }
+
+    /** Halves the list instead of chaining it, so that a long IN list does not nest deeply. */
+    public static Expr anyOf(List<Expr> conditions) {
+        int half = conditions.size() / 2;
+        return half == 0 ? conditions.get(0) : new Expr.Binary("OR", anyOf(conditions.subList(0, half)),
+                anyOf(conditions.subList(half, conditions.size())));
     }
 
     private Expr parseAdditive() {
@@ -1086,7 +1550,7 @@ public final class SqlParser {
         while (check(TokenType.PLUS) || check(TokenType.MINUS) || check(TokenType.CONCAT)) {
             String op = advance().text();
             Expr right = parseMultiplicative();
-            left = new Expr.Binary(op, left, right);
+            left = new Expr.Binary(op, scalar(left), scalar(right));
         }
         return left;
     }
@@ -1096,7 +1560,7 @@ public final class SqlParser {
         while (check(TokenType.STAR) || check(TokenType.SLASH) || check(TokenType.PERCENT)) {
             String op = advance().text();
             Expr right = parseUnary();
-            left = new Expr.Binary(op, left, right);
+            left = new Expr.Binary(op, scalar(left), scalar(right));
         }
         return left;
     }
@@ -1108,7 +1572,7 @@ public final class SqlParser {
         }
         descend();
         try {
-            Expr operand = parseUnary();
+            Expr operand = scalar(parseUnary());
             return minus ? new Expr.Unary("-", operand) : operand;
         } finally {
             depth--;
@@ -1150,15 +1614,26 @@ public final class SqlParser {
             return new Expr.Parameter(paramIndex(t.text()));
         }
 
-        if (match(TokenType.LPAREN)) {
-            if (peek().isKeyword("SELECT")) {
-                Statement.SelectStmt sub = parseSelect();
+        if (check(TokenType.LPAREN)) {
+            boolean isQuery = isQueryInParens(0);
+            advance();
+            if (isQuery) {
+                Statement.SelectStmt sub = parseQuery();
                 expect(TokenType.RPAREN);
                 return new Expr.ScalarSubquery(sub);
             }
             Expr inner = parseExpression();
+            if (!check(TokenType.COMMA)) {
+                expect(TokenType.RPAREN);
+                return inner;
+            }
+            List<Expr> items = new ArrayList<>();
+            items.add(inner);
+            while (match(TokenType.COMMA)) {
+                items.add(parseExpression());
+            }
             expect(TokenType.RPAREN);
-            return inner;
+            return new Expr.Row(items);
         }
 
         if (matchKeyword("NULL")) {
@@ -1179,7 +1654,7 @@ public final class SqlParser {
 
         if (matchKeyword("EXISTS")) {
             expect(TokenType.LPAREN);
-            Statement.SelectStmt sub = parseSelect();
+            Statement.SelectStmt sub = parseQuery();
             expect(TokenType.RPAREN);
             return new Expr.ExistsSubquery(sub, false);
         }
@@ -1201,11 +1676,12 @@ public final class SqlParser {
             advance();
             advance();
             advance();
+            nextValueCalls++;
             String seqName = parseObjectName();
             return new Expr.NextValueExpr(seqName);
         }
 
-        if (matchKeyword("CURRENT_TIMESTAMP")) {
+        if (matchKeyword("CURRENT_TIMESTAMP") || matchKeyword("LOCALTIMESTAMP")) {
             if (check(TokenType.LPAREN)) {
                 skipBalancedParens();
             }
@@ -1219,28 +1695,242 @@ public final class SqlParser {
         if (t.type() == TokenType.IDENTIFIER) {
             String ident = advance().text();
             if (match(TokenType.LPAREN)) {
-                if (match(TokenType.STAR)) {
-                    expect(TokenType.RPAREN);
-                    return new Expr.FunctionCall(ident.toUpperCase(), List.of(), false, true);
+                return parseCall(ident.toUpperCase());
+            }
+            if (check(TokenType.STRING)) {
+                if (t.isKeyword("DATE") || t.isKeyword("TIMESTAMP")) {
+                    return parseDateLiteral(t.isKeyword("DATE"));
                 }
-                boolean distinct = matchKeyword("DISTINCT");
-                List<Expr> args = new ArrayList<>();
-                if (!check(TokenType.RPAREN)) {
-                    do {
-                        args.add(parseExpression());
-                    } while (match(TokenType.COMMA));
+                if (t.isKeyword("TIME")) {
+                    return new Expr.Literal(Value.coerce(Value.ofVarchar(advance().text()), DataType.TIME));
                 }
-                expect(TokenType.RPAREN);
-                return new Expr.FunctionCall(ident.toUpperCase(), args, distinct, false);
+                if (t.isKeyword("X")) {
+                    String digits = advance().text();
+                    try {
+                        return new Expr.Literal(Value.ofOwnBytes(HexFormat.of().parseHex(digits)));
+                    } catch (IllegalArgumentException e) {
+                        throw new SeonSqlException(SqlState.DATA_TYPE_MISMATCH, "Not hexadecimal bytes: " + digits, e);
+                    }
+                }
             }
             if (match(TokenType.DOT)) {
                 String col = expectIdentifier();
                 return new Expr.ColumnRef(ident, col);
             }
+            if (t.isKeyword("LOCALTIME") || t.isKeyword("CURRENT_TIME")) {
+                return new Expr.FunctionCall("CURRENT_TIME", List.of(), false, false);
+            }
             return new Expr.ColumnRef(null, ident);
         }
 
         throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Unexpected token in expression: " + t.text());
+    }
+
+    /** @throws SeonSqlException 22P02 unless the text is an ISO date or timestamp that exists, so not for 02-30 */
+    private Expr parseDateLiteral(boolean isDate) {
+        String text = advance().text().trim();
+        try {
+            if (isDate) {
+                return new Expr.Literal(Value.ofDate(LocalDate.parse(text)));
+            }
+            return new Expr.Literal(Value.ofTimestamp(text.length() == 10
+                    ? LocalDate.parse(text).atStartOfDay() : LocalDateTime.parse(text.replace(' ', 'T'))));
+        } catch (DateTimeException e) {
+            throw new SeonSqlException(SqlState.DATA_TYPE_MISMATCH, "Not a " + (isDate ? "date: " : "timestamp: ") + text, e);
+        }
+    }
+
+    /** Reads the arguments of a function, some of which have words instead of commas between them. */
+    private Expr parseCall(String name) {
+        int outerWindowCalls = windowCalls;
+        if (match(TokenType.STAR)) {
+            expect(TokenType.RPAREN);
+            return parseCallRest(new Expr.FunctionCall(name, List.of(), false, true), outerWindowCalls);
+        }
+        if ("TRIM".equals(name)) {
+            return parseTrim();
+        }
+        boolean distinct = matchKeyword("DISTINCT");
+        String function = name;
+        List<Expr> args = new ArrayList<>();
+        List<String> words = List.of();
+        switch (name) {
+            case "SUBSTRING" -> words = List.of("FROM", "FOR");
+            case "OVERLAY" -> words = List.of("PLACING", "FROM", "FOR");
+            case "POSITION" -> {
+                function = "LOCATE";
+                args.add(scalar(parseAdditive()));
+                expectKeyword("IN");
+            }
+            case "EXTRACT" -> {
+                args.add(new Expr.Literal(Value.ofVarchar(advance().text())));
+                expectKeyword("FROM");
+            }
+            case "DATEADD", "DATEDIFF", "TIMESTAMPADD", "TIMESTAMPDIFF" -> {
+                args.add(new Expr.Literal(Value.ofVarchar(advance().text())));
+                expect(TokenType.COMMA);
+            }
+            default -> {
+            }
+        }
+        if (!check(TokenType.RPAREN)) {
+            do {
+                args.add(parseExpression());
+            } while (match(TokenType.COMMA) || (args.size() <= words.size() && matchKeyword(words.get(args.size() - 1))));
+        }
+        expect(TokenType.RPAREN);
+        return parseCallRest(new Expr.FunctionCall(function, args, distinct, false), outerWindowCalls);
+    }
+
+    /** Reads the arguments of TRIM; one side only is LTRIM or RTRIM, and the characters to remove become the last argument. */
+    private Expr parseTrim() {
+        TokenType next = peekAt(1).type();
+        boolean isSideNamed = next == TokenType.IDENTIFIER || next == TokenType.STRING || next == TokenType.PARAM;
+        String name = isSideNamed && matchKeyword("LEADING") ? "LTRIM" : isSideNamed && matchKeyword("TRAILING") ? "RTRIM" : "TRIM";
+        if (isSideNamed && "TRIM".equals(name)) {
+            matchKeyword("BOTH");
+        }
+        List<Expr> args = new ArrayList<>();
+        if (!check(TokenType.RPAREN) && !peek().isKeyword("FROM")) {
+            args.add(parseExpression());
+        }
+        if (matchKeyword("FROM")) {
+            args.add(0, parseExpression());
+        } else if (match(TokenType.COMMA)) {
+            args.add(parseExpression());
+        }
+        expect(TokenType.RPAREN);
+        return new Expr.FunctionCall(name, args, false, false);
+    }
+
+    /**
+     * Reads WITHIN GROUP, FILTER and OVER behind the arguments of a function; gives calls without them back as they are.
+     * @param outerWindowCalls the count before the arguments, which must not call a window function themselves
+     */
+    private Expr parseCallRest(Expr.FunctionCall call, int outerWindowCalls) {
+        if (!call.isAggregate()) {
+            return isOver() ? parseOver(call, List.of(), outerWindowCalls) : call;
+        }
+        boolean isList = "LISTAGG".equals(call.name());
+        List<Expr> args = new ArrayList<>(call.args());
+        if (call.star() ? !"COUNT".equals(call.name()) : args.size() != 1 && !(isList && args.size() == 2)) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, call.name() + " does not take "
+                    + (call.star() ? "*" : args.size() + " arguments"));
+        }
+        if (isList && args.size() == 1) {
+            args.add(new Expr.Literal(Value.ofVarchar(",")));
+        }
+        List<Statement.OrderByItem> orderBy = List.of();
+        if (isList && peek().isKeyword("WITHIN") && peekAt(1).isKeyword("GROUP")) {
+            advance();
+            advance();
+            expect(TokenType.LPAREN);
+            expectKeyword("ORDER");
+            expectKeyword("BY");
+            orderBy = parseOrderByItems();
+            expect(TokenType.RPAREN);
+        }
+        boolean isRowCount = call.star();
+        if (peek().isKeyword("FILTER") && peekAt(1).type() == TokenType.LPAREN) {
+            advance();
+            advance();
+            expectKeyword("WHERE");
+            Expr counted = isRowCount ? new Expr.Literal(Value.ofInt(1)) : args.remove(0);
+            args.add(0, new Expr.CaseExpr(null, List.of(new Expr.WhenClause(parseExpression(), counted)), null));
+            expect(TokenType.RPAREN);
+            isRowCount = false;
+        }
+        Expr.FunctionCall complete = new Expr.FunctionCall(call.name(), args, call.distinct(), isRowCount);
+        if (isOver()) {
+            return parseOver(complete, orderBy, outerWindowCalls);
+        }
+        expectNoWindowWithin(call, outerWindowCalls);
+        return orderBy.isEmpty() ? complete : new Expr.OrderedCall(complete, orderBy);
+    }
+
+    /** @return true behind a call that goes on with OVER, which is an alias when no parenthesis follows */
+    private boolean isOver() {
+        return peek().isKeyword("OVER") && peekAt(1).type() == TokenType.LPAREN;
+    }
+
+    private void expectNoWindowWithin(Expr.FunctionCall call, int outerWindowCalls) {
+        if (windowCalls != outerWindowCalls) {
+            throw new SeonSqlException(SqlState.GROUPING_ERROR, call.name() + " cannot take the result of a window function");
+        }
+    }
+
+    private Expr parseOver(Expr.FunctionCall call, List<Statement.OrderByItem> listOrder, int outerWindowCalls) {
+        int count = call.args().size();
+        boolean isKnown = switch (call.name()) {
+            case "ROW_NUMBER", "RANK", "DENSE_RANK", "PERCENT_RANK", "CUME_DIST" -> count == 0;
+            case "NTILE", "FIRST_VALUE", "LAST_VALUE" -> count == 1;
+            case "NTH_VALUE" -> count == 2;
+            case "LAG", "LEAD" -> count >= 1 && count <= 3;
+            default -> call.isAggregate();
+        };
+        if (!isKnown || !call.isAggregate() && (call.star() || call.distinct())) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR, "Not a window function: " + call.name() + " with "
+                    + (call.star() ? "*" : count + " arguments"));
+        }
+        advance();
+        expect(TokenType.LPAREN);
+        List<Expr> partitionBy = new ArrayList<>();
+        if (matchKeyword("PARTITION")) {
+            expectKeyword("BY");
+            do {
+                partitionBy.add(parseExpression());
+            } while (match(TokenType.COMMA));
+        }
+        List<Statement.OrderByItem> orderBy = List.of();
+        if (matchKeyword("ORDER")) {
+            expectKeyword("BY");
+            orderBy = parseOrderByItems();
+        }
+        Expr.Frame frame = parseFrame();
+        expect(TokenType.RPAREN);
+        expectNoWindowWithin(call, outerWindowCalls);
+        windowCalls++;
+        return new Expr.WindowCall(call, listOrder, partitionBy, orderBy, frame);
+    }
+
+    /** @throws SeonSqlException 0A000 for GROUPS, EXCLUDE and RANGE with a distance */
+    private Expr.Frame parseFrame() {
+        Expr.Frame frame = Expr.Frame.DEFAULT;
+        boolean isRows = matchKeyword("ROWS");
+        if (isRows || matchKeyword("RANGE")) {
+            boolean hasEnd = matchKeyword("BETWEEN");
+            Expr.FrameBound start = parseFrameBound(isRows);
+            Expr.FrameBound end = Expr.FrameBound.CURRENT_ROW;
+            if (hasEnd) {
+                expectKeyword("AND");
+                end = parseFrameBound(isRows);
+            }
+            if (start.side() == 2 || end.side() == -2 || start.side() > end.side()) {
+                throw new SeonSqlException(SqlState.SYNTAX_ERROR, "The window frame ends before it starts");
+            }
+            frame = new Expr.Frame(isRows, start, end);
+        }
+        if (peek().isKeyword("GROUPS") || peek().isKeyword("EXCLUDE")) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, peek().text() + " is not supported in a window frame");
+        }
+        return frame;
+    }
+
+    private Expr.FrameBound parseFrameBound(boolean isRows) {
+        if (matchKeyword("CURRENT")) {
+            expectKeyword("ROW");
+            return Expr.FrameBound.CURRENT_ROW;
+        }
+        Expr offset = matchKeyword("UNBOUNDED") ? null : parseAdditive();
+        boolean isPreceding = matchKeyword("PRECEDING");
+        if (!isPreceding) {
+            expectKeyword("FOLLOWING");
+        }
+        if (offset != null && !isRows) {
+            throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "RANGE with a distance is not supported in a window frame");
+        }
+        int distance = offset == null ? 2 : 1;
+        return new Expr.FrameBound(isPreceding ? -distance : distance, offset);
     }
 
     private Expr parseCase() {
@@ -1286,7 +1976,7 @@ public final class SqlParser {
         if (matchKeyword("AS")) {
             return expectIdentifier();
         }
-        if (check(TokenType.IDENTIFIER) && !isTableAliasStopKeyword(peek())) {
+        if (check(TokenType.IDENTIFIER) && !isTableAliasStopKeyword(peek()) && !isUnsupportedJoin()) {
             return advance().text();
         }
         return null;
@@ -1300,7 +1990,7 @@ public final class SqlParser {
         return switch (u) {
             case "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH",
                  "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "ON", "SET", "VALUES", "INTO",
-                 "UNION", "FOR" -> true;
+                 "UNION", "INTERSECT", "EXCEPT", "FOR" -> true;
             default -> false;
         };
     }

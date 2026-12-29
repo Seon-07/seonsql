@@ -94,7 +94,7 @@ public final class CatalogQueries {
                     rows.add(new Value[]{
                             Value.ofVarchar("PUBLIC"),
                             Value.ofVarchar("PUBLIC"),
-                            Value.ofVarchar(meta.getTableName()),
+                            identifier(meta.getTableName()),
                             Value.ofVarchar("TABLE"),
                             Value.ofVarchar(""),
                             Value.NULL,
@@ -150,13 +150,13 @@ public final class CatalogQueries {
                 rows.add(new Value[]{
                         Value.ofVarchar("PUBLIC"),
                         Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar(meta.getTableName()),
-                        Value.ofVarchar(cd.getName()),
-                        Value.ofInt(cd.getType().getJdbcType()),
-                        Value.ofVarchar(cd.getType().getSqlName()),
+                        identifier(meta.getTableName()),
+                        identifier(cd.getName()),
+                        Value.ofInt(cd.getJdbcType()),
+                        Value.ofVarchar(cd.getSqlName()),
                         Value.ofInt(columnSize(cd)),
                         Value.ofInt(0),
-                        Value.ofInt(cd.getScale()),
+                        Value.ofInt(decimalDigits(cd)),
                         Value.ofInt(10),
                         Value.ofInt(cd.isNullable() ? DatabaseMetaData.columnNullable : DatabaseMetaData.columnNoNulls),
                         Value.ofVarchar(""),
@@ -183,7 +183,17 @@ public final class CatalogQueries {
         if (cd.getType() == DataType.DECIMAL && cd.getPrecision() > 0) {
             return cd.getPrecision();
         }
+        if (cd.getType() == DataType.TIME) {
+            return cd.getScale() == 0 ? 8 : 9 + cd.getScale();
+        }
+        if (cd.isUuid()) {
+            return 36;
+        }
         return cd.getLength() > 0 ? cd.getLength() : cd.getType().getDisplaySize();
+    }
+
+    private static int decimalDigits(ColumnDefinition cd) {
+        return cd.getType() == DataType.BINARY || cd.getType() == DataType.VARCHAR ? 0 : cd.getScale();
     }
 
     private static QueryResult primaryKeys(Map<String, TableMetadata> tables, String table) {
@@ -203,8 +213,8 @@ public final class CatalogQueries {
                 rows.add(new Value[]{
                         Value.ofVarchar("PUBLIC"),
                         Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar(meta.getTableName()),
-                        Value.ofVarchar(pkCols.get(i)),
+                        identifier(meta.getTableName()),
+                        identifier(pkCols.get(i)),
                         Value.ofInt(i + 1),
                         Value.ofVarchar("PK_" + meta.getTableName())
                 });
@@ -241,13 +251,13 @@ public final class CatalogQueries {
                     rows.add(new Value[]{
                             Value.ofVarchar("PUBLIC"),
                             Value.ofVarchar("PUBLIC"),
-                            Value.ofVarchar(meta.getTableName()),
+                            identifier(meta.getTableName()),
                             Value.ofBoolean(!def.isUnique()),
                             Value.ofVarchar("PUBLIC"),
                             Value.ofVarchar(def.getName()),
                             Value.ofInt(DatabaseMetaData.tableIndexOther),
                             Value.ofInt(i + 1),
-                            Value.ofVarchar(idxCols.get(i)),
+                            identifier(idxCols.get(i)),
                             Value.ofVarchar("A"),
                             Value.ofBigInt(0L),
                             Value.ofBigInt(0L),
@@ -287,43 +297,38 @@ public final class CatalogQueries {
                     continue;
                 }
                 String pkTable = fk.getReferencedTable();
-                String pkColumn = fk.getReferencedColumn();
+                List<String> pkColumns = fk.getReferencedColumns();
                 String pkName = "PK_" + pkTable;
                 // a foreign key may be declared before its parent table exists
                 TableMetadata parent = tables.get(pkTable.toLowerCase());
                 if (parent != null) {
                     pkTable = parent.getTableName();
-                    if (pkColumn == null || pkColumn.isEmpty()) {
-                        pkColumn = parent.getPrimaryKeyColumns().isEmpty()
-                                ? parent.getColumns().get(0).getName()
-                                : parent.getPrimaryKeyColumns().get(0);
-                    }
-                    String target = pkColumn;
-                    String keyName = db.collectEffectiveIndexes(parent).stream()
-                            .filter(def -> def.isUnique() && def.getColumns().size() == 1 && def.getColumns().get(0).equalsIgnoreCase(target))
-                            .map(IndexDefinition::getName)
+                    pkColumns = fk.referencedColumnsIn(parent);
+                    List<String> target = pkColumns;
+                    pkName = db.collectEffectiveIndexes(parent).stream()
+                            .filter(def -> def.isUnique() && def.hasExactly(target))
+                            .map(IndexDefinition::constraintName)
                             .findFirst()
-                            .orElse("__pk");
-                    pkName = "__pk".equals(keyName) ? "PK_" + pkTable : keyName;
+                            .orElse("PK_" + pkTable);
                 }
-                rows.add(new Value[]{
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar(pkTable),
-                        Value.ofVarchar(pkColumn),
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar("PUBLIC"),
-                        Value.ofVarchar(child.getTableName()),
-                        Value.ofVarchar(fk.getColumnName()),
-                        Value.ofInt(1),
-                        Value.ofInt(ruleCode(fk.getOnUpdate())),
-                        Value.ofInt(ruleCode(fk.getOnDelete())),
-                        Value.ofVarchar(fk.getConstraintName() == null || fk.getConstraintName().isBlank()
-                                ? "FK_" + child.getTableName() + "_" + fk.getColumnName()
-                                : fk.getConstraintName()),
-                        Value.ofVarchar(pkName),
-                        Value.ofInt(DatabaseMetaData.importedKeyNotDeferrable)
-                });
+                for (int i = 0; i < fk.getColumnNames().size(); i++) {
+                    rows.add(new Value[]{
+                            Value.ofVarchar("PUBLIC"),
+                            Value.ofVarchar("PUBLIC"),
+                            identifier(pkTable),
+                            identifier(i < pkColumns.size() ? pkColumns.get(i) : ""),
+                            Value.ofVarchar("PUBLIC"),
+                            Value.ofVarchar("PUBLIC"),
+                            identifier(child.getTableName()),
+                            identifier(fk.getColumnNames().get(i)),
+                            Value.ofInt(i + 1),
+                            Value.ofInt(ruleCode(fk.getOnUpdate())),
+                            Value.ofInt(ruleCode(fk.getOnDelete())),
+                            Value.ofVarchar(fk.nameIn(child.getTableName())),
+                            Value.ofVarchar(pkName),
+                            Value.ofInt(DatabaseMetaData.importedKeyNotDeferrable)
+                    });
+                }
             }
         }
         return QueryResult.ofResultSet(cols, rows);
@@ -357,17 +362,22 @@ public final class CatalogQueries {
                 ColumnDefinition cd = meta.getColumn(pkCol);
                 rows.add(new Value[]{
                         Value.ofInt(DatabaseMetaData.bestRowSession),
-                        Value.ofVarchar(cd.getName()),
-                        Value.ofInt(cd.getType().getJdbcType()),
-                        Value.ofVarchar(cd.getType().getSqlName()),
+                        identifier(cd.getName()),
+                        Value.ofInt(cd.getJdbcType()),
+                        Value.ofVarchar(cd.getSqlName()),
                         Value.ofInt(columnSize(cd)),
                         Value.ofInt(0),
-                        Value.ofInt(cd.getScale()),
+                        Value.ofInt(decimalDigits(cd)),
                         Value.ofInt(DatabaseMetaData.bestRowNotPseudo)
                 });
             }
         }
         return QueryResult.ofResultSet(cols, rows);
+    }
+
+    /** @return a table or column name in the case that DatabaseMetaData.storesLowerCaseIdentifiers promises */
+    private static Value identifier(String declared) {
+        return Value.ofVarchar(declared.toLowerCase());
     }
 
     private static QueryResult.ResultColumn col(String name, DataType type) {

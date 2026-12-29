@@ -157,6 +157,26 @@ class HibernateSqlTest {
         assertState("42P01", "DELETE FROM c");
     }
 
+    @Test
+    @DisplayName("COMMENT ON TABLE and COLUMN is accepted without an effect, other COMMENT statements are not")
+    void commentOn() throws SQLException {
+        // given
+        st.execute("CREATE TABLE t (id INT PRIMARY KEY, comment VARCHAR(5))");
+
+        // when
+        st.execute("comment on table t is 'it''s a table'");
+        st.execute("comment on column PUBLIC.t.id is 'key'");
+        st.execute("COMMENT ON COLUMN \"t\".\"comment\" IS NULL;");
+        st.execute("comment on table missing is ''");
+
+        // then
+        st.executeUpdate("INSERT INTO t (id, comment) VALUES (1, 'a')");
+        assertEquals(List.of("1:a"), rows(st, "SELECT id, comment FROM t"));
+        assertState("42000", "comment on table t");
+        assertState("42000", "comment on table t is 5");
+        assertState("42000", "comment on view t is 'x'");
+    }
+
     private void assertState(String expected, String sql) {
         SQLException e = assertThrows(SQLException.class, () -> st.executeUpdate(sql), sql);
         assertEquals(expected, e.getSQLState(), sql + " -> " + e.getMessage());

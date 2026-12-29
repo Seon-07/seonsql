@@ -3,7 +3,6 @@ package com.seon.seonsql.engine;
 import com.seon.seonsql.catalog.TableMetadata;
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
-import com.seon.seonsql.sql.SqlParser;
 import com.seon.seonsql.sql.ast.Statement;
 import com.seon.seonsql.tx.StatementLimit;
 import com.seon.seonsql.tx.Transaction;
@@ -33,6 +32,11 @@ public final class EmbeddedSession implements SqlSession {
         return database;
     }
 
+    /** @return true while a transaction is open that the next statement would join */
+    public boolean hasOpenTransaction() {
+        return activeTx != null && activeTx.isActive();
+    }
+
     /** @return true while the open transaction holds any writer permit (DML or exclusive DDL) */
     public boolean holdsWriter() {
         return activeTx != null && activeTx.isActive() && activeTx.isWriter();
@@ -47,7 +51,7 @@ public final class EmbeddedSession implements SqlSession {
     public QueryResult execute(String sql, List<Value> params, Expect expect, int maxRows, StatementLimit limit)
             throws SQLException {
         try {
-            Statement parsed = SqlParser.parse(sql);
+            Statement parsed = database.parsedStatements.parse(sql);
             boolean producesRows = parsed instanceof Statement.SelectStmt;
             // SET/SHOW through executeQuery returned an empty result before the type check; tools still rely on it
             if (expect == Expect.QUERY && parsed instanceof Statement.NoOpStmt) {
@@ -90,6 +94,30 @@ public final class EmbeddedSession implements SqlSession {
                             explicitBegin = false;
                         }
                     }
+                    case SAVEPOINT -> {
+                        if (autoCommit && !explicitBegin) {
+                            throw new SeonSqlException(SqlState.INVALID_TRANSACTION_STATE,
+                                    "A savepoint needs a transaction; turn autocommit off or run BEGIN first");
+                        }
+                        if (activeTx == null || !activeTx.isActive()) {
+                            activeTx = database.beginTransaction(transactionIsolation);
+                        }
+                        activeTx.addUserSavepoint(txStmt.savepoint(), savepointId(params));
+                    }
+                    case ROLLBACK_TO, RELEASE -> {
+                        int position = hasOpenTransaction()
+                                ? activeTx.findUserSavepoint(txStmt.savepoint(), savepointId(params)) : -1;
+                        if (position < 0) {
+                            throw new SeonSqlException(SqlState.INVALID_SAVEPOINT,
+                                    "Savepoint does not exist: " + txStmt.savepoint());
+                        }
+                        if (txStmt.action() == Statement.TransactionStmt.TxAction.RELEASE) {
+                            activeTx.dropUserSavepoints(position);
+                        } else {
+                            database.rollbackToSavepoint(activeTx, activeTx.getUserSavepoint(position));
+                            activeTx.dropUserSavepoints(position + 1);
+                        }
+                    }
                 }
                 return QueryResult.ofUpdate(0);
             }
@@ -117,6 +145,16 @@ public final class EmbeddedSession implements SqlSession {
         } catch (RuntimeException e) {
             throw SeonSqlException.toSQLException(e);
         }
+    }
+
+    @Override
+    public int countParameters(String sql) {
+        return database.parsedStatements.countParameters(sql);
+    }
+
+    /** @return the number SeonConnection sends along with a savepoint statement, 0 when the statement is plain SQL */
+    private static int savepointId(List<Value> params) {
+        return params == null || params.isEmpty() ? 0 : params.get(0).asInt();
     }
 
     /** Deep expression trees (long flat operator chains) overflow in evaluation; commit-time Errors still propagate. */

@@ -80,7 +80,7 @@ class HibernateCompatTest {
     private static final LocalDateTime NOW = LocalDateTime.of(2026, 12, 1, 12, 0, 0, 123_000_000);
     private static final String LONG_TEXT = "\uD55C\uAE00 description ".repeat(1_000);
 
-    /** seonsql stores uuid as VARCHAR and reports it that way, which validate rejects for the default UUID mapping. */
+    /** What the README told applications to set for 3.1.0, which rejected the default mapping of UUID in validate. */
     private static final Map<String, String> UUID_AS_VARCHAR = Map.of("hibernate.type.preferred_uuid_jdbc_type", "VARCHAR");
 
     private final List<String> executedSql = new CopyOnWriteArrayList<>();
@@ -369,7 +369,7 @@ class HibernateCompatTest {
     }
 
     @Test
-    @DisplayName("create and update work on a reopened file database, validate needs UUIDs mapped to VARCHAR and sees a lost column")
+    @DisplayName("create, update and validate work on a reopened file database with either UUID mapping, and validate sees a lost column")
     void schemaModes(@TempDir Path dir) throws SQLException {
         // given
         String url = TestDb.fileUrl(dir, "zest");
@@ -383,8 +383,7 @@ class HibernateCompatTest {
         open(h2Url, TestDb.license(), "update").close();
         List<String> updated = schemaObjects(url);
         TestDb.closeDatabase(url);
-        SchemaManagementException defaultUuid = assertThrows(SchemaManagementException.class,
-                () -> open(h2Url, TestDb.license(), "validate").close());
+        open(h2Url, TestDb.license(), "validate").close();
         open(h2Url, TestDb.license(), "validate", UUID_AS_VARCHAR).close();
         try (Connection conn = TestDb.connect(url); Statement st = conn.createStatement()) {
             st.execute("ALTER TABLE users DROP COLUMN recipient_phone");
@@ -399,7 +398,6 @@ class HibernateCompatTest {
         assertTrue(created.contains("index auctions.idx_auctions_status_end_at 2 end_at nonUnique=true"),
                 String.join("\n", created));
         assertEquals(created, updated);
-        assertTrue(defaultUuid.getMessage().contains("expecting [uuid"), defaultUuid.getMessage());
         assertTrue(missing.getMessage().contains("recipient_phone"), missing.getMessage());
         assertEquals(created, schemaObjects(url));
     }
@@ -855,6 +853,7 @@ class HibernateCompatTest {
         String remoteUrl = "jdbc:seonsql:tcp://localhost:" + SeonServer.port() + "/" + url.substring(url.lastIndexOf(':') + 1)
                 + ";mode=h2";
         factory = open(remoteUrl, "secret-for-tests", "create");
+        open(remoteUrl, "secret-for-tests", "validate").close();
         open(remoteUrl, "secret-for-tests", "validate", UUID_AS_VARCHAR).close();
         factory.inTransaction(this::seed);
 

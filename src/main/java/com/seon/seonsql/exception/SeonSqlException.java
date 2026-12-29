@@ -57,17 +57,17 @@ public class SeonSqlException extends RuntimeException {
             return new SQLException(message, null, cause);
         }
         if (state.startsWith("23")) {
-            return new SQLIntegrityConstraintViolationException(message, state, cause);
+            return new SQLIntegrityConstraintViolationException(message, state, errorCode(state), cause);
         }
         if (state.startsWith("40")) {
-            return new SQLTransactionRollbackException(message, state, cause);
+            return new SQLTransactionRollbackException(message, state, errorCode(state), cause);
         }
         // a lock timeout undoes only the statement; the transaction stays open and the retry may succeed
         if (state.equals(SqlState.LOCK_TIMEOUT.getCode())) {
-            return new SQLTransientException(message, state, cause);
+            return new SQLTransientException(message, state, errorCode(state), cause);
         }
         if (state.equals(SqlState.QUERY_CANCELED.getCode())) {
-            return new SQLTimeoutException(message, state, cause);
+            return new SQLTimeoutException(message, state, errorCode(state), cause);
         }
         if (state.startsWith("08") || state.equals(SqlState.DATABASE_IN_USE.getCode())) {
             return new SQLNonTransientConnectionException(message, state, cause);
@@ -88,5 +88,22 @@ public class SeonSqlException extends RuntimeException {
             return new SQLNonTransientException(message, state, cause);
         }
         return new SQLException(message, state, cause);
+    }
+
+    /**
+     * The numbers of H2, by which the H2Dialect of Hibernate and the H2 error table of Spring classify.
+     * @implNote made from the SQLSTATE alone, as nothing else of a failure arrives from a remote server
+     */
+    private static int errorCode(String state) {
+        return switch (state) {
+            case "23502" -> 23502;
+            case "23503" -> 23503;
+            case "23505" -> 23505;
+            case "23514" -> 23513;
+            case "40001", "40P01" -> 40001;
+            case "55P03" -> 50200;
+            case "57014" -> 57014;
+            default -> 0;
+        };
     }
 }

@@ -25,7 +25,7 @@ public final class RowCodec {
     /** A DECIMAL of another scale than its column or over 64 bits: length, scale, big-endian digits. */
     public static final int DECIMAL = 11;
     public static final int TEXT = 12;
-    /** 16 bytes for a text that UUID.toString prints. */
+    /** 16 bytes for a text that UUID.toString prints, or a BINARY of 16 bytes; BINARY of other lengths is TEXT. */
     public static final int UUID_TEXT = 13;
     /** Two or more digits, two in a byte; an odd last one is followed by the bits 1111. */
     public static final int DIGITS = 14;
@@ -33,6 +33,8 @@ public final class RowCodec {
     public static final int PAGE_FORM = 0x80;
 
     private static final int LONG_COUNT = 127;
+    /** Microseconds of a minute, a second, a millisecond and a microsecond, by the last 2 bits of a stored TIME. */
+    private static final int[] TIME_UNITS = {60_000_000, 1_000_000, 1000, 1};
     private static final VarHandle LONG = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
     /** Bytes of numbers that a byte with the codes of two columns stands for. */
     private static final byte[] NUMBER_BYTES = new byte[256];
@@ -71,6 +73,7 @@ public final class RowCodec {
                 case BIGINT -> raw = zigzag(v.asLong());
                 case DATE -> raw = zigzag(((Value.DateValue) v).days);
                 case TIMESTAMP -> raw = zigzag(((Value.TimestampValue) v).micros);
+                case TIME -> raw = timeRaw(((Value.TimeValue) v).micros);
                 case DOUBLE -> raw = Long.reverseBytes(Double.doubleToRawLongBits(v.asDouble()));
                 case BOOLEAN -> code = v.asBoolean() ? TRUE : ZERO;
                 case DECIMAL -> {
@@ -90,6 +93,13 @@ public final class RowCodec {
                     contents[i] = text;
                     int length = code == TEXT ? text.length : text.length + 1 >> 1;
                     contentBytes += code == UUID_TEXT ? 16 : varintLength(text.length) + length;
+                }
+                case BINARY -> {
+                    byte[] bytes = ((Value.BinaryValue) v).v;
+                    code = bytes.length == 16 ? UUID_TEXT : TEXT;
+                    contents = contents == null ? new byte[count][] : contents;
+                    contents[i] = bytes;
+                    contentBytes += code == UUID_TEXT ? 16 : varintLength(bytes.length) + bytes.length;
                 }
             }
             if (code == ZERO) {
@@ -118,6 +128,23 @@ public final class RowCodec {
             at += length;
         }
         return row;
+    }
+
+    /** @return count << 2 | unit, with the largest unit that divides the time: 0 for midnight, 5 bytes at most */
+    static long timeRaw(long micros) {
+        if (micros % 1000 != 0) {
+            return micros << 2 | 3;
+        }
+        if (micros % 1_000_000 != 0) {
+            return micros / 1000 << 2 | 2;
+        }
+        return micros % 60_000_000 != 0 ? micros / 1_000_000 << 2 | 1 : micros / 60_000_000 << 2;
+    }
+
+    /** @return microseconds since midnight, or -1 for a number that timeRaw does not give */
+    static long timeMicros(long raw) {
+        long micros = (raw >>> 2) * TIME_UNITS[(int) raw & 3];
+        return micros >= 0 && micros < Value.MICROS_PER_DAY && timeRaw(micros) == raw ? micros : -1;
     }
 
     /** Packs a text into its own first bytes when it has a shorter form. */
@@ -228,6 +255,10 @@ public final class RowCodec {
                 at += length;
             } else if (type == DataType.BOOLEAN && code == TRUE) {
                 values[i] = Value.ofBoolean(true);
+            } else if (type == DataType.BINARY) {
+                int length = contentLength(row, at, row.length, code);
+                values[i] = binary(row, at, code);
+                at += length;
             } else {
                 throw corrupt();
             }
@@ -260,6 +291,13 @@ public final class RowCodec {
                 }
                 yield Value.ofEpochMicros(n, 0);
             }
+            case TIME -> {
+                long micros = timeMicros(raw);
+                if (micros < 0) {
+                    throw corrupt();
+                }
+                yield Value.ofMicroOfDay(micros);
+            }
             case DECIMAL -> Value.ofStoredDecimal(n, column.getScale());
             case DOUBLE -> Value.ofDouble(Double.longBitsToDouble(Long.reverseBytes(raw)));
             case BOOLEAN -> {
@@ -268,7 +306,7 @@ public final class RowCodec {
                 }
                 yield Value.ofBoolean(false);
             }
-            case VARCHAR -> throw corrupt();
+            case VARCHAR, BINARY -> throw corrupt();
         };
     }
 
@@ -295,11 +333,33 @@ public final class RowCodec {
                 : code == UUID_TEXT ? uuid(data, at) : digits(data, at, length));
     }
 
+    /** @param at where a content begins that contentLength accepts for this code */
+    static Value binary(byte[] data, int at, int code) {
+        if (code == UUID_TEXT) {
+            return Value.ofOwnBytes(Arrays.copyOfRange(data, at, at + 16));
+        }
+        int length = code == TEXT ? varint(data, at, data.length) : 16;
+        if (length == 16) {
+            throw corrupt();
+        }
+        at += varintLength(length);
+        return Value.ofOwnBytes(Arrays.copyOfRange(data, at, at + length));
+    }
+
     /** @return the code and the content a row has for this text, to be given to RowReader.textEquals */
     public static byte[] textKey(String text) {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         int length = bytes.length;
-        int code = pack(bytes);
+        return contentKey(pack(bytes), bytes, length);
+    }
+
+    /** @return the same for a BINARY */
+    public static byte[] binaryKey(Value v) {
+        byte[] bytes = ((Value.BinaryValue) v).v;
+        return contentKey(bytes.length == 16 ? UUID_TEXT : TEXT, bytes, bytes.length);
+    }
+
+    private static byte[] contentKey(int code, byte[] bytes, int length) {
         int own = code == UUID_TEXT ? 0 : varintLength(length);
         byte[] key = new byte[1 + own + (code == UUID_TEXT ? 16 : code == TEXT ? length : length + 1 >> 1)];
         key[0] = (byte) code;
@@ -310,7 +370,7 @@ public final class RowCodec {
         return key;
     }
 
-    private static String uuid(byte[] row, int at) {
+    static String uuid(byte[] row, int at) {
         return new UUID(Long.reverseBytes((long) LONG.get(row, at)), Long.reverseBytes((long) LONG.get(row, at + 8))).toString();
     }
 

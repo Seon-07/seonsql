@@ -102,20 +102,28 @@ class TodoBugFixesTest {
     }
 
     @Test
-    @DisplayName("Bug 4: Composite foreign key is rejected even when child table is created before parent table")
-    void compositeForeignKeyRejectedBeforeParentExists() {
+    @DisplayName("Bug 4: A foreign key declared before its parent table is checked against the keys of the parent once that is created")
+    void foreignKeyBeforeParentExists() {
         SeonDatabase db = new SeonDatabase("bug4", null, 64);
         try {
-            SeonSqlException composite = assertThrows(SeonSqlException.class,
-                    () -> autocommit(db, "CREATE TABLE child (a INT, b INT, FOREIGN KEY (a, b) REFERENCES parent (a, b))"));
-            assertEquals(SqlState.UNSUPPORTED_FEATURE, composite.getSqlState());
-
-            SeonSqlException bareComposite = assertThrows(SeonSqlException.class,
-                    () -> autocommit(db, "CREATE TABLE child2 (a INT, b INT, FOREIGN KEY (a, b) REFERENCES parent)"));
-            assertEquals(SqlState.UNSUPPORTED_FEATURE, bareComposite.getSqlState());
+            autocommit(db, "CREATE TABLE child (a INT, b INT, FOREIGN KEY (a, b) REFERENCES parent (a, b))");
+            autocommit(db, "CREATE TABLE child2 (a INT, b INT, FOREIGN KEY (a, b) REFERENCES parent)");
+            for (String key : List.of("PRIMARY KEY (a)", "PRIMARY KEY (a, c)", "PRIMARY KEY (a, b, c)", "UNIQUE (a, b)")) {
+                SeonSqlException wrongKey = assertThrows(SeonSqlException.class,
+                        () -> autocommit(db, "CREATE TABLE parent (a INT, b INT, c INT, " + key + ")"));
+                assertEquals(SqlState.INVALID_FOREIGN_KEY, wrongKey.getSqlState(), key);
+            }
+            autocommit(db, "CREATE TABLE parent (a INT, b INT, c INT, PRIMARY KEY (b, a))");
+            autocommit(db, "INSERT INTO parent VALUES (1, 2, 3)");
+            autocommit(db, "INSERT INTO child VALUES (1, 2)");
+            autocommit(db, "INSERT INTO child2 VALUES (2, 1)");
+            for (String insert : List.of("INSERT INTO child VALUES (2, 1)", "INSERT INTO child2 VALUES (1, 2)")) {
+                SeonSqlException orphan = assertThrows(SeonSqlException.class, () -> autocommit(db, insert));
+                assertEquals(SqlState.FOREIGN_KEY_VIOLATION, orphan.getSqlState(), insert);
+            }
 
             SeonSqlException mismatch = assertThrows(SeonSqlException.class,
-                    () -> autocommit(db, "CREATE TABLE child3 (a INT, FOREIGN KEY (a) REFERENCES parent (a, b))"));
+                    () -> autocommit(db, "CREATE TABLE child3 (a INT, FOREIGN KEY (a) REFERENCES nowhere (a, b))"));
             assertEquals(SqlState.INVALID_FOREIGN_KEY, mismatch.getSqlState());
 
             // Forward-referenced single-column FK must also be validated when parent is created later

@@ -43,6 +43,7 @@ public final class SeonConnection implements Connection {
     private volatile boolean closed = false;
     private boolean released = false;
     private int holdability = ResultSet.HOLD_CURSORS_OVER_COMMIT;
+    private int lastSavepointId;
 
     public SeonConnection(SeonDatabase database, String url, boolean h2CompatMode) {
         this(new EmbeddedSession(database), url, h2CompatMode);
@@ -74,6 +75,10 @@ public final class SeonConnection implements Connection {
                                         StatementLimit limit) throws SQLException {
         ensureOpen();
         return session.execute(sql, params, expect, maxRows, limit);
+    }
+
+    int countParameters(String sql) {
+        return session.countParameters(sql);
     }
 
     /** @return false when statements run in another JVM, which cancel() does not reach */
@@ -328,37 +333,57 @@ public final class SeonConnection implements Connection {
 
     @Override
     public Savepoint setSavepoint() throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return addSavepoint(null);
     }
 
     @Override
     public Savepoint setSavepoint(String name) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        if (name == null) {
+            throw SeonSqlException.toSQLException("A named savepoint needs a name", SqlState.NULL_ARGUMENT);
+        }
+        return addSavepoint(name);
+    }
+
+    private synchronized Savepoint addSavepoint(String name) throws SQLException {
+        SeonSavepoint savepoint = new SeonSavepoint(this, ++lastSavepointId, name);
+        runForSavepoint("SAVEPOINT ", savepoint);
+        return savepoint;
     }
 
     @Override
     public void rollback(Savepoint savepoint) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        runForSavepoint("ROLLBACK TO SAVEPOINT ", savepoint);
     }
 
     @Override
     public void releaseSavepoint(Savepoint savepoint) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        runForSavepoint("RELEASE SAVEPOINT ", savepoint);
+    }
+
+    /** Sends the id as a parameter: the name alone could mean another savepoint, set later or by SQL. */
+    private void runForSavepoint(String command, Savepoint savepoint) throws SQLException {
+        if (!(savepoint instanceof SeonSavepoint own) || own.connection() != this) {
+            throw SeonSqlException.toSQLException("The savepoint does not belong to this connection", SqlState.INVALID_SAVEPOINT);
+        }
+        String name = own.name() == null ? "jdbc_savepoint_" + own.id() : own.name().replace("\"", "\"\"");
+        executeSql(command + '"' + name + '"', List.of(Value.ofInt(own.id())), SqlSession.Expect.ANY, 0, StatementLimit.NONE);
     }
 
     @Override
     public Clob createClob() throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return createNClob();
     }
 
     @Override
     public Blob createBlob() throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        ensureOpen();
+        return new SeonBlob(new byte[0]);
     }
 
     @Override
     public NClob createNClob() throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        ensureOpen();
+        return new SeonClob("");
     }
 
     @Override

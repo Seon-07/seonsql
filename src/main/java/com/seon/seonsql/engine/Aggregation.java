@@ -8,9 +8,12 @@ import com.seon.seonsql.type.Value;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.StringJoiner;
 import java.util.function.Function;
 
 /** Puts the rows of one SELECT into groups and gives the values of its aggregate functions for each group. */
@@ -26,7 +29,7 @@ final class Aggregation {
     private final List<WrittenCall> writtenCalls = new ArrayList<>();
     private int lastFound;
     private final boolean isAddSafe;
-    /** False when an argument reads more than its row; then the groups keep their rows until somebody asks. */
+    /** False for LISTAGG and when an argument reads more than its row; then the groups keep their rows until somebody asks. */
     private boolean isAccumulating = true;
     /** In the order of their first rows; the key is a Value, or a list of them for several GROUP BY expressions. */
     private final Map<Object, Group> groups;
@@ -70,7 +73,7 @@ final class Aggregation {
         }
         this.groups = keys.length == 0 ? null : new LinkedHashMap<>();
         this.whole = keys.length == 0 ? new Group() : null;
-        boolean isDirect = isAccumulating && (keys.length == 0 || (keys.length == 1 && isColumn(keys[0])));
+        boolean isDirect = isAccumulating && !layout.endsWithRowId() && (keys.length == 0 || (keys.length == 1 && isColumn(keys[0])));
         int[] slots = new int[isDirect ? calls.size() : 0];
         for (int i = 0; i < slots.length; i++) {
             List<Expr> args = calls.get(i).args();
@@ -88,8 +91,7 @@ final class Aggregation {
     private Expr plan(Expr expr, ColumnBinder binder) {
         Expr bound = binder.bind(expr);
         ExprEvaluator.forEachNode(bound, node -> {
-            if (node instanceof Expr.FunctionCall call && ExprEvaluator.isAggregateFunction(call.name())
-                    && !isCountOfRows(call)) {
+            if (node instanceof Expr.FunctionCall call && call.isAggregate() && !isCountOfRows(call)) {
                 addCall(call);
             }
         });
@@ -107,7 +109,7 @@ final class Aggregation {
         }
         if (index == calls.size()) {
             calls.add(call);
-            isAccumulating &= !call.args().isEmpty() && readsOnlyItsRow(call.args().get(0));
+            isAccumulating &= !"LISTAGG".equals(call.name()) && !call.args().isEmpty() && readsOnlyItsRow(call.args().get(0));
         }
         writtenCalls.add(new WrittenCall(call, index));
     }
@@ -133,9 +135,8 @@ final class Aggregation {
     /** @return false when evaluating expr may wait, time out or move a sequence, so that it must not run unasked */
     private static boolean readsOnlyItsRow(Expr expr) {
         boolean[] isRowOnly = {true};
-        ExprEvaluator.forEachNode(expr, node -> isRowOnly[0] &= !(node instanceof Expr.InSubquery
-                || node instanceof Expr.ExistsSubquery || node instanceof Expr.ScalarSubquery
-                || node instanceof Expr.NextValueExpr));
+        ExprEvaluator.forEachNode(expr, node ->
+                isRowOnly[0] &= ExprEvaluator.subqueryOf(node) == null && !(node instanceof Expr.NextValueExpr));
         return isRowOnly[0];
     }
 
@@ -278,8 +279,9 @@ final class Aggregation {
         /**
          * No row may be added afterwards.
          * @param call from having, items or orderBy
+         * @param orderBy order of the rows for LISTAGG, empty for none
          */
-        Value valueOf(Expr.FunctionCall call) {
+        Value valueOf(Expr.FunctionCall call, List<Statement.OrderByItem> orderBy) {
             if (isCountOfRows(call)) {
                 return Value.ofBigInt(count);
             }
@@ -292,6 +294,11 @@ final class Aggregation {
             }
             if (results[index] instanceof RuntimeException failure) {
                 throw failure;
+            }
+            if ("LISTAGG".equals(call.name())) {
+                Value list = listOf(call, orderBy);
+                results[index] = list;
+                return list;
             }
             Accumulator accumulator = (Accumulator) results[index];
             if (accumulator == null) {
@@ -311,5 +318,61 @@ final class Aggregation {
             results[index] = value;
             return value;
         }
+
+        /** Joins the values that are not NULL; DISTINCT keeps the first of equal ones and without an order sorts them. */
+        private Value listOf(Expr.FunctionCall call, List<Statement.OrderByItem> orderBy) {
+            boolean isSorted = call.distinct() && orderBy.isEmpty();
+            Set<Value> seen = call.distinct() ? new HashSet<>() : null;
+            List<Value[]> entries = new ArrayList<>();
+            int rowsRead = 0;
+            for (RowContext row : rows != null ? rows : first != null ? List.of(first) : List.<RowContext>of()) {
+                evaluator.limit().checkAt(++rowsRead);
+                Value v = evaluator.eval(call.args().get(0), row);
+                if (v.isNull() || (seen != null && !seen.add(v))) {
+                    continue;
+                }
+                Value[] entry = new Value[1 + orderBy.size()];
+                entry[0] = v;
+                for (int i = 1; i < entry.length; i++) {
+                    entry[i] = evaluator.eval(orderBy.get(i - 1).expr(), row);
+                }
+                entries.add(entry);
+            }
+            if (entries.isEmpty()) {
+                return Value.NULL;
+            }
+            return join(entries, isSorted, orderBy, evaluator.eval(call.args().get(1), first));
+        }
+    }
+
+    /**
+     * @param entries what LISTAGG lists, each value followed by its keys for orderBy
+     * @param isSorted true to list the values in their own order
+     */
+    static Value join(List<Value[]> entries, boolean isSorted, List<Statement.OrderByItem> orderBy, Value separator) {
+        entries.sort((a, b) -> isSorted ? a[0].compareTo(b[0]) : compareKeys(a, b, orderBy));
+        StringJoiner list = new StringJoiner(separator.isNull() ? "" : separator.asString());
+        entries.forEach(entry -> list.add(entry[0].asString()));
+        return Value.ofVarchar(list.toString());
+    }
+
+    /** @param a a value to list followed by its sort keys */
+    private static int compareKeys(Value[] a, Value[] b, List<Statement.OrderByItem> orderBy) {
+        for (int i = 1; i < a.length; i++) {
+            int order = compareKey(a[i], b[i], orderBy.get(i - 1));
+            if (order != 0) {
+                return order;
+            }
+        }
+        return 0;
+    }
+
+    /** NULL sorts below every other key, as in ORDER BY of a SELECT. */
+    static int compareKey(Value a, Value b, Statement.OrderByItem item) {
+        if (a.isNull() || b.isNull()) {
+            boolean isNullFirst = item.nullsFirst() != null ? item.nullsFirst() : item.ascending();
+            return a.isNull() && b.isNull() ? 0 : a.isNull() == isNullFirst ? -1 : 1;
+        }
+        return item.ascending() ? a.compareTo(b) : b.compareTo(a);
     }
 }

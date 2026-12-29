@@ -137,7 +137,7 @@ public final class PageTemplate {
                 case TIMESTAMP -> TIME;
                 case DOUBLE -> DOUBLE;
                 case VARCHAR -> TEXT;
-                case BOOLEAN -> PLAIN;
+                case BOOLEAN, TIME, BINARY -> PLAIN;
             };
             RowCodec.putCode(front, kindsAt, i, kind);
             int code = i < rowCount ? RowCodec.code(firstRow, rowCodesAt, i) : RowCodec.NULL;

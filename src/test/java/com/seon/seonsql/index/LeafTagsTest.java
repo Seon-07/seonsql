@@ -6,8 +6,10 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
@@ -145,7 +147,7 @@ class LeafTagsTest {
     @Test
     @DisplayName("한 잎에 모이는 흔한 키들은 서로 다른 구별값을 받는다")
     void usualKeysGetDifferentTags() {
-        IndexKey[][] leaves = new IndexKey[6][128];
+        IndexKey[][] leaves = new IndexKey[8][128];
         for (int i = 0; i < 128; i++) {
             leaves[0][i] = new IndexKey(Value.ofBigInt(3_000_000_000L + i));
             leaves[1][i] = new IndexKey(Value.ofVarchar("ORD-20260101-" + String.format("%08d", 12_345 + i)));
@@ -153,6 +155,8 @@ class LeafTagsTest {
             leaves[3][i] = new IndexKey(Value.ofVarchar("PAID"), Value.ofDate(LocalDate.of(2026, 1, 1).plusDays(i)));
             leaves[4][i] = new IndexKey(Value.ofVarchar(String.valueOf((char) ('\uac00' + 7 * i)) + "\uc528"));
             leaves[5][i] = new IndexKey(Value.ofDecimal(BigDecimal.valueOf(1999 + i, 2)));
+            leaves[6][i] = new IndexKey(Value.ofTime(LocalTime.of(9, 0).plusMinutes(5L * i)));
+            leaves[7][i] = new IndexKey(Value.ofBinary(ByteBuffer.allocate(16).putLong(0x0190A1B2_C3D47000L + ((long) i << 16)).array()));
         }
         for (IndexKey[] keys : leaves) {
             LeafTags.Fit fit = LeafTags.choose(keys, null);

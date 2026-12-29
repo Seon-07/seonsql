@@ -55,15 +55,17 @@ class ColumnTypeEnforcementTest {
     }
 
     @Test
-    @DisplayName("VARCHAR(n) rejects overflow with 22001 but trims trailing blanks; unbounded and binary types are not length-checked")
+    @DisplayName("VARCHAR(n) rejects overflow with 22001 but trims trailing blanks; VARBINARY(n) counts bytes; unbounded types are not length-checked")
     void varcharLength() throws SQLException {
         st.execute("CREATE TABLE s (id INT PRIMARY KEY, c VARCHAR(3), u VARCHAR, t TEXT, bin VARBINARY(4))");
         assertState("22001", "INSERT INTO s (id, c) VALUES (1, 'abcd')");
         st.executeUpdate("INSERT INTO s (id, c) VALUES (1, 'abc  ')");
         assertEquals("abc", single("SELECT c FROM s WHERE id = 1"));
         String big = "x".repeat(300);
-        st.executeUpdate("INSERT INTO s (id, u, t, bin) VALUES (2, '" + big + "', '" + big + "', '" + big + "')");
-        assertEquals("300:300:300", single("SELECT LENGTH(u), LENGTH(t), LENGTH(bin) FROM s WHERE id = 2"));
+        assertState("22001", "INSERT INTO s (id, bin) VALUES (2, 'abcde')");
+        assertState("22001", "INSERT INTO s (id, bin) VALUES (2, 'abcd ')");
+        st.executeUpdate("INSERT INTO s (id, u, t, bin) VALUES (2, '" + big + "', '" + big + "', 'abcd')");
+        assertEquals("300:300", single("SELECT LENGTH(u), LENGTH(t) FROM s WHERE id = 2"));
     }
 
     @Test

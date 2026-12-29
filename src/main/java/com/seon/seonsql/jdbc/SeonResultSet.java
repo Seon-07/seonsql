@@ -6,8 +6,10 @@ import com.seon.seonsql.exception.SqlState;
 import com.seon.seonsql.type.DataType;
 import com.seon.seonsql.type.Value;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.io.Reader;
+import java.io.StringReader;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.net.URL;
@@ -30,24 +32,21 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
-import java.util.Base64;
 import java.util.Calendar;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
-import java.util.regex.Pattern;
 
 public final class SeonResultSet implements ResultSet {
-    private static final Pattern CANONICAL_UUID =
-            Pattern.compile("\\p{XDigit}{8}-\\p{XDigit}{4}-\\p{XDigit}{4}-\\p{XDigit}{4}-\\p{XDigit}{12}");
-
     private final Statement statement;
     private final List<QueryResult.ResultColumn> columns;
     private final List<Value[]> rows;
@@ -311,12 +310,10 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public Time getTime(int columnIndex, Calendar cal) throws SQLException {
-        Time stored = getTime(columnIndex);
-        if (stored == null || cal == null) {
-            return stored;
+        if (cal == null) {
+            return getTime(columnIndex);
         }
-        LocalDateTime onEpochDay = LocalDate.of(1970, 1, 1).atTime(stored.toLocalTime());
-        return new Time(atZone(onEpochDay, cal).toEpochMilli());
+        return convert(columnIndex, null, v -> new Time(atZone(LocalDate.EPOCH.atTime(v.asLocalTime()), cal).toEpochMilli()));
     }
 
     @Override
@@ -430,7 +427,32 @@ public final class SeonResultSet implements ResultSet {
             return (T) v.asTimestamp().toInstant().atOffset(ZoneOffset.UTC);
         }
         if (type == UUID.class) {
-            return (T) UUID.fromString(v.asString());
+            if (v.getType() != DataType.BINARY) {
+                return (T) UUID.fromString(v.asString());
+            }
+            ByteBuffer bytes = ByteBuffer.wrap(v.asBytes());
+            if (bytes.remaining() != 16) {
+                throw new SeonSqlException(SqlState.INVALID_CAST, "Cannot convert " + bytes.remaining() + " bytes to a UUID");
+            }
+            return (T) new UUID(bytes.getLong(), bytes.getLong());
+        }
+        if (type == LocalTime.class) {
+            return (T) v.asLocalTime();
+        }
+        if (type == Time.class) {
+            return (T) v.asTime();
+        }
+        if (type == OffsetTime.class) {
+            return (T) v.asLocalTime().atOffset(OffsetTime.now().getOffset());
+        }
+        if (type == byte[].class) {
+            return (T) ownBytes(v);
+        }
+        if (type == Blob.class) {
+            return (T) new SeonBlob(v.asBytes());
+        }
+        if (type == InputStream.class) {
+            return (T) new ByteArrayInputStream(v.asBytes());
         }
         Object raw = v.getRaw();
         if (type.isInstance(raw)) {
@@ -605,25 +627,12 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public byte[] getBytes(int columnIndex) throws SQLException {
-        Value v = getValue(columnIndex);
-        if (v.isNull()) {
-            return null;
-        }
-        String s = v.asString();
-        if (CANONICAL_UUID.matcher(s).matches()) {
-            UUID u = UUID.fromString(s);
-            return ByteBuffer.allocate(16).putLong(u.getMostSignificantBits()).putLong(u.getLeastSignificantBits()).array();
-        }
-        try {
-            byte[] decoded = Base64.getDecoder().decode(s);
-            // only the exact encoding setBytes writes; text such as "abc" also decodes but is not canonical
-            if (Base64.getEncoder().encodeToString(decoded).equals(s)) {
-                return decoded;
-            }
-        } catch (IllegalArgumentException notBase64) {
-            // plain text column: fall through to its UTF-8 bytes
-        }
-        return s.getBytes(StandardCharsets.UTF_8);
+        return convert(columnIndex, null, SeonResultSet::ownBytes);
+    }
+
+    /** @return bytes that the caller may change */
+    private static byte[] ownBytes(Value v) {
+        return v.getType() == DataType.BINARY ? (byte[]) v.getRaw() : v.asBytes();
     }
 
     @Override
@@ -633,12 +642,13 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public InputStream getAsciiStream(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        String text = getString(columnIndex);
+        return text == null ? null : new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8));
     }
 
     @Override
     public InputStream getAsciiStream(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return getAsciiStream(findColumn(columnLabel));
     }
 
     @Override
@@ -655,22 +665,23 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public InputStream getBinaryStream(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return convert(columnIndex, null, v -> new ByteArrayInputStream(v.asBytes()));
     }
 
     @Override
     public InputStream getBinaryStream(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return getBinaryStream(findColumn(columnLabel));
     }
 
     @Override
     public Reader getCharacterStream(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        String text = getString(columnIndex);
+        return text == null ? null : new StringReader(text);
     }
 
     @Override
     public Reader getCharacterStream(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return getCharacterStream(findColumn(columnLabel));
     }
 
     @Override
@@ -920,12 +931,12 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public Blob getBlob(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return convert(columnIndex, null, v -> new SeonBlob(v.asBytes()));
     }
 
     @Override
     public Clob getClob(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return getNClob(columnIndex);
     }
 
     @Override
@@ -940,12 +951,12 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public Blob getBlob(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return getBlob(findColumn(columnLabel));
     }
 
     @Override
     public Clob getClob(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return getClob(findColumn(columnLabel));
     }
 
     @Override
@@ -1045,12 +1056,13 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public NClob getNClob(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        String text = getString(columnIndex);
+        return text == null ? null : new SeonClob(text);
     }
 
     @Override
     public NClob getNClob(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return getNClob(findColumn(columnLabel));
     }
 
     @Override
@@ -1075,12 +1087,12 @@ public final class SeonResultSet implements ResultSet {
 
     @Override
     public Reader getNCharacterStream(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return getCharacterStream(columnIndex);
     }
 
     @Override
     public Reader getNCharacterStream(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        return getNCharacterStream(findColumn(columnLabel));
     }
 
     @Override

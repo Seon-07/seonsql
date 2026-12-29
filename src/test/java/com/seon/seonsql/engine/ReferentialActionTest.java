@@ -277,23 +277,20 @@ class ReferentialActionTest {
     }
 
     @Test
-    @DisplayName("CR4-2: a valid composite foreign key is refused with 0A000 after the CR3-4 target checks, and leaves nothing behind")
-    void compositeForeignKey() throws SQLException {
+    @DisplayName("CR4-2: a composite foreign key must target the columns of one key, and a refused one leaves nothing behind")
+    void compositeForeignKeyTarget() throws SQLException {
         st.execute("CREATE TABLE k (a INT, b INT, c INT, PRIMARY KEY (a, b), UNIQUE (b, c))");
-        assertUpdateState("0A000", "CREATE TABLE kc (id INT PRIMARY KEY, x INT, y INT, FOREIGN KEY (x, y) REFERENCES k (a, b) ON DELETE CASCADE)");
-        assertUpdateState("0A000", "CREATE TABLE kc2 (id INT PRIMARY KEY, x INT, y INT, FOREIGN KEY (x, y) REFERENCES k)");
         st.execute("CREATE TABLE kc3 (id INT PRIMARY KEY, x INT, y INT)");
-        assertUpdateState("0A000", "ALTER TABLE kc3 ADD FOREIGN KEY (x, y) REFERENCES k (c, b)");
-        assertUpdateState("0A000", "CREATE TABLE ks (a INT, b INT, pa INT, pb INT, PRIMARY KEY (a, b), FOREIGN KEY (pa, pb) REFERENCES ks (a, b))");
         assertUpdateState("42830", "CREATE TABLE bad (x INT, y INT, FOREIGN KEY (x, y) REFERENCES k (a, c))");
         assertUpdateState("42830", "CREATE TABLE bad (x INT, FOREIGN KEY (x) REFERENCES k (a, b))");
         assertUpdateState("42830", "CREATE TABLE bad (x INT, y INT, z INT, FOREIGN KEY (x, y, z) REFERENCES k)");
+        assertUpdateState("42830", "CREATE TABLE bad (x INT, y INT, FOREIGN KEY (x, x) REFERENCES k)");
+        assertUpdateState("42830", "CREATE TABLE bad (x INT, y INT, FOREIGN KEY (x, y) REFERENCES k (a, a))");
         assertUpdateState("42830", "ALTER TABLE kc3 ADD FOREIGN KEY (x, y) REFERENCES k (a, c)");
         assertUpdateState("42703", "CREATE TABLE bad (x INT, FOREIGN KEY (x, nope) REFERENCES k (a, b))");
         assertUpdateState("42703", "CREATE TABLE bad (x INT, y INT, FOREIGN KEY (x, y) REFERENCES k (a, nope))");
 
-        st.execute("CREATE TABLE kc (id INT PRIMARY KEY)");
-        st.execute("CREATE TABLE ks (a INT)");
+        st.execute("CREATE TABLE bad (id INT PRIMARY KEY)");
         st.executeUpdate("INSERT INTO k (a, b, c) VALUES (1, 1, 1), (2, 1, 2)");
         st.executeUpdate("INSERT INTO kc3 (id, x, y) VALUES (10, 1, 1), (11, 1, 99)");
         assertEquals(2, st.executeUpdate("DELETE FROM k"));

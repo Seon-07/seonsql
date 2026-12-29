@@ -124,7 +124,8 @@ public final class DatabaseRegistry {
     }
 
     /**
-     * Returns the shared instance; a poisoned file database is closed and reopened, which replays its WAL.
+     * Returns the shared instance; a poisoned file database is closed and reopened, which replays its WAL
+     * and keeps its temporary tables, as the application goes on using them.
      * @implNote a poisoned in-memory database is kept as is: reopening it would silently drop all data
      */
     public static SeonDatabase getOrOpen(String canonicalKey, Path basePath) {
@@ -146,6 +147,9 @@ public final class DatabaseRegistry {
             }
             SeonDatabase opened = new SeonDatabase(canonicalKey, basePath,
                     SeonDatabase.bufferPoolSize(Long.getLong("seonsql.cacheMb"), Runtime.getRuntime().maxMemory()));
+            if (existing != null && existing.isPoisoned()) {
+                opened.tempTables.takeOver(existing.tempTables, opened.getCatalog());
+            }
             if (gate != null) {
                 gate.newcomers = isConnecting ? new HashSet<>(Set.of(Thread.currentThread())) : null;
             }

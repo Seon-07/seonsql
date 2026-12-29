@@ -10,12 +10,11 @@ import com.seon.seonsql.type.DataType;
 import com.seon.seonsql.type.Value;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -36,6 +35,10 @@ public final class ExprEvaluator {
     private static final int MAX_MEMO_ENTRIES = 4096;
     /** Result rows all correlated memos of one statement may hold; larger results are recomputed instead. */
     static final long MAX_MEMO_ROWS = 100_000;
+    /** Fewer rows of an IN subquery are compared one by one. */
+    private static final int MIN_HASHED_ROWS = 8;
+    /** Hashing a row takes about as long as comparing it so many times. */
+    private static final int SEARCHES_BEFORE_HASH = 8;
     private static final int LIKE_ANY_ONE = -1;
     private static final int LIKE_ANY_MANY = -2;
 
@@ -44,14 +47,117 @@ public final class ExprEvaluator {
     private Aggregation.Group aggregatedGroup;
     /** COUNT(*) of the whole table when it was read without the rows, else -1. */
     private int tableRowCount = -1;
+    private boolean isHeapOrdered;
 
     private record LikeKey(String pattern, Character escape, boolean caseInsensitive) {
     }
 
     /** Subquery state shared by every evaluator of one top-level statement. */
     static final class StatementCache {
-        private final IdentityHashMap<Statement.SelectStmt, QueryResult> uncorrelated = new IdentityHashMap<>();
+        static final long NO_LIMIT = Long.MAX_VALUE;
+        private final IdentityHashMap<Statement.SelectStmt, QueryResult> uncorrelated;
+        /** Null until the statement has a derived table. */
+        private IdentityHashMap<Statement.QuerySource, DerivedTable> derivedTables;
+        /** Null until the statement searches a large result of an uncorrelated IN subquery. */
+        private IdentityHashMap<Statement.SelectStmt, InSet> inSets;
         private long memoRows;
+        /** Memory that each list of rows may take when they go into a temporary table, else NO_LIMIT. */
+        private final long maxListBytes;
+
+        StatementCache() {
+            this(NO_LIMIT);
+        }
+
+        StatementCache(long maxListBytes) {
+            this(new IdentityHashMap<>(), maxListBytes);
+        }
+
+        private StatementCache(IdentityHashMap<Statement.SelectStmt, QueryResult> uncorrelated, long maxListBytes) {
+            this.uncorrelated = uncorrelated;
+            this.maxListBytes = maxListBytes;
+        }
+
+        DerivedTable derivedTable(Statement.QuerySource source) {
+            return derivedTables == null ? null : derivedTables.get(source);
+        }
+
+        void keep(Statement.QuerySource source, DerivedTable table) {
+            derivedTables = derivedTables == null ? new IdentityHashMap<>() : derivedTables;
+            derivedTables.put(source, table);
+        }
+
+        /**
+         * @param width number of columns IN compares
+         * @return the rows of sub by value, null while comparing them one by one is as good or the only right way
+         */
+        private InSet inSet(Statement.SelectStmt sub, List<Value[]> rows, int width) {
+            if (rows.size() < MIN_HASHED_ROWS) {
+                return null;
+            }
+            InSet set = inSets == null ? null : inSets.get(sub);
+            if (set == null) {
+                if (!uncorrelated.containsKey(sub)) {
+                    return null;
+                }
+                set = new InSet();
+                inSets = inSets == null ? new IdentityHashMap<>() : inSets;
+                inSets.put(sub, set);
+            }
+            if (++set.searches == SEARCHES_BEFORE_HASH) {
+                set.fill(rows, width);
+            }
+            return set.types == null ? null : set;
+        }
+    }
+
+    /** Rows of an uncorrelated IN subquery in a hash set, where equals finds just what compareTo finds. */
+    static final class InSet {
+        private int searches;
+        /** One of the kind that all values of a column have; null while there is no set. */
+        private DataType[] types;
+        private Set<Object> values;
+        private boolean hasNull;
+
+        private void fill(List<Value[]> rows, int width) {
+            DataType[] found = new DataType[width];
+            Set<Object> keys = new HashSet<>(rows.size() * 2);
+            for (Value[] row : rows) {
+                if (width == 1 && row[0].isNull()) {
+                    hasNull = true;
+                    continue;
+                }
+                for (int i = 0; i < width; i++) {
+                    found[i] = found[i] == null ? row[i].getType() : found[i];
+                    if (!isHashable(row[i], found[i])) {
+                        return;
+                    }
+                }
+                keys.add(width == 1 ? row[0] : Arrays.asList(row));
+            }
+            values = keys;
+            types = found;
+        }
+
+        /** @return false for NULL and for an infinite DOUBLE, which equals every DECIMAL too large for a DOUBLE */
+        static boolean isHashable(Value v, DataType type) {
+            return !v.isNull() && Value.sameFamily(v.getType(), type) && (v.getType() != DataType.DOUBLE || Double.isFinite(v.asDouble()));
+        }
+
+        /**
+         * @param wanted in which a text becomes the bytes it is equal to when the rows have BINARY values
+         * @return true when contains tells whether one of the rows is equal to wanted
+         */
+        private boolean covers(Value... wanted) {
+            for (int i = 0; i < wanted.length; i++) {
+                if (types[i] == DataType.BINARY) {
+                    wanted[i] = wanted[i].textAsBytes();
+                }
+                if (!isHashable(wanted[i], types[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
     /** Top-level evaluator; one instance per statement, so its subquery cache is statement-scoped. */
@@ -75,6 +181,69 @@ public final class ExprEvaluator {
 
     RowContext scope() {
         return scope;
+    }
+
+    StatementCache cache() {
+        return subqueryCache;
+    }
+
+    /** @return the limit for a list of rows that wide, null unless the statement fills a temporary table */
+    TempTables.Budget budget(int width) {
+        long maxBytes = subqueryCache.maxListBytes;
+        return maxBytes == StatementCache.NO_LIMIT ? null : new TempTables.Budget(maxBytes, width);
+    }
+
+    /** @return the limit for rows read from a table, null also when no column in columns holds text or bytes */
+    TempTables.Budget budget(RowContext.SchemaLayout layout, BitSet columns) {
+        if (subqueryCache.maxListBytes != StatementCache.NO_LIMIT) {
+            for (int i = columns.nextSetBit(0); i >= 0; i = columns.nextSetBit(i + 1)) {
+                DataType type = layout.getSlots().get(i).type();
+                if (type == DataType.VARCHAR || type == DataType.BINARY) {
+                    return budget(layout.size());
+                }
+            }
+        }
+        return null;
+    }
+
+    /** @return true when an index must not change the order the rows of a table come in */
+    boolean isHeapOrdered() {
+        return isHeapOrdered;
+    }
+
+    void setHeapOrdered(boolean isHeapOrdered) {
+        this.isHeapOrdered = isHeapOrdered;
+    }
+
+    /** @return null when a statement is only explained */
+    Transaction transaction() {
+        return tx;
+    }
+
+    QueryExecutor executor() {
+        return executor;
+    }
+
+    void lockForReading(String tableName) {
+        if (tx != null) {
+            executor.db.acquireStatementReadLock(tx, tableName);
+        }
+    }
+
+    /** @return an evaluator for the subqueries of a row of layout, to look at their columns only */
+    ExprEvaluator within(RowContext.SchemaLayout layout) {
+        return new ExprEvaluator(executor, tx, params, new RowContext(layout, new Value[0], scope), subqueryCache);
+    }
+
+    /**
+     * Runs a SELECT behind FROM.
+     * @param boundary the scope it sees, null when there is no enclosing query
+     * @param hasJoinKey true when select has conditions of this run alone, so derived tables in it must not keep their rows
+     */
+    QueryResult runDerived(Statement.SelectStmt select, RowContext boundary, boolean isExistsOnly, boolean hasJoinKey) {
+        return executor.executeSelect(select, tx, params, boundary,
+                hasJoinKey ? new StatementCache(subqueryCache.uncorrelated, subqueryCache.maxListBytes) : subqueryCache,
+                isExistsOnly ? QueryExecutor.Wanted.ANY_ROW : QueryExecutor.Wanted.ALL_IN_HEAP_ORDER);
     }
 
     /** @return true when ref is not a column of row's own layout but resolves in an enclosing query */
@@ -102,7 +271,8 @@ public final class ExprEvaluator {
             return hit;
         }
         RowContext boundary = RowContext.boundary(outer);
-        QueryResult result = executor.executeSelect(sub, tx, params, boundary, subqueryCache, isExistsOnly);
+        QueryResult result = executor.executeSelect(sub, tx, params, boundary, subqueryCache,
+                isExistsOnly ? QueryExecutor.Wanted.ANY_ROW : QueryExecutor.Wanted.ALL);
         if (containsNextValue(sub)) {
             return result;
         }
@@ -131,6 +301,28 @@ public final class ExprEvaluator {
             subqueryCache.memoRows += rows;
         }
         return result;
+    }
+
+    /**
+     * Runs a subquery before a row of the table around it is read.
+     * @param layout of that table
+     * @return null when the result may differ between its rows, when running it does more than read, or when it fails
+     */
+    QueryResult runAhead(Statement.SelectStmt sub, RowContext.SchemaLayout layout) {
+        if (correlatedMemos.containsKey(sub) || QueryExecutor.needsWriter(sub) || containsNextValue(sub)) {
+            return null;
+        }
+        if (!subqueryCache.uncorrelated.containsKey(sub)) {
+            Value[] anyRow = new Value[layout.size()];
+            Arrays.fill(anyRow, Value.NULL);
+            try {
+                runSubquery(sub, new RowContext(layout, anyRow, scope), false);
+            } catch (RuntimeException e) {
+                // fails again when a row is read, if there is one
+                return null;
+            }
+        }
+        return subqueryCache.uncorrelated.get(sub);
     }
 
     /**
@@ -228,28 +420,7 @@ public final class ExprEvaluator {
             return Value.ofBoolean(inList.negated());
         }
         if (expr instanceof Expr.InSubquery inSub) {
-            Value left = eval(inSub.expr(), row);
-            QueryResult subResult = runSubquery(inSub.subquery(), row, false);
-            // x IN (empty set) is FALSE even for a NULL x
-            if (subResult.getRows().isEmpty()) {
-                return Value.ofBoolean(inSub.negated());
-            }
-            if (left.isNull()) {
-                return Value.NULL;
-            }
-            boolean hasNull = false;
-            for (Value[] subRow : subResult.getRows()) {
-                Value rv = subRow[0];
-                if (rv.isNull()) {
-                    hasNull = true;
-                } else if (left.compareTo(rv) == 0) {
-                    return Value.ofBoolean(!inSub.negated());
-                }
-            }
-            if (hasNull) {
-                return Value.NULL;
-            }
-            return Value.ofBoolean(inSub.negated());
+            return evalInSubquery(inSub, row);
         }
         if (expr instanceof Expr.ExistsSubquery ex) {
             QueryResult subResult = runSubquery(ex.subquery(), row, true);
@@ -290,25 +461,7 @@ public final class ExprEvaluator {
             return Value.ofBoolean(like.negated() ? !matched : matched);
         }
         if (expr instanceof Expr.CastExpr cast) {
-            Value v = Value.coerce(eval(cast.expr(), row), cast.targetType());
-            if (v.isNull()) {
-                return v;
-            }
-            if (cast.targetType() == DataType.VARCHAR && cast.length() > 0) {
-                String s = v.asString();
-                // CAST truncates silently, unlike store assignment
-                boolean tooLong = s.length() > cast.length() && s.codePointCount(0, s.length()) > cast.length();
-                return tooLong ? Value.ofVarchar(s.substring(0, s.offsetByCodePoints(0, cast.length()))) : v;
-            }
-            if (cast.targetType() == DataType.DECIMAL && cast.precision() > 0) {
-                BigDecimal scaled = v.asBigDecimal().setScale(cast.scale(), RoundingMode.HALF_UP);
-                if (scaled.precision() - scaled.scale() > cast.precision() - cast.scale()) {
-                    throw new SeonSqlException(SqlState.NUMERIC_OUT_OF_RANGE,
-                            "Value out of range for DECIMAL(" + cast.precision() + "," + cast.scale() + ")");
-                }
-                return Value.ofDecimal(scaled);
-            }
-            return v;
+            return fitted(Value.coerce(eval(cast.expr(), row), cast.targetType()), cast);
         }
         if (expr instanceof Expr.CaseExpr c) {
             if (c.operand() != null) {
@@ -328,13 +481,139 @@ public final class ExprEvaluator {
             }
             return c.elseExpr() != null ? eval(c.elseExpr(), row) : Value.NULL;
         }
+        if (expr instanceof Expr.BoundCall bound) {
+            return evalScalarCall(bound, row);
+        }
         if (expr instanceof Expr.FunctionCall fn) {
-            if (isAggregateFunction(fn.name())) {
-                return evalAggregateCall(fn);
+            if ("COALESCE".equals(fn.name()) && !fn.args().isEmpty()) {
+                for (Expr arg : fn.args()) {
+                    Value v = eval(arg, row);
+                    if (!v.isNull()) {
+                        return v;
+                    }
+                }
+                return Value.NULL;
             }
-            return evalScalarFunction(fn, row);
+            return fn.isAggregate() ? evalAggregateCall(fn, List.of()) : evalScalarCall(ScalarFunctions.bind(fn), row);
+        }
+        if (expr instanceof Expr.OrderedCall ordered) {
+            return evalAggregateCall(ordered.call(), ordered.orderBy());
+        }
+        if (expr instanceof Expr.Quantified q) {
+            return evalQuantified(q, row);
         }
         throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unsupported expression: " + expr);
+    }
+
+    /**
+     * Gives a converted value the length or scale of the CAST; what is too long is cut off, unlike in store assignment.
+     * @implNote not part of eval, because its loop gets slower the larger eval is
+     */
+    private static Value fitted(Value v, Expr.CastExpr cast) {
+        if (v.isNull()) {
+            return v;
+        }
+        if (cast.targetType() == DataType.VARCHAR && cast.length() > 0) {
+            String s = v.asString();
+            boolean tooLong = s.length() > cast.length() && s.codePointCount(0, s.length()) > cast.length();
+            return tooLong ? Value.ofVarchar(s.substring(0, s.offsetByCodePoints(0, cast.length()))) : v;
+        }
+        if (cast.targetType() == DataType.BINARY && cast.length() > 0) {
+            byte[] bytes = v.asBytes();
+            return bytes.length > cast.length() ? Value.ofOwnBytes(Arrays.copyOf(bytes, cast.length())) : v;
+        }
+        if (cast.targetType() == DataType.DECIMAL && cast.precision() > 0) {
+            BigDecimal scaled = Value.rounded(v.asBigDecimal(), cast.scale());
+            if (scaled.precision() - scaled.scale() > cast.precision() - cast.scale()) {
+                throw new SeonSqlException(SqlState.NUMERIC_OUT_OF_RANGE,
+                        "Value out of range for DECIMAL(" + cast.precision() + "," + cast.scale() + ")");
+            }
+            return Value.ofDecimal(scaled);
+        }
+        return cast.targetType() == DataType.TIME ? v.roundedTime(cast.scale()) : v;
+    }
+
+    /** @implNote not part of eval, because its loop gets slower the larger eval is */
+    private Value evalInSubquery(Expr.InSubquery inSub, RowContext row) {
+        if (inSub.expr() instanceof Expr.Row items) {
+            return evalRowInSubquery(items, inSub, row);
+        }
+        Value left = eval(inSub.expr(), row);
+        QueryResult subResult = runSubquery(inSub.subquery(), row, false);
+        // x IN (empty set) is FALSE even for a NULL x
+        if (subResult.getRows().isEmpty()) {
+            return Value.ofBoolean(inSub.negated());
+        }
+        if (left.isNull()) {
+            return Value.NULL;
+        }
+        InSet set = subqueryCache.inSet(inSub.subquery(), subResult.getRows(), 1);
+        Value[] wanted = set == null ? null : new Value[] {left};
+        if (set != null && set.covers(wanted)) {
+            boolean isFound = set.values.contains(wanted[0]);
+            return !isFound && set.hasNull ? Value.NULL : Value.ofBoolean(isFound != inSub.negated());
+        }
+        boolean hasNull = false;
+        for (Value[] subRow : subResult.getRows()) {
+            Value rv = subRow[0];
+            if (rv.isNull()) {
+                hasNull = true;
+            } else if (left.compareTo(rv) == 0) {
+                return Value.ofBoolean(!inSub.negated());
+            }
+        }
+        if (hasNull) {
+            return Value.NULL;
+        }
+        return Value.ofBoolean(inSub.negated());
+    }
+
+    private Value evalQuantified(Expr.Quantified q, RowContext row) {
+        Value left = eval(q.expr(), row);
+        boolean isUnknown = false;
+        for (Value[] subRow : runSubquery(q.subquery(), row, false).getRows()) {
+            Value v = applyBinaryOp(q.op(), left, subRow[0]);
+            if (v.isNull()) {
+                isUnknown = true;
+            } else if (v.asBoolean() != q.isAll()) {
+                return v;
+            }
+        }
+        return isUnknown ? Value.NULL : Value.ofBoolean(q.isAll());
+    }
+
+    private Value evalRowInSubquery(Expr.Row items, Expr.InSubquery in, RowContext row) {
+        Value[] wanted = new Value[items.items().size()];
+        for (int i = 0; i < wanted.length; i++) {
+            wanted[i] = eval(items.items().get(i), row);
+        }
+        QueryResult found = runSubquery(in.subquery(), row, false);
+        // the parser cannot count the columns of SELECT *
+        if (found.getColumns().size() != wanted.length) {
+            throw new SeonSqlException(SqlState.SYNTAX_ERROR,
+                    "Subquery returns " + found.getColumns().size() + " columns, not " + wanted.length);
+        }
+        InSet set = subqueryCache.inSet(in.subquery(), found.getRows(), wanted.length);
+        if (set != null && set.covers(wanted)) {
+            return Value.ofBoolean(set.values.contains(Arrays.asList(wanted)) != in.negated());
+        }
+        boolean isUnknown = false;
+        for (Value[] subRow : found.getRows()) {
+            boolean hasNull = false;
+            boolean isDifferent = false;
+            for (int i = 0; i < wanted.length && !isDifferent; i++) {
+                if (wanted[i].isNull() || subRow[i].isNull()) {
+                    hasNull = true;
+                } else {
+                    isDifferent = wanted[i].compareTo(subRow[i]) != 0;
+                }
+            }
+            if (!isDifferent && !hasNull) {
+                return Value.ofBoolean(!in.negated());
+            }
+            isUnknown |= !isDifferent;
+        }
+        return isUnknown ? Value.NULL : Value.ofBoolean(in.negated());
     }
 
     public boolean evalBoolean(Expr expr, RowContext row) {
@@ -361,7 +640,7 @@ public final class ExprEvaluator {
         }
     }
 
-    private Value evalAggregateCall(Expr.FunctionCall fn) {
+    private Value evalAggregateCall(Expr.FunctionCall fn, List<Statement.OrderByItem> orderBy) {
         Aggregation.Group group = aggregatedGroup;
         if (group == null) {
             throw new SeonSqlException(SqlState.GROUPING_ERROR, "Aggregate function " + fn.name() + " is not allowed here");
@@ -371,7 +650,7 @@ public final class ExprEvaluator {
         }
         aggregatedGroup = null;
         try {
-            return group.valueOf(fn);
+            return group.valueOf(fn, orderBy);
         } finally {
             aggregatedGroup = group;
         }
@@ -383,6 +662,9 @@ public final class ExprEvaluator {
             return;
         }
         visitor.accept(expr);
+        if (expr instanceof Expr.ColumnRef || expr instanceof Expr.BoundColumn || expr instanceof Expr.Literal) {
+            return;
+        }
         switch (expr) {
             case Expr.Binary b -> {
                 forEachNode(b.left(), visitor);
@@ -416,9 +698,40 @@ public final class ExprEvaluator {
                 }
                 forEachNode(c.elseExpr(), visitor);
             }
-            default -> {
+            case Expr.BoundCall b -> forEachNode(b.call(), visitor);
+            case Expr.OrderedCall o -> {
+                forEachNode(o.call(), visitor);
+                o.orderBy().forEach(item -> forEachNode(item.expr(), visitor));
+            }
+            // its call is no aggregate of the SELECT
+            case Expr.WindowCall w -> w.inputs().forEach(e -> forEachNode(e, visitor));
+            case Expr.Quantified q -> forEachNode(q.expr(), visitor);
+            case Expr.Row r -> r.items().forEach(item -> forEachNode(item, visitor));
+            case Expr.ExistsSubquery e -> {
+            }
+            case Expr.ScalarSubquery e -> {
+            }
+            case Expr.Parameter p -> {
+            }
+            case Expr.NextValueExpr n -> {
+            }
+            case Expr.DefaultExpr d -> {
+            }
+            case Expr.ColumnRef c -> {
+            }
+            case Expr.BoundColumn c -> {
+            }
+            case Expr.Literal l -> {
             }
         }
+    }
+
+    /** @return the subquery that expr itself runs, which forEachNode does not enter, or null */
+    static Statement.SelectStmt subqueryOf(Expr expr) {
+        return expr instanceof Expr.InSubquery in ? in.subquery()
+                : expr instanceof Expr.ExistsSubquery ex ? ex.subquery()
+                : expr instanceof Expr.ScalarSubquery sc ? sc.subquery()
+                : expr instanceof Expr.Quantified q ? q.subquery() : null;
     }
 
     /** @return the expressions of s that see its rows, null elements included; LIMIT and OFFSET do not */
@@ -439,20 +752,29 @@ public final class ExprEvaluator {
 
     /** @return true when s or any subquery nested in it calls NEXT VALUE FOR */
     static boolean containsNextValue(Statement.SelectStmt s) {
-        return containsNextValue(s.limit()) || containsNextValue(s.offset())
-                || rowExpressions(s).stream().anyMatch(ExprEvaluator::containsNextValue);
+        if (containsNextValue(s.limit()) || containsNextValue(s.offset())
+                || rowExpressions(s).stream().anyMatch(ExprEvaluator::containsNextValue)) {
+            return true;
+        }
+        return s.hasDerivedTable() && (callsNextValue(s.from().source())
+                || s.joins().stream().anyMatch(join -> callsNextValue(join.table().source())));
+    }
+
+    /** Same as containsNextValue for what a derived table reads; null is a table. */
+    static boolean callsNextValue(Statement.QuerySource source) {
+        return switch (source) {
+            case null -> false;
+            case Statement.SelectStmt s -> containsNextValue(s);
+            case Statement.SetOperation o -> o.inputs().stream().anyMatch(ExprEvaluator::callsNextValue);
+            case Statement.RowValues v -> v.rows().stream().anyMatch(row -> row.stream().anyMatch(ExprEvaluator::containsNextValue));
+        };
     }
 
     /** @return true when expr, which may be null, or any subquery nested in it calls NEXT VALUE FOR */
     static boolean containsNextValue(Expr expr) {
         boolean[] found = {false};
         forEachNode(expr, e -> {
-            Statement.SelectStmt nested = switch (e) {
-                case Expr.InSubquery in -> in.subquery();
-                case Expr.ExistsSubquery ex -> ex.subquery();
-                case Expr.ScalarSubquery sc -> sc.subquery();
-                default -> null;
-            };
+            Statement.SelectStmt nested = subqueryOf(e);
             if (e instanceof Expr.NextValueExpr || (nested != null && containsNextValue(nested))) {
                 found[0] = true;
             }
@@ -473,28 +795,12 @@ public final class ExprEvaluator {
     /** @throws SeonSqlException 0A000 when a CHECK uses a subquery, aggregate, parameter, DEFAULT or NEXT VALUE FOR */
     public static void validateCheckExpression(Expr expr) {
         forEachNode(expr, e -> {
-            boolean forbidden = switch (e) {
-                case Expr.InSubquery in -> true;
-                case Expr.ExistsSubquery ex -> true;
-                case Expr.ScalarSubquery sc -> true;
-                case Expr.Parameter p -> true;
-                case Expr.NextValueExpr n -> true;
-                case Expr.DefaultExpr d -> true;
-                case Expr.FunctionCall f -> isAggregateFunction(f.name());
-                default -> false;
-            };
+            boolean forbidden = subqueryOf(e) != null || e instanceof Expr.Parameter || e instanceof Expr.NextValueExpr
+                    || e instanceof Expr.DefaultExpr || (e instanceof Expr.FunctionCall f && f.isAggregate());
             if (forbidden) {
                 throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Not allowed in a CHECK constraint: " + e);
             }
         });
-    }
-
-    /** @param name in upper case, as in Expr.FunctionCall */
-    public static boolean isAggregateFunction(String name) {
-        return switch (name) {
-            case "COUNT", "SUM", "AVG", "MIN", "MAX" -> true;
-            default -> false;
-        };
     }
 
     public static boolean containsAggregate(Expr expr) {
@@ -502,11 +808,12 @@ public final class ExprEvaluator {
             return false;
         }
         if (expr instanceof Expr.FunctionCall fn) {
-            if (isAggregateFunction(fn.name())) {
+            if (fn.isAggregate()) {
                 return true;
             }
-            for (Expr arg : fn.args()) {
-                if (containsAggregate(arg)) {
+            // no iterator: runs for each SELECT CURRENT_TIMESTAMP
+            for (int i = 0; i < fn.args().size(); i++) {
+                if (containsAggregate(fn.args().get(i))) {
                     return true;
                 }
             }
@@ -550,7 +857,19 @@ public final class ExprEvaluator {
             }
             return false;
         }
-        return false;
+        if (expr instanceof Expr.BoundCall b) {
+            return containsAggregate(b.call());
+        }
+        if (expr instanceof Expr.Quantified q) {
+            return containsAggregate(q.expr());
+        }
+        if (expr instanceof Expr.Row r) {
+            return r.items().stream().anyMatch(ExprEvaluator::containsAggregate);
+        }
+        if (expr instanceof Expr.WindowCall w) {
+            return w.inputs().stream().anyMatch(ExprEvaluator::containsAggregate);
+        }
+        return expr instanceof Expr.OrderedCall;
     }
 
     StatementLimit limit() {
@@ -596,7 +915,7 @@ public final class ExprEvaluator {
             return Value.ofVarchar(left.asString() + right.asString());
         }
         if (left.isNull() || right.isNull()) {
-            return Value.NULL;
+            return op.startsWith("IS") ? compareWithNull(op, left, right) : Value.NULL;
         }
         return switch (op) {
             case "=" -> Value.ofBoolean(left.compareTo(right) == 0);
@@ -610,102 +929,30 @@ public final class ExprEvaluator {
             case "*" -> Value.multiply(left, right);
             case "/" -> Value.divide(left, right);
             case "%" -> Value.modulo(left, right);
-            default -> throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unknown operator: " + op);
+            default -> {
+                if (op.startsWith("IS")) {
+                    yield compareWithNull(op, left, right);
+                }
+                throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unknown operator: " + op);
+            }
         };
     }
 
-    private Value evalScalarFunction(Expr.FunctionCall fn, RowContext row) {
-        String name = fn.name();
-        if ("COALESCE".equals(name)) {
-            for (Expr arg : fn.args()) {
-                Value v = eval(arg, row);
-                if (!v.isNull()) {
-                    return v;
-                }
-            }
-            return Value.NULL;
-        }
-        Value[] values = new Value[fn.args().size()];
+    /** IS [NOT] DISTINCT FROM, where NULL equals NULL and nothing else. */
+    private static Value compareWithNull(String op, Value left, Value right) {
+        boolean isSame = left.isNull() || right.isNull() ? left.isNull() == right.isNull() : left.compareTo(right) == 0;
+        return Value.ofBoolean(isSame == "IS NOT DISTINCT FROM".equals(op));
+    }
+
+    private Value evalScalarCall(Expr.BoundCall bound, RowContext row) {
+        List<Expr> args = bound.call().args();
+        Value[] values = new Value[args.size()];
+        boolean hasNull = false;
         for (int i = 0; i < values.length; i++) {
-            values[i] = eval(fn.args().get(i), row);
+            values[i] = eval(args.get(i), row);
+            hasNull |= values[i].isNull();
         }
-        List<Value> args = Arrays.asList(values);
-        return switch (name) {
-            case "CURRENT_TIMESTAMP", "NOW" -> Value.ofTimestamp(LocalDateTime.now());
-            case "CURRENT_DATE" -> Value.ofDate(LocalDate.now());
-            case "LOWER" -> args.get(0).isNull() ? Value.NULL : Value.ofVarchar(args.get(0).asString().toLowerCase());
-            case "UPPER" -> args.get(0).isNull() ? Value.NULL : Value.ofVarchar(args.get(0).asString().toUpperCase());
-            case "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH" -> args.get(0).isNull() ? Value.NULL : Value.ofInt(args.get(0).asString().length());
-            case "TRIM" -> args.get(0).isNull() ? Value.NULL : Value.ofVarchar(args.get(0).asString().trim());
-            case "CONCAT" -> {
-                StringBuilder sb = new StringBuilder();
-                for (Value v : args) {
-                    if (!v.isNull()) {
-                        sb.append(v.asString());
-                    }
-                }
-                yield Value.ofVarchar(sb.toString());
-            }
-            case "SUBSTRING", "SUBSTR" -> {
-                if (args.stream().anyMatch(Value::isNull)) {
-                    yield Value.NULL;
-                }
-                String s = args.get(0).asString();
-                // standard window [start, start + len) clipped to [1, n]
-                long start = args.get(1).asLong();
-                long end = s.length() + 1L;
-                if (args.size() >= 3) {
-                    long len = args.get(2).asLong();
-                    if (len < 0) {
-                        throw new SeonSqlException(SqlState.SUBSTRING_ERROR, "Negative substring length: " + len);
-                    }
-                    end = Math.min(end, start > 0 && len > Long.MAX_VALUE - start ? Long.MAX_VALUE : start + len);
-                }
-                long from = Math.max(start, 1L);
-                if (end <= from) {
-                    yield Value.ofVarchar("");
-                }
-                yield Value.ofVarchar(s.substring((int) (from - 1), (int) (end - 1)));
-            }
-            case "ABS" -> {
-                Value v = args.get(0);
-                if (v.isNull()) {
-                    yield Value.NULL;
-                }
-                yield switch (v.getType()) {
-                    case INT, BIGINT -> Value.negate(v).compareTo(v) > 0 ? Value.negate(v) : v;
-                    case DOUBLE -> Value.ofDouble(Math.abs(v.asDouble()));
-                    case DECIMAL -> Value.ofDecimal(v.asBigDecimal().abs());
-                    default -> throw new SeonSqlException(SqlState.DATA_TYPE_MISMATCH, "ABS requires numeric argument");
-                };
-            }
-            case "NULLIF" -> {
-                Value a = args.get(0);
-                Value b = args.get(1);
-                if (!a.isNull() && !b.isNull() && a.compareTo(b) == 0) {
-                    yield Value.NULL;
-                }
-                yield a;
-            }
-            case "DATE_TRUNC", "TO_CHAR" -> {
-                if (args.size() != 2) {
-                    throw new SeonSqlException(SqlState.SYNTAX_ERROR, name + " takes 2 arguments, not " + args.size());
-                }
-                if (args.stream().anyMatch(Value::isNull)) {
-                    yield Value.NULL;
-                }
-                boolean isFormat = "TO_CHAR".equals(name);
-                Value date = args.get(isFormat ? 0 : 1);
-                if (date.getType().isNumeric()) {
-                    throw new SeonSqlException(SqlState.DATA_TYPE_MISMATCH, name + " needs a date or timestamp, not a number");
-                }
-                LocalDateTime at = date.asLocalDateTime();
-                yield isFormat ? Value.ofVarchar(DateFunctions.format(at, args.get(1).asString()))
-                        : Value.ofTimestamp(DateFunctions.truncate(args.get(0).asString(), at));
-            }
-            case "VERSION" -> Value.ofVarchar("SeonSQL 2.0.0");
-            default -> throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE, "Unknown function: " + name);
-        };
+        return hasNull && bound.isStrict() ? Value.NULL : bound.body().apply(values);
     }
 
     /**

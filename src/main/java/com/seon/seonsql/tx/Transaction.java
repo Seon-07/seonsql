@@ -4,10 +4,12 @@ import com.seon.seonsql.storage.RecordId;
 import com.seon.seonsql.tx.LockManager.LockHandle;
 
 import java.sql.Connection;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -16,6 +18,13 @@ import java.util.Set;
  * @implNote active/writer/failed are volatile because commit or rollback may come from another thread.
  */
 public final class Transaction {
+    /**
+     * A point the user can go back to: all changes and row locks from the marks on are later than it.
+     * @param id number by which the JDBC driver tells its savepoints apart, 0 for one set by SQL
+     */
+    public record UserSavepoint(String name, int id, int rowUndoMark, int rowLockMark, int tempUndoMark) {
+    }
+
     private static final long[] NO_ROW_LOCKS = {};
     private static final RowChanges NO_ROW_CHANGES = new RowChanges();
 
@@ -43,6 +52,10 @@ public final class Transaction {
     private int rowLockCount;
     /** Row locks from here on were added by the running statement. */
     private int stmtRowLockMark;
+    /** Oldest first, null until the first one is set. */
+    private List<UserSavepoint> userSavepoints;
+    /** Null until a statement uses a global temporary table. */
+    private TempRows tempRows;
     private Map<String, LockHandle> tableWriteLocks = Map.of();
     private Map<String, LockHandle> statementReadLocks = Map.of();
 
@@ -200,6 +213,49 @@ public final class Transaction {
         return stmtRowUndoMark;
     }
 
+    /** The marks stay right: a failed statement only takes back what it logged and locked itself. */
+    public void addUserSavepoint(String name, int id) {
+        if (userSavepoints == null) {
+            userSavepoints = new ArrayList<>();
+        }
+        userSavepoints.add(new UserSavepoint(name, id, rowUndoLog.size(), rowLockCount, tempRows == null ? 0 : tempRows.undoMark()));
+    }
+
+    /**
+     * @param id 0 for the latest savepoint of that name, else only the one with this number
+     * @return its position, or -1
+     */
+    public int findUserSavepoint(String name, int id) {
+        int at = userSavepoints == null ? -1 : userSavepoints.size() - 1;
+        while (at >= 0 && (id == 0 ? !userSavepoints.get(at).name().equalsIgnoreCase(name) : userSavepoints.get(at).id() != id)) {
+            at--;
+        }
+        return at;
+    }
+
+    public UserSavepoint getUserSavepoint(int position) {
+        return userSavepoints.get(position);
+    }
+
+    /** Forgets the savepoints from a position on; the changes made since then stay. */
+    public void dropUserSavepoints(int from) {
+        userSavepoints.subList(from, userSavepoints.size()).clear();
+    }
+
+    public boolean hasUserSavepoint() {
+        return userSavepoints != null && !userSavepoints.isEmpty();
+    }
+
+    /** @return null while the transaction has not used a global temporary table */
+    public TempRows getTempRows() {
+        return tempRows;
+    }
+
+    public TempRows openTempRows() {
+        tempRows = tempRows == null ? new TempRows() : tempRows;
+        return tempRows;
+    }
+
     public void addRowUndo(String tableName, RecordId rid, boolean isDelete) {
         if (rowUndoLog == NO_ROW_CHANGES) {
             rowUndoLog = new RowChanges();
@@ -250,12 +306,18 @@ public final class Transaction {
     }
 
     public long[] takeStatementAddedRowLocks() {
-        if (stmtRowLockMark == rowLockCount) {
+        return takeRowLocks(stmtRowLockMark);
+    }
+
+    /** @return the keys of the rows that were locked after the first mark ones */
+    public long[] takeRowLocks(int mark) {
+        if (mark == rowLockCount) {
             return NO_ROW_LOCKS;
         }
-        long[] added = Arrays.copyOfRange(rowLocks, stmtRowLockMark, rowLockCount);
-        Arrays.fill(rowLocks, stmtRowLockMark, rowLockCount, 0);
-        rowLockCount = stmtRowLockMark;
+        long[] added = Arrays.copyOfRange(rowLocks, mark, rowLockCount);
+        Arrays.fill(rowLocks, mark, rowLockCount, 0);
+        rowLockCount = mark;
+        stmtRowLockMark = Math.min(stmtRowLockMark, mark);
         return added;
     }
 

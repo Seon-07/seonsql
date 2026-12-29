@@ -65,28 +65,31 @@ spring:
 
 #### UUID 키와 `ddl-auto`
 
-자동 테스트는 Hibernate ORM 7.4.5.Final 로 돌립니다(`./gradlew hibernateTest`). SeonSQL 은 `uuid` 컬럼을 `VARCHAR` 로 저장하고 메타데이터에도 `VARCHAR` 로 알립니다. 그래서 UUID 필드가 있는 엔티티는 `ddl-auto` 에 따라 다음과 같이 동작합니다.
+자동 테스트는 Hibernate ORM 7.4.5.Final 로 돌립니다(`./gradlew hibernateTest`). UUID 필드가 있는 엔티티는 따로 설정할 것이 없습니다. SeonSQL 은 `uuid` 컬럼을 `VARCHAR` 와 같은 모양으로 저장하고, `DatabaseMetaData` 에 타입 이름을 `UUID` 로 알립니다.
 
-| `ddl-auto` | Hibernate 기본 UUID 매핑 | `preferred_uuid_jdbc_type: VARCHAR` |
-| :--- | :--- | :--- |
-| `create` | 동작 | 동작 |
-| `update` | 동작. 단, 기동할 때마다 UUID 컬럼마다 `ALTER COLUMN ... SET DATA TYPE uuid` 가 나감(값은 그대로) | 동작 |
-| `validate` | **기동 실패** (`found [varchar], but expecting [uuid]`) | 동작 |
+3.1.0 은 이 이름을 `VARCHAR` 로 알려서 `hibernate.type.preferred_uuid_jdbc_type: VARCHAR` 설정이 필요했습니다. 그 설정을 그대로 둔 앱도 계속 동작합니다. 컬럼을 어떻게 만들었는지에 따라 다음과 같이 됩니다(`create` 는 모두 동작).
 
-UUID 키를 쓰는 앱은 아래처럼 설정하세요. 저장되는 값의 형태가 같아서 이미 만든 DB 에도 그대로 켤 수 있습니다.
+| 컬럼 | 매핑 | `validate` | `update` |
+| :--- | :--- | :--- | :--- |
+| `uuid` 로 만든 컬럼 | 기본 | 동작 | 동작, DDL 없음 |
+| `uuid` 로 만든 컬럼 | `VARCHAR` 설정 | 동작 | 동작, DDL 없음 |
+| `VARCHAR(36)` (위 설정으로 만든 컬럼) | 기본 | **기동 실패** (`found [varchar], but expecting [uuid]`) | 동작, 첫 기동에만 `ALTER COLUMN ... SET DATA TYPE uuid` |
+| `VARCHAR(36)` | `VARCHAR` 설정 | 동작 | 동작, DDL 없음 |
+| 3.1.0 이 `uuid` 로 만든 컬럼 | 기본 | **기동 실패** | 동작, 첫 기동에만 `ALTER COLUMN ... SET DATA TYPE uuid` |
+| 3.1.0 이 `uuid` 로 만든 컬럼 | `VARCHAR` 설정 | 동작 | 동작, 첫 기동에만 `ALTER COLUMN ... SET DATA TYPE varchar(36)` |
 
-```yaml
-spring:
-  datasource:
-    driver-class-name: com.seon.seonsql.jdbc.SeonDriver
-    url: jdbc:seonsql:file:./data/appdb;mode=h2
-    password: ${SEONSQL_KEY}
-  jpa:
-    hibernate:
-      ddl-auto: update
-    properties:
-      hibernate.type.preferred_uuid_jdbc_type: VARCHAR
-```
+- 이 `ALTER` 는 카탈로그만 바꾸고 행을 다시 쓰지 않습니다. 설정을 지우려면 `update` 로 한 번 기동한 뒤 `validate` 로 돌아가면 됩니다.
+- `ResultSetMetaData` 는 `VARCHAR` 이고 `getObject` 는 `String` 을 줍니다. `UUID` 로 받으려면 `getObject(n, UUID.class)` 를 씁니다.
+- `uuid` 컬럼에 `@Column(columnDefinition = "varchar(36)")` 인 `UUID` 필드를 맞추면 기본 매핑에서는 `validate` 가 실패합니다. `columnDefinition` 을 지우거나 `uuid` 로 바꾸세요.
+
+#### `@Lob`, `CHAR` 컬럼과 `ddl-auto`
+
+`clob` 과 `char(n)` 컬럼도 `VARCHAR` 와 같은 모양으로 저장하고, `DatabaseMetaData` 에 타입 이름만 선언한 대로 알립니다. `@Lob String`, `Character`, `YesNoConverter` 필드가 `validate` 를 통과하고, 같은 컬럼에 평범한 `String` 필드를 맞춰도 통과합니다.
+
+- 3.1.0 이 만든 컬럼은 이름이 `VARCHAR` 라서 `@Lob` 과 `Character` 필드의 `validate` 가 전과 같이 실패합니다. `update` 로 한 번 기동하면 `ALTER` 가 한 번 나가고(행은 그대로) 그 뒤로 통과합니다.
+- 스크립트에서 `@Lob String` 컬럼은 `clob`, `Character` 컬럼은 `char(1)` 로 선언하세요. `text` 와 `enum(..)` 은 `VARCHAR` 로 알립니다(H2 2.3 에서도 `@Lob` 필드와 맞지 않습니다).
+- `@Enumerated(EnumType.STRING)` 에 `@Column(length = 20)` 처럼 길이를 주면 `update` 로 켤 때마다 `ALTER COLUMN ... SET DATA TYPE enum (...)` 이 나갑니다. Hibernate 는 길이를 비교하는데 `enum (...)` 선언에는 길이가 없습니다. 행은 바뀌지 않으며, `length` 를 지우면 나가지 않습니다.
+- `clob` 이나 `char(n)` 컬럼에 `@Lob` 이나 `Character` 필드를 `columnDefinition = "varchar(n)"` 으로 맞추면 `validate` 가 실패합니다(3.1.0 은 통과). `columnDefinition` 을 지우거나 컬럼 선언과 같게 쓰세요.
 
 ### 3. JDBC 직접 연결
 
@@ -231,6 +234,7 @@ spring:
 
 - 파일 DB 를 열면 `<DB 경로>.lock` 을 잡습니다. 다른 프로세스가 같은 DB 를 열면 `55006` 으로 거부합니다.
 - `.lock` 파일은 DB 를 닫아도 남습니다. **지우지 마세요.** 앱이 `kill -9` 로 죽어도 운영체제가 잠금을 풀어 주므로 지울 필요가 없고, 실행 중에 지우면 두 프로세스가 같은 DB 를 함께 열어 파일이 손상될 수 있습니다.
+- `<DB 경로>.restore` 파일은 스냅샷 복원이 끝나지 않았다는 표시입니다. **지우지 마세요.** DB 를 다시 열면 그 스냅샷으로 복원을 끝내고 스스로 지웁니다. 그 스냅샷 파일이 없거나 손상되었으면 파일을 바꾸지 않고 `55000` 으로 열기를 거부하며, 스냅샷 파일을 되돌려 놓으면 열립니다.
 - 잠금을 모르는 이전 버전 jar 는 막지 못합니다. `.db` 파일만 심볼릭 링크로 건 경우도 같은 DB 로 알아보지 못합니다.
 - 파일 잠금을 지원하지 않는 파일 시스템(일부 네트워크 드라이브, 컨테이너 볼륨)에서는 `HY000` 으로 열지 않습니다. 잠금을 끄는 옵션은 없으니 DB 를 로컬 디스크에 두세요.
 
@@ -249,7 +253,7 @@ spring:
       ddl-auto: validate   # 또는 none. create / update 는 스크립트와 함께 쓰지 않습니다
 ```
 
-UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 필요합니다.
+스크립트에서 UUID 컬럼은 `uuid` 로 선언하세요. `VARCHAR(36)` 으로 선언하면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 필요합니다.
 
 - **위치**: `classpath:경로`(스레드 컨텍스트 클래스로더에서 먼저, 없으면 드라이버 클래스로더에서 찾음), `file:경로`, 또는 접두어 없는 파일 경로. 파일은 UTF-8 로 읽습니다.
 - **판정**: DB 인스턴스를 열 때(또는 init 없이 이미 열린 DB 에 init 연결이 처음 올 때) 검사합니다. 같은 JVM 에서 같은 위치로 검사를 마친 DB 는 이후 연결에서 파일을 다시 읽지 않고, 다른 위치의 init 으로 연결하면 다시 검사합니다(내용이 다르면 `55000`). 같은 DB 의 init 연결끼리는 차례로 검사하고(앞 검사를 lock timeout 넘게 기다리면 `55P03`), 이미 통과한 위치의 연결과 init 이 없는 연결은 검사가 끝나기를 기다리지 않습니다.
@@ -271,33 +275,48 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 
 ## 지원 데이터 타입
 
-`INT`, `BIGINT`, `DOUBLE`, `DECIMAL`, `BOOLEAN`, `VARCHAR`/`TEXT`, `TIMESTAMP`, `DATE` (모든 컬럼 `NULL` 지원)
+`INT`, `BIGINT`, `DOUBLE`, `DECIMAL`, `BOOLEAN`, `VARCHAR`/`TEXT`, `TIMESTAMP`, `DATE`, `TIME`, `BINARY`/`VARBINARY`/`BLOB`, `UUID`, `CHAR`, `CLOB`, `ENUM` (모든 컬럼 `NULL` 지원)
 
+- `CHAR(n)`, `CLOB`, `ENUM(..)` 은 `VARCHAR` 로 저장합니다. `CHAR(n)` 의 모자란 자리를 공백으로 채우지 않고, `ENUM` 의 값 목록은 검사하지 않습니다.
 - `TIMESTAMP` 는 시간대가 없는 값입니다. 넣은 날짜와 시각이 어느 시간대의 JVM 에서 열어도 그대로 나옵니다.
 - `TIMESTAMP` 는 마이크로초까지 저장하고 그 아래는 반올림합니다. 조건에 쓴 값은 반올림하지 않으므로 `.123456789` 로 넣은 행은 `.123457` 로 찾아야 합니다. 1970년에서 약 29만 2천 년 넘게 떨어진 시각은 `22003` 입니다.
+- `TIME(n)` 은 소수 `n` 자리(0에서 6, 생략하면 0)로 반올림해 저장합니다. `LocalTime` 과 `java.sql.Time` 을 그대로 넣고 읽습니다. `OffsetTime` 은 JVM 시간대의 시각으로 바뀌고, `TIME WITH TIME ZONE` 컬럼은 `42000` 입니다. Hibernate 는 `LocalTime` 을 `time(0)` 으로 만드니 소수 초가 필요하면 `@Column(columnDefinition = "time(3)")` 을 씁니다(Hibernate 는 `LocalTime` 을 밀리초까지만 넘깁니다).
+- `BINARY(n)`, `VARBINARY(n)`, `BLOB` 은 바이트를 그대로 저장하고 `n` 은 최대 바이트 수입니다. H2 와 달리 `BINARY(n)` 의 모자란 자리를 0으로 채우지 않습니다. 문자열로 읽으면 16바이트는 UUID, 그 밖은 Base64 입니다. UUID 문자열을 넣으면 대문자든 소문자든 16바이트가 되고(읽으면 소문자) 다른 문자열은 UTF-8 바이트가 됩니다. 조건, 조인, 외래 키에서 문자열과 비교하면 읽은 모양(UUID 는 대소문자 구분 없이, Base64 는 글자 그대로)끼리 비교하므로, `'abc'` 로 넣은 값은 `b = 'abc'` 가 아니라 `b = X'616263'` 나 `setBytes` 로 찾아야 합니다.
+- 3.1.0 은 `byte[]` 컬럼을 `VARCHAR` 로 만들었습니다. 그 DB 도 그대로 읽고 쓰며, Hibernate `ddl-auto=update` 로 열면 `BINARY` 컬럼으로 바뀌고 값은 같은 바이트로 옮겨집니다.
 
 ## 지원 SQL 기능
 
 - **DDL**: `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE / DROP INDEX`, `CREATE / DROP SEQUENCE`, `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `FOREIGN KEY`, `IDENTITY` / `AUTO_INCREMENT`
-- **DML**: `INSERT`, `SELECT`, `UPDATE`, `DELETE`, 배치 실행, `getGeneratedKeys`
-- **쿼리**: `WHERE` 복합 조건(`AND`/`OR`/`NOT`/`IN`/`BETWEEN`/`LIKE`/`IS NULL`), `INNER`/`LEFT`/`RIGHT`/`CROSS JOIN`, `GROUP BY`, `HAVING`, 집계(`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`), `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`/`FETCH FIRST`
+- **DML**: `INSERT`(`VALUES`, `SELECT`), `SELECT`, `UPDATE`, `DELETE`, `MERGE`, 배치 실행, `getGeneratedKeys`
+- **MERGE**: `MERGE INTO t USING 원본 ON 조건 WHEN [NOT] MATCHED [AND 조건] THEN UPDATE | DELETE | INSERT`. 원본은 테이블, 서브쿼리, `VALUES`. `WHEN` 은 앞에서부터 처음 맞는 하나만 적용하고, 원본 행 둘이 대상 행 하나에 맞으면 `21000`. 같은 새 키를 두 트랜잭션이 함께 넣으면 뒤쪽이 기다렸다가 `23505` 를 받음 (H2 와 같음)
+- **`_rowid_`**: 행의 자리를 나타내는 `BIGINT`. 이름을 적은 문장에서만 읽고 `*` 와 메타데이터에는 없음. `UPDATE` 가 행을 옮기므로 한 문장 안에서만 쓸 수 있음
+- **쿼리**: `WHERE` 복합 조건(`AND`/`OR`/`NOT`/`IN`/`BETWEEN`/`LIKE`/`IS NULL`/`IS DISTINCT FROM`), `INNER`/`LEFT`/`RIGHT`/`CROSS JOIN`, `GROUP BY`, `HAVING`, 집계(`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`LISTAGG`/`STDDEV`/`VARIANCE`/`EVERY`/`ANY` 와 `FILTER (WHERE ...)`), `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`/`FETCH FIRST`
 - **SELECT 별칭**: `GROUP BY` 와 `ORDER BY` 에 쓸 수 있습니다. 같은 이름의 컬럼이 있으면 PostgreSQL 처럼 `GROUP BY` 는 컬럼을, `ORDER BY` 는 별칭을 고릅니다
+- **행 값**: `(a, b) = (1, 2)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT ...)`. 크기 비교는 앞 컬럼부터 합니다. 행 값 안에 행 값 비교를 여러 겹 넣어 식이 너무 커지면 `54001`
+- **문자 함수**: `TRIM`(`LEADING`/`TRAILING`/`BOTH`), `LTRIM`, `RTRIM`, `LOWER`, `UPPER`, `CONCAT`, `CONCAT_WS`, `SUBSTRING`, `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `SPACE`, `REPLACE`, `INSERT`, `OVERLAY`, `LOCATE`, `POSITION`, `ASCII`, `CHAR`, `LENGTH`, `OCTET_LENGTH`, `BIT_LENGTH`. 결과가 1,677만 자를 넘는 채우기, 반복, `REPLACE` 는 `54000`
+- **숫자 함수**: `ABS`, `ROUND`, `FLOOR`, `CEILING`, `TRUNC`, `SIGN`, `MOD`, `POWER`, `SQRT`, `EXP`, `LN`, `LOG`, `LOG10`, 삼각 함수, `BITAND`, `BITOR`, `BITXOR`, `GREATEST`, `LEAST`(인자 중 하나라도 `NULL` 이면 `NULL`). `ROUND` 와 `TRUNC` 의 자리 수가 -2000 ~ 2000 을 벗어나면 `22003`
+- **날짜 계산**: `EXTRACT(필드 FROM 시각)`, `YEAR` 같은 함수형, `DATEADD`, `DATEDIFF`(지난 시간이 아니라 넘어간 경계의 수), `FORMATDATETIME(시각, 자바 형식)`, `DATE '2026-03-01'`, `TIMESTAMP '2026-03-01 09:00:00'`, `TIME '09:00:00'`, `CURRENT_TIME`, `LOCALTIME`. `TIME` 에 시간을 더하면 자정을 넘어 돌고, 날짜 단위는 더할 수 없습니다
+- **바이트**: `X'0A0B'`. `LENGTH`, `OCTET_LENGTH`, `BIT_LENGTH` 는 바이트 기준
 - **날짜 함수**: `DATE_TRUNC(단위, 시각)` 의 단위는 `day`, `month`, `quarter`, `year`. `TO_CHAR(시각, 형식)` 의 형식은 `YYYY`, `MM`, `DD`, `Q`, `"큰따옴표 문자열"`, 글자가 아닌 문자. 그 밖의 단위와 형식은 `0A000`
-- **서브쿼리**: 상관 서브쿼리(`EXISTS`, `IN`, 스칼라)를 중첩 깊이 제한 없이 지원. 바깥 행을 참조하지 않는 서브쿼리는 문장당 1회만 실행
+- **서브쿼리**: 상관 서브쿼리(`EXISTS`, `IN`, `ANY`, `ALL`, 스칼라)를 중첩 깊이 제한 없이 지원. 바깥 행을 참조하지 않는 서브쿼리는 문장당 1회만 실행하고, `IN (SELECT ..)` 은 그 결과를 해시로 찾음. 결과가 테이블 행 수의 1/8 이하이고 비교하는 컬럼에 인덱스가 있으면 `SELECT`, `UPDATE`, `DELETE` 모두 그 행만 읽음
+- **집합 연산과 FROM 절 서브쿼리**: `UNION [ALL]`, `INTERSECT`, `EXCEPT`, `(SELECT ..) x(a, b)`, `(VALUES ..) x(a, b)`. 바깥 `WHERE` 와 조인 키를 안쪽 `SELECT` 로 옮겨 인덱스를 타므로 `TABLE_PER_CLASS` 상속의 한 건 조회와 연관 조회가 테이블 전체를 읽지 않음
+- **전역 임시 테이블**: `CREATE GLOBAL TEMPORARY TABLE`. Hibernate 가 `JOINED` 상속과 `@SecondaryTable` 의 벌크 수정, 삭제, 삽입에 씀. 정의는 메모리에만 있고 행은 트랜잭션마다 따로라 파일에 아무것도 쓰지 않으며, 동시에 도는 벌크 작업이 서로 기다리지 않음
+- **윈도 함수**: `함수(..) [FILTER (WHERE ..)] OVER ([PARTITION BY ..] [ORDER BY ..] [frame])`. `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE` 와 집계 함수. frame 은 `ROWS` 와, 거리를 적지 않은 `RANGE`. SELECT 목록과 `ORDER BY` 에만 쓸 수 있고, 다른 자리와 `GROUPS`, `EXCLUDE`, `RANGE n PRECEDING`, `SKIP LOCKED` 는 `0A000`. 조건에 맞는 행을 모두 메모리에 올려 계산하며 한도는 조인과 같음(`seonsql.maxJoinMb`)
 - **제약**: `CHECK`(23514), `FOREIGN KEY` + `ON DELETE / ON UPDATE` 의 `CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`, `NO ACTION`(문장 끝 검사)
-- **ALTER TABLE**: `ADD COLUMN`(DEFAULT 로 기존 행 채움), `DROP COLUMN`(행 재작성), `ALTER COLUMN ... SET DATA TYPE`(`VARCHAR` 길이 변경과 저장 형태가 같은 타입만), `ADD PRIMARY KEY`, `ADD CONSTRAINT ... UNIQUE / CHECK / FOREIGN KEY`, `DROP CONSTRAINT`
+- **ALTER TABLE**: `ADD COLUMN`(DEFAULT 로 기존 행 채움), `DROP COLUMN`(행 재작성), `ALTER COLUMN ... SET DATA TYPE`(길이 변경, `TIME` 자릿수 변경, `VARCHAR` 에서 `BINARY` 로, 저장 형태가 같은 타입), `ADD PRIMARY KEY`, `ADD CONSTRAINT ... UNIQUE / CHECK / FOREIGN KEY`, `DROP CONSTRAINT`. `VARCHAR` 를 `BINARY` 로 바꿀 때 `DEFAULT` 가 기존 행과 새 행에서 다른 바이트가 되면 `0A000`
 - **이름**: `테이블`, `PUBLIC.테이블`, `PUBLIC.PUBLIC.테이블` (스키마는 하나라서 앞부분은 무시)
-- **트랜잭션**: `BEGIN` / `COMMIT` / `ROLLBACK`, 문장 실패 시 그 문장만 원복하고 트랜잭션은 계속 사용 가능
+- **트랜잭션**: `BEGIN` / `COMMIT` / `ROLLBACK`, `SAVEPOINT x` / `ROLLBACK TO x` / `RELEASE x`, 문장 실패 시 그 문장만 원복하고 트랜잭션은 계속 사용 가능
 
 ### 인덱스를 쓰는 조회
 
 - **WHERE**: `AND` 로 이어진 `컬럼 = 값`, `IN`, 범위 조건에 인덱스를 씁니다. 여러 컬럼 인덱스는 앞 컬럼부터 `=` 로 맞추고 그다음 컬럼은 `IN` 이나 범위까지 씁니다. 유일 키 전체 일치를 먼저 쓰고, 쓸 수 있는 인덱스가 여럿이면 맞는 항목이 적은 것을 고릅니다. 모두 4,096개를 넘으면 `=` 로 맞은 컬럼 수로 고릅니다. `UPDATE` / `DELETE` 도 같지만, 유일 키 컬럼을 바꾸는 `UPDATE` 는 고치는 순서가 결과를 좌우하므로 더 좋은 인덱스를 고르지 않고, 쓸 수 있는 한 컬럼 인덱스 중 가장 먼저 정의된 것을 씁니다. 한 컬럼 인덱스가 없으면 여러 컬럼 인덱스로 찾아 저장된 순서대로 고칩니다.
+- **OR 와 복합 키 목록**: `(a = 1 AND b = 2) OR (a = 3 AND b = 4)`, `(a, b) IN ((1, 2), (3, 4))` 처럼 갈래마다 같은 인덱스를 쓸 수 있으면 갈래별로 찾아 합칩니다. Hibernate 가 복합 키 엔티티를 여러 개 읽을 때 보내는 모양입니다. 갈래 6개 이상이 나란히 같은 컬럼들을 상수와 비교하면 행마다 해시로 한 번만 확인해서, 목록이 길어도 걸리는 시간이 길이에 비례합니다. 맞는 항목이 전체의 1/4 을 넘거나(100개까지는 예외), 오류가 날 수 있는 조건이 섞이면 전부 읽습니다.
 - **ORDER BY + LIMIT**: 정렬 컬럼이 인덱스 앞부분과 같고(앞쪽 컬럼이 `=` 로 고정돼 있으면 그다음부터) 방향이 모두 같으면 인덱스 순서로 필요한 만큼만 읽습니다. `NULL` 은 `ASC` 에서 처음, `DESC` 에서 마지막입니다. `NULLS FIRST` / `NULLS LAST` 로 반대로 지정하면 그 컬럼에 `NULL` 이 하나도 없을 때만 인덱스 순서로 읽습니다. 정렬 값이 같은 행의 순서는 `LIMIT` / `OFFSET` 값이 달라져도 그대로입니다.
 - **COUNT(*)**: `WHERE` 가 없으면 행을 읽지 않고 인덱스 항목 수로 답합니다. 인덱스가 없는 테이블이거나, 아직 커밋되지 않았거나 열려 있는 트랜잭션 때문에 치우지 못한 변경이 그 테이블에 남아 있으면 전부 읽어 셉니다.
 - **MIN / MAX**: `WHERE` 가 없고 컬럼이 어떤 인덱스의 첫 컬럼이면 인덱스의 끝에서 읽습니다. `DECIMAL` / `DOUBLE` 컬럼은 전부 읽습니다.
 - `COUNT(*)`, `MIN`, `MAX` 는 한 조회에 함께 써도 위처럼 답합니다. `SUM` 같은 다른 집계나 집계 밖의 컬럼이 섞이거나, 조인, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `FOR UPDATE` 가 있으면 전부 읽습니다.
 - **LIMIT**: `ORDER BY` 가 없으면 `OFFSET + LIMIT` 건을 찾는 즉시 멈춥니다.
-- **조인**: `WHERE` 의 `AND` 조건은 필요한 테이블이 모이는 첫 단계에서 바로 적용합니다. `INNER` / `LEFT JOIN` 의 `ON a.x = b.y` 에서 `b.y` 로 시작하는 인덱스가 있고 앞쪽 행 수가 `b` 의 1/10 이하이면 `b` 를 인덱스로 읽습니다. `FROM a, b WHERE a.x = b.y` 도 `INNER JOIN` 과 같게 처리합니다. `RIGHT JOIN`, `FOR UPDATE`, `NEXT VALUE FOR` 가 있거나 오류가 날 수 있는 조건은 조인이 끝난 뒤에 적용합니다.
+- **조인**: `WHERE` 의 `AND` 조건은 필요한 테이블이 모이는 첫 단계에서 바로 적용합니다. `INNER` / `LEFT JOIN` 의 `ON a.x = b.y` 에서 `b.y` 로 시작하는 인덱스가 있고 앞쪽 행 수가 `b` 의 1/10 이하이면 `b` 를 인덱스로 읽습니다. `FROM a, b WHERE a.x = b.y` 도 `INNER JOIN` 과 같게 처리합니다. `a.x = b.y` 이고 `b.y = 5` 이거나 `b.y IN (..)` 이면 `a.x` 에도 같은 조건을 걸어 양쪽 모두 인덱스로 찾습니다. `RIGHT JOIN`, `FOR UPDATE`, `NEXT VALUE FOR` 가 있거나 오류가 날 수 있는 조건은 조인이 끝난 뒤에 적용합니다.
 - **조인 크기 한도**: 조인 하나의 결과가 최대 힙의 절반을 넘을 것 같으면 그 문장만 `53200` 으로 실패합니다. `-Dseonsql.maxJoinMb=<MB>` 로 바꿀 수 있습니다. 정렬과 `GROUP BY` 가 쓰는 메모리에는 한도가 없습니다.
 - **NULL**: `NULL` 이 든 행도 모든 인덱스에 들어 있습니다. 범위 조건은 `NULL` 행을 읽지 않고, `IS NULL` 은 인덱스로 찾지 않습니다(다른 조건으로 고른 행을 거를 때만 씁니다).
 - `FOR UPDATE`, `RIGHT JOIN` 이 있는 조인, `DISTINCT` 나 집계의 `LIMIT`, `NEXT VALUE FOR` 가 든 조회, 오류가 날 수 있는 식(산술, 서브쿼리, 형 변환 등)이 든 `LIMIT` 조회는 멈추지 않고 전부 읽습니다.
@@ -321,7 +340,8 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
   - `READ_UNCOMMITTED` 요청은 `READ_COMMITTED` 로 올려 적용하고, `SERIALIZABLE` / `NONE` 요청은 `SQLFeatureNotSupportedException`(`0A000`)입니다.
 - **시퀀스 & IDENTITY**: 시퀀스(`NEXT VALUE FOR`, `nextval`)와 IDENTITY 값은 롤백해도 되돌아가지 않으며(빈 번호가 생길 수 있고, 번호를 직접 넣은 `INSERT` 도 같습니다), 단독 `NEXT VALUE FOR` 도 WAL(`SEQUENCE_ADVANCE`)에 즉시 기록되어 비정상 종료 뒤에도 번호가 되감기지 않습니다.
 - **WAL Group Commit & MVCC GC**: 동시 커밋 트랜잭션들은 하나의 `fsync` 를 공유(Group Commit)하며, 어떤 활성 스냅샷도 참조하지 않는 과거 버전은 2단계 Epoch 기반 MVCC GC 가 안전하게 회수합니다. GC 는 커밋한 트랜잭션이 바꾼 자리만 보므로 테이블이 커져도 커밋이 느려지지 않습니다.
-- Savepoint 는 지원하지 않습니다. autocommit 상태의 배치는 항목마다 커밋되므로, 배치를 한꺼번에 반영하려면 트랜잭션 안에서 실행하세요.
+- **Savepoint**: `Connection.setSavepoint` 와 SQL 로 씁니다(Spring 의 `NESTED` 전파 포함, 원격 접속도 같음). 되돌리면 그 뒤의 변경과 행 락만 풀리고 트랜잭션은 계속 쓸 수 있습니다. 시퀀스와 IDENTITY 는 되돌아가지 않습니다. 같은 트랜잭션에서 DDL 을 실행한 뒤의 `ROLLBACK TO` 는 `0A000` 이며 전체 롤백은 됩니다. 없거나 끝난 savepoint 는 `3B001` 입니다.
+- autocommit 상태의 배치는 항목마다 커밋되므로, 배치를 한꺼번에 반영하려면 트랜잭션 안에서 실행하세요.
 
 ## 데이터 검사 규칙
 
@@ -329,7 +349,7 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 - `VARCHAR(n)` 초과는 `22001`, `DECIMAL(p,s)` 는 scale 로 반올림하고 정밀도를 넘으면 `22003` 입니다.
 - `ResultSet.getInt / getLong / getShort / getByte` 는 소수를 0 방향으로 버리고, 범위를 넘으면 `22003` 입니다.
 - `NULL` 비교와 `BETWEEN`, `NOT IN` 은 SQL 표준 3값 논리를 따릅니다.
-- 외래키는 부모의 `PRIMARY KEY` 또는 `UNIQUE` 컬럼만 가리킬 수 있습니다(아니면 `42830`). 외래키가 쓰는 UNIQUE 제약이나 인덱스는 지울 수 없습니다(`2BP01`).
+- 외래키는 부모의 `PRIMARY KEY` 또는 `UNIQUE` 컬럼만 가리킬 수 있습니다(아니면 `42830`). 여러 컬럼 외래키는 그 키의 컬럼을 모두 가리켜야 하며 순서는 달라도 됩니다. 컬럼 하나라도 `NULL` 이면 검사하지 않습니다(`MATCH SIMPLE`). 자식 컬럼의 인덱스는 자동으로 만들지 않으므로, 부모를 자주 지우거나 키를 바꾸면 직접 만드세요. 외래키가 쓰는 UNIQUE 제약이나 인덱스는 지울 수 없습니다(`2BP01`).
 - `CREATE TABLE` 안의 `CONSTRAINT 이름 UNIQUE (...)` 이름은 보존되어 그 이름으로 `DROP CONSTRAINT` 할 수 있습니다. 없는 제약 이름을 지우면 `42704`(`IF EXISTS` 는 무시)이며, 내부 이름(`__pk`, 컬럼 UNIQUE 의 `__uq_<컬럼>`)은 제약 이름으로 보지 않습니다. 자기 참조 외래키는 INSERT, UPDATE 모두 문장 끝에 검사합니다.
 - `ALTER COLUMN ... SET DATA TYPE VARCHAR(n)` 은 기존 값이 `n` 을 넘으면 `22001` 로 거부하고 아무것도 바꾸지 않습니다.
 - 지원하지 않는 `ALTER` 형태(다른 저장 타입으로 변경, `SET NOT NULL`, `RENAME` 등)는 성공한 척하지 않고 `0A000` 을 냅니다.
@@ -340,15 +360,18 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 - `Statement.setQueryTimeout(초)` 를 넘기거나 다른 스레드에서 `cancel()` 을 부르면 그 문장만 원복되고 `SQLTimeoutException`(SQLState `57014`)이 납니다. 트랜잭션은 열린 채 남아 계속 쓸 수 있습니다. 배치는 전체가 시간 제한 하나를 함께 씁니다. 커밋을 시작한 뒤와, 인덱스 생성처럼 이미 시작한 DDL 작업은 멈추지 않습니다.
 - `executeQuery` 에 결과가 없는 DML 을 넘기면 실행하지 않고 `07000` 을 냅니다(`SET` / `SHOW` 는 빈 결과). 배치가 실패하면 `BatchUpdateException`(성공한 항목 수 포함)을 내고 배치를 비웁니다.
 - `Connection.close()` 는 열린 `Statement` / `ResultSet` 을 함께 닫습니다. 파일 DB와 메모리 DB 모두 마지막 연결이 닫혀도 JVM 이 끝날 때까지 열린 채 유지되며, 파일 DB는 JVM 종료 시 체크포인트 후 닫힙니다.
-- `setBytes` / `setObject(byte[])` 는 16바이트 배열이면 이전 버전과 같이 UUID 문자열로, 그 외 길이는 Base64 문자열로 저장합니다. `getBytes` 는 표준 UUID 문자열(8-4-4-4-12 16진수)이면 16바이트로, Base64 로 다시 인코딩했을 때 저장값과 정확히 같으면 디코드하고, 아니면 문자열의 UTF-8 바이트를 줍니다. 전용 바이너리 타입은 없습니다.
+- `BINARY` / `VARBINARY` / `BLOB` 컬럼은 `setBytes` 로 받은 바이트를 그대로 저장하고 돌려줍니다. `VARCHAR` 컬럼에 넣는 `setBytes` / `setObject(byte[])` 는 16바이트 배열이면 이전 버전과 같이 UUID 문자열로, 그 외 길이는 Base64 문자열로 저장합니다. `getBytes` 는 표준 UUID 문자열(8-4-4-4-12 16진수)이면 16바이트로, Base64 로 다시 인코딩했을 때 저장값과 정확히 같으면 디코드하고, 아니면 문자열의 UTF-8 바이트를 줍니다.
+- `Clob` / `NClob` / `Blob` 과 문자, 바이트 스트림은 `setString` / `setBytes` 와 같은 모양으로 저장하고, 값 전체를 메모리에 둡니다. 읽은 LOB 을 고쳐도 행은 바뀌지 않으며, 다시 바인딩해 `UPDATE` 해야 합니다. `getAsciiStream` / `setAsciiStream` 은 UTF-8 을 씁니다.
+- `getErrorCode()` 는 `23502`, `23503`, `23505`, `23513`(CHECK), `40001`(교착과 직렬화 실패), `50200`(락 대기 초과), `57014`(취소와 시간 초과)이고 나머지는 0 입니다. Hibernate 의 H2Dialect 가 이 번호로 예외를 나누고, 오류 메시지에서 제약 이름을 찾아 `ConstraintViolationException.getConstraintName()` 으로 줍니다(`NOT NULL` 위반은 컬럼 이름).
 - `setObject` 는 알 수 없는 타입을 `toString()` 으로 저장하고, 문자열로 의미가 없는 타입(배열, 컬렉션, 맵, 스트림, LOB 등)만 `22018` 입니다. `Calendar` 를 받는 날짜/시간 메서드는 그 시간대를 반영합니다.
-- `DatabaseMetaData` 는 커밋된 스키마를 락 없이 보여 줍니다. 다른 연결의 커밋하지 않은 DDL 은 보이지 않고, 자기 트랜잭션에서 실행한 DDL 은 커밋 전에도 보입니다.
+- `DatabaseMetaData` 는 커밋된 스키마를 락 없이 보여 줍니다. 다른 연결의 커밋하지 않은 DDL 은 보이지 않고, 자기 트랜잭션에서 실행한 DDL 은 커밋 전에도 보입니다. 테이블과 컬럼 이름은 선언한 대소문자와 상관없이 소문자로 알립니다(`storesLowerCaseIdentifiers` 가 `true`). `@Table(name = "Member")` 처럼 대문자가 든 이름도 `ddl-auto=update` 와 `validate` 에서 그대로 찾습니다.
 - `isValid()` 는 DB 가 손상 의심 상태면 `false` 를 돌려주어 커넥션 풀이 연결을 버리고 새로 열게 합니다.
 
 ## 읽기 캐시
 
 - DB 마다 데이터 페이지를 메모리에 캐시합니다. 기본 상한은 64 MB 이고, JVM 최대 힙(`-Xmx`)의 1/8 을 넘지 않습니다.
 - `-Dseonsql.cacheMb=<MB>` 로 상한을 바꿉니다. DB 를 열 때 한 번 읽으며, 0 이하의 값은 1 MB 로, 최대 힙보다 큰 값은 최대 힙 크기로 바꿔 적용합니다.
+- 같은 SQL 은 한 번만 분석하고 결과를 DB 마다 보관해 모든 연결이 함께 씁니다. `?` 가 있거나 값을 직접 적지 않은 조회와 DML 만 보관하며, SQL 글자 수의 합이 131,072자를 넘으면 비우고 다시 채웁니다(보통 1~2 MB 이하).
 - 메모리는 페이지를 읽을 때 4 KB 씩 잡으므로, 데이터가 상한보다 작으면 데이터 크기만큼만 씁니다. 데이터가 상한보다 크면 스캔과 넓은 범위 조회가 느려지니 힙에 여유가 있을 때 값을 올리세요.
 
 ## 장애 처리
@@ -360,12 +383,12 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 
 ## 알려진 제약
 
-- 파일 형식이 v4 로 바뀌었습니다. 이전 버전으로 만든 DB(`.db`, `.cat`, `.wal`)는 `0A000` 으로 거부하고 파일은 건드리지 않습니다. 이 버전이 만든 DB 도 이전 버전에서 열 수 없습니다. 원격 접속은 서버와 클라이언트가 같은 버전이어야 합니다.
+- 파일 형식이 v5 로 바뀌었습니다. 3.1.0 이 만든 v4 DB(`.db`, `.cat`, `.wal`)와 스냅샷은 그대로 열리고, 다음 저장 때 v5 로 바뀝니다. 그보다 이전 버전의 DB 는 `0A000` 으로 거부하고 파일은 건드리지 않습니다. 이 버전이 연 DB 는 이전 버전에서 열 수 없습니다. 원격 접속은 서버와 클라이언트가 같은 버전이어야 합니다.
 - 식, `WHERE`, `GROUP BY`, `ORDER BY` 안의 잘못된 컬럼이나 함수는 행을 계산할 때 오류가 납니다. 대상 행이 없으면 오류 없이 빈 결과가 나오므로, 쿼리는 데이터가 있는 상태에서 확인하세요.
-- FROM 절 서브쿼리, `UNION`, CTE 를 지원하지 않습니다.
-- Hibernate 에서 중복 키는 `ConstraintViolationException`(SQLState `23505`)이지만 `getKind()` 는 `OTHER` 이고, 락 대기 초과(`55P03`)는 `GenericJDBCException` 으로 나옵니다. SQLState 로 구분하세요.
-- 복합 외래키(`FOREIGN KEY (a, b)`)는 `0A000` 으로 거부합니다.
-- 두 테이블이 서로를 `ON UPDATE CASCADE` 로 참조하면 `23503` 이 날 수 있습니다. 연쇄 동작의 자식 행 탐색은 인덱스를 쓰지 않습니다.
+- CTE(`WITH`), `LATERAL`, `INTERSECT ALL`, `EXCEPT ALL` 을 지원하지 않습니다.
+- FROM 절 서브쿼리에 거는 `FOR UPDATE` 는 원본이 하나이고, 안쪽이 `UNION ALL` 로 이은 단순 `SELECT` 이며, `WHERE` 를 모두 안쪽으로 옮길 수 있을 때만 됩니다. 조인, 개수 제한, 집계, `DISTINCT` 가 있으면 행을 잠그기 전에 `0A000` 으로 거부합니다.
+- 두 테이블이 서로를 `ON UPDATE CASCADE` 로 참조하면 `23503` 이 날 수 있습니다.
+- 전역 임시 테이블의 행은 커밋, 롤백, 연결 닫힘에서 사라지고 다른 연결에는 보이지 않습니다(H2 는 모든 연결이 행을 함께 쓰고 커밋 뒤에도 남깁니다). 자동 커밋 연결에서는 문장이 끝나면 비워집니다. 만들기와 지우기는 롤백으로 되돌아가지 않고, DB 를 닫았다 다시 열면 정의도 없습니다. 쓰기 오류로 사용 중지된 파일 DB 가 실행 중에 자동으로 다시 열릴 때는 정의가 남아, 떠 있는 애플리케이션의 벌크 문장이 계속 됩니다. `UNIQUE`, `CHECK`, 외래 키, `ALTER TABLE`, `CREATE INDEX` 는 `0A000` 입니다. 행의 메모리는 조인과 같은 한도(`seonsql.maxJoinMb`)로 막고, 넘으면 `53200` 입니다. 글자(한 자에 2바이트)와 바이트 값의 크기도 셉니다.
 - 다중 행을 돌려주는 스칼라 서브쿼리는 첫 행을 씁니다(`21000` 미발생). `UPDATE` / `DELETE` 안의 자기 참조 서브쿼리는 2단계 실행으로 문장 시작 스냅샷 기준으로 평가됩니다.
 - 오버플로 페이지 체인은 회수되지 않고, B+Tree 인덱스는 메모리에만 있어 열 때 다시 만듭니다.
 
@@ -379,7 +402,7 @@ UUID 필드가 있으면 `validate` 에 [UUID 설정](#uuid-키와-ddl-auto)이 
 | **Scan** | 필요한 컬럼만 페이지 바이트에서 바로 읽고, 집계는 행을 모으지 않고 누적. 페이지마다 숫자와 날짜의 가장 작은 값과 큰 값을 처음 읽을 때 메모리에 기억해 두고, 조건에 맞을 수 없는 페이지는 건너뜀 |
 | **Concurrency** | Out-of-place MVCC (`MvccVersionStore`, `Snapshot`), 행 단위 S/X 락 + Wait-For Graph 데드락 탐지 (`40P01`), 2단계 Epoch MVCC GC |
 | **Durability** | 앞 기록에 이어지는 CRC32 체크섬 논리/물리 WAL + WAL Group Commit (`fsync`) + 비정상 종료 시 4-Pass 자동 복구 |
-| **Catalog** | 임시 파일 `fsync` 후 원자적 교체 + 폴더 `fsync` (형식 v4) |
+| **Catalog** | 임시 파일 `fsync` 후 원자적 교체 + 폴더 `fsync` (형식 v5). 개수와 길이는 가변 길이 정수로, 참/거짓은 비트로, 키의 컬럼은 이름 대신 번호로 적음 |
 
 ## 초경량 설계 근거
 

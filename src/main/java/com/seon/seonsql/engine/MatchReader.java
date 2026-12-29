@@ -22,6 +22,7 @@ final class MatchReader {
     private final Expr where;
     private final ExprEvaluator evaluator;
     private final BitSet columns;
+    private final boolean hasRowId;
     /** Made for the first row, since it reads columns of enclosing queries; null before. */
     private FastFilter filter;
     /** Columns of a match that the filter has not read. */
@@ -38,7 +39,7 @@ final class MatchReader {
     /**
      * @param layout of this table only, which where is evaluated against
      * @param where as it was written, null for every row
-     * @param columns that values and row have, null for all; the others are errors there
+     * @param columns that values and row have besides _rowid_, null for all; the others are errors there
      */
     MatchReader(VisibleRows rows, TableMetadata meta, RowContext.SchemaLayout layout, Expr where, ExprEvaluator evaluator,
                 BitSet columns) {
@@ -48,6 +49,7 @@ final class MatchReader {
         this.where = where;
         this.evaluator = evaluator;
         this.columns = columns;
+        this.hasRowId = layout.endsWithRowId();
     }
 
     /** Goes before the first match of a page, which is not read when the filter knows that it has none. */
@@ -90,6 +92,7 @@ final class MatchReader {
 
     private void openFilter() {
         filter = new FastFilter(new ColumnBinder(layout, evaluator).bind(where), meta.getColumns(), layout, evaluator);
+        filter.readRowIdsFrom(rows);
         int pageCount = where == null ? 0 : meta.pageCount();
         if (pageCount >= MIN_PAGES) {
             filter.useBounds(rows.bounds(), pageCount);
@@ -115,6 +118,10 @@ final class MatchReader {
         }
         filter.fillBox(measuredPageId, ticket);
         measuredPageId = -1;
+    }
+
+    BitSet columns() {
+        return columns;
     }
 
     RecordId rid() {
@@ -150,10 +157,13 @@ final class MatchReader {
     /** @return an array the caller may keep but not change */
     Value[] values() {
         int width = meta.getColumns().size();
-        if (unread.length == width) {
+        if (unread.length == width && !hasRowId) {
             return rows.row().values();
         }
-        Value[] values = new Value[width];
+        Value[] values = new Value[hasRowId ? width + 1 : width];
+        if (hasRowId) {
+            values[width] = Value.ofBigInt(rid().asLong());
+        }
         for (int column : known) {
             values[column] = filter.valueOf(column);
         }
@@ -163,7 +173,7 @@ final class MatchReader {
 
     /** @return the current match, which stays as it is when the reader goes on */
     RowContext row() {
-        if (known.length + unread.length > 0) {
+        if (known.length + unread.length > 0 || hasRowId) {
             return new RowContext(layout, values(), evaluator.scope());
         }
         if (blank == null) {

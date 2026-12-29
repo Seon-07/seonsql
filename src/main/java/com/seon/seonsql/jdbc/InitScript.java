@@ -91,7 +91,7 @@ final class InitScript {
                 try {
                     if (SqlParser.parse(sql) instanceof TransactionStmt) {
                         throw new SeonSqlException(SqlState.UNSUPPORTED_FEATURE,
-                                "BEGIN, COMMIT and ROLLBACK are not allowed; the whole script runs in one transaction");
+                                "BEGIN, COMMIT, ROLLBACK and SAVEPOINT are not allowed; the whole script runs in one transaction");
                     }
                     st.execute(sql);
                 } catch (SQLException | SeonSqlException e) {

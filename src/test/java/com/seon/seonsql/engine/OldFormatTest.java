@@ -9,7 +9,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -38,7 +37,7 @@ class OldFormatTest {
     @CsvSource({
             "true, false, false", "true, true, true", "true, true, false", "false, true, true", "false, true, false"
     })
-    @DisplayName("a database of an older format is rejected before recovery or a checkpoint writes to its files")
+    @DisplayName("a database of an unknown format is rejected before recovery or a checkpoint writes to its files")
     void filesStayAsTheyAre(boolean isFileOld, boolean isLogged, boolean isCommitted) throws IOException {
         // given
         SeonDatabase db = new SeonDatabase("old", dir.resolve("db"), 64);
@@ -58,7 +57,7 @@ class OldFormatTest {
             }
         }
 
-        for (int version : isFileOld ? new int[]{1, 2, 3} : new int[]{CatalogManager.VERSION}) {
+        for (int version : isFileOld ? new int[]{1, 2, 3, 6} : new int[]{CatalogManager.VERSION}) {
             Files.write(catalogFile, ofVersion(current, version));
             List<byte[]> before = contents();
 
@@ -83,9 +82,9 @@ class OldFormatTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    @DisplayName("a WAL of the format before keeps the database from opening, and no file is changed")
-    void oldWalIsRejected(boolean hasHeader) throws IOException {
+    @CsvSource({"false, 3", "true, 3", "true, 6"})
+    @DisplayName("a WAL of an unknown format keeps the database from opening, and no file is changed")
+    void unknownWalIsRejected(boolean hasHeader, int version) throws IOException {
         // given
         SeonDatabase db = new SeonDatabase("old", dir.resolve("db"), 64);
         autocommit(db, "CREATE TABLE t (id INT PRIMARY KEY)");
@@ -102,7 +101,7 @@ class OldFormatTest {
             }
         }
         byte[] withHeader = Files.readAllBytes(dir.resolve("db.wal"));
-        Files.write(dir.resolve("db.wal"), hasHeader ? ofVersion(withHeader, 3) : withoutHeader);
+        Files.write(dir.resolve("db.wal"), hasHeader ? ofVersion(withHeader, version) : withoutHeader);
         List<byte[]> before = contents();
 
         // when

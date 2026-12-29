@@ -12,10 +12,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.function.Function;
 
-/** Message types, limits and field encodings of remote protocol v3. */
+/** Message types, limits and field encodings of remote protocol v4. */
 final class WireProtocol {
     static final int MAGIC = 0x53454F4E;
-    static final short VERSION = 3;
+    static final short VERSION = 4;
 
     static final int MAX_FRAME_BEFORE_AUTH = 4 * 1024;
     static final int MAX_FRAME = 16 * 1024 * 1024;

@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.Calendar;
 import java.util.GregorianCalendar;
 import java.util.Locale;
@@ -32,19 +33,44 @@ final class Temporal {
         int period = s.indexOf('.', secondColon + 1);
         int nanos = 0;
         if (period >= 0) {
-            int digits = length - period - 1;
-            if (digits < 1 || digits > 9 || !Character.isDigit(s.charAt(period + 1))) {
-                throw new IllegalArgumentException("Not a timestamp");
-            }
-            nanos = Integer.parseInt(s, period + 1, length, 10);
-            for (int i = digits; i < 9; i++) {
-                nanos *= 10;
-            }
+            nanos = parseNanos(s, period + 1);
         }
         int hour = Integer.parseInt(s, space + 1, firstColon, 10);
         int minute = Integer.parseInt(s, firstColon + 1, secondColon, 10);
         int second = Integer.parseInt(s, secondColon + 1, period < 0 ? length : period, 10);
         return date.atTime(0, 0, 0, nanos).plusSeconds(hour * 3600L + minute * 60L + second);
+    }
+
+    private static int parseNanos(String s, int from) {
+        int digits = s.length() - from;
+        if (digits < 1 || digits > 9 || !Character.isDigit(s.charAt(from))) {
+            throw new IllegalArgumentException("Not a fraction of a second");
+        }
+        int nanos = Integer.parseInt(s, from, s.length(), 10);
+        for (int i = digits; i < 9; i++) {
+            nanos *= 10;
+        }
+        return nanos;
+    }
+
+    /**
+     * Accepts HH:mm[:ss[.fraction]], also with one digit instead of two.
+     * @throws IllegalArgumentException for any other text, hour 24 and second 60 included
+     */
+    static LocalTime parseTime(String s) {
+        int period = s.indexOf('.');
+        String[] fields = (period < 0 ? s : s.substring(0, period)).split(":", -1);
+        if (fields.length != 3 && (fields.length != 2 || period >= 0)) {
+            throw new IllegalArgumentException("Not a time");
+        }
+        int[] numbers = new int[3];
+        for (int i = 0; i < fields.length; i++) {
+            boolean isNumber = fields[i].length() == 1 || fields[i].length() == 2;
+            if (!isNumber || !Character.isDigit(fields[i].charAt(0)) || (numbers[i] = Integer.parseInt(fields[i])) > (i == 0 ? 23 : 59)) {
+                throw new IllegalArgumentException("Not a time");
+            }
+        }
+        return LocalTime.of(numbers[0], numbers[1], numbers[2], period < 0 ? 0 : parseNanos(s, period + 1));
     }
 
     /**
@@ -105,6 +131,12 @@ final class Temporal {
             }
         }
         return new String(chars, 0, length, StandardCharsets.ISO_8859_1);
+    }
+
+    /** HH:mm:ss, and a fraction of 1 to 6 digits when it is not 0. */
+    static String text(LocalTime time) {
+        String timestamp = text(LocalDate.EPOCH.atTime(time));
+        return timestamp.substring(11, time.getNano() == 0 ? 19 : timestamp.length());
     }
 
     private static void put(byte[] chars, int start, int digits, int n, char next) {

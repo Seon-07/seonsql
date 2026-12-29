@@ -38,14 +38,22 @@ public final class QueryExplainer {
         if (parsed instanceof Statement.SelectStmt select) {
             explainSelect(db, select, out, steps, hints);
         } else if (parsed instanceof Statement.UpdateStmt upd) {
-            explainMutation(db, upd.tableName(), upd.where(), "UPDATE", out, steps, hints);
+            explainMutation(db, new Statement.TableRef(upd.tableName(), upd.alias(), upd.hasRowId()), upd.where(), "UPDATE", out, steps, hints);
         } else if (parsed instanceof Statement.DeleteStmt del) {
-            explainMutation(db, del.tableName(), del.where(), "DELETE", out, steps, hints);
+            explainMutation(db, new Statement.TableRef(del.tableName(), del.alias(), del.hasRowId()), del.where(), "DELETE", out, steps, hints);
         } else if (parsed instanceof Statement.InsertStmt ins) {
             out.put("accessType", "TABLE_INSERT");
             out.put("targetTable", ins.tableName());
             steps.add(step("INSERT", "Table Insert -> " + ins.tableName(), "OK",
                     "FreeSpaceHints 기반 O(1) 슬롯 탐색 후 행 저장 및 인덱스 갱신"));
+            if (ins.source() != null) {
+                explainSelect(db, ins.source(), new LinkedHashMap<>(), steps, hints);
+            }
+        } else if (parsed instanceof Statement.MergeStmt merge) {
+            out.put("accessType", "TABLE_MERGE");
+            out.put("targetTable", merge.tableName());
+            steps.add(step("MERGE", "Table Merge -> " + merge.tableName(), "INFO",
+                    "원본 행을 모두 읽고 ON 조건의 인덱스나 _rowid_ 로 대상 행을 찾아 WHEN 절 적용"));
         } else {
             out.put("accessType", "UTILITY");
             steps.add(step("COMMAND", out.get("statementType").toString(), "INFO", "DDL 또는 세션 명령"));
@@ -67,9 +75,22 @@ public final class QueryExplainer {
             List<Map<String, Object>> steps,
             List<String> hints
     ) {
+        if (stmt.hasWindow()) {
+            WindowSelect plan = new WindowSelect(stmt, new ExprEvaluator(new QueryExecutor(db), null, List.of(), null,
+                    new ExprEvaluator.StatementCache()));
+            explainSelect(db, plan.inner(), out, steps, hints);
+            steps.add(step("WINDOW", "Window Functions (" + plan.calls().size() + ")", "INFO",
+                    "조건에 맞는 행을 모두 읽은 뒤 PARTITION BY 로 나누고 ORDER BY 로 정렬해 계산. 창이 같은 함수는 한 번만 정렬"));
+            explainResult(stmt, false, false, steps);
+            return;
+        }
         if (stmt.from() == null) {
             out.put("accessType", "EXPRESSION_ONLY");
             steps.add(step("EVAL", "Constant Expression Evaluation", "OK", "테이블 스캔 없음"));
+            return;
+        }
+        if (stmt.hasDerivedTable()) {
+            explainDerivedSelect(db, stmt, out, steps, hints);
             return;
         }
         String tableName = stmt.from().tableName();
@@ -88,15 +109,18 @@ public final class QueryExplainer {
         out.put("totalColumns", baseMeta.getColumns().size());
 
         RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
-        layout.addTable(baseMeta.getTableName(), stmt.from().alias(), baseMeta.getColumns());
+        layout.addTable(baseMeta, stmt.from().alias(), stmt.from().hasRowId());
         RowContext.SchemaLayout joined = layout;
+        int[] ends = new int[stmt.joins().size() + 1];
         if (!stmt.joins().isEmpty()) {
             joined = new RowContext.SchemaLayout();
-            joined.addTable(baseMeta.getTableName(), stmt.from().alias(), baseMeta.getColumns());
-            for (Statement.JoinClause jc : stmt.joins()) {
-                TableMetadata jm = db.getCatalog().getTable(jc.table().tableName());
-                joined.addTable(jm.getTableName(), jc.table().alias(), jm.getColumns());
+            joined.addTable(baseMeta, stmt.from().alias(), stmt.from().hasRowId());
+            for (int i = 0; i < stmt.joins().size(); i++) {
+                Statement.TableRef right = stmt.joins().get(i).table();
+                ends[i] = joined.size();
+                joined.addTable(db.getCatalog().getTable(right.tableName()), right.alias(), right.hasRowId());
             }
+            ends[stmt.joins().size()] = joined.size();
         }
 
         BitSet colsRead = ColumnBinder.columnsRead(stmt.joins().isEmpty() ? stmt.withoutWhere() : stmt, joined);
@@ -124,7 +148,12 @@ public final class QueryExplainer {
             return;
         }
 
-        IndexPlanner.Conditions conditions = new IndexPlanner.Conditions(baseMeta, layout, stmt.where(), evaluator);
+        boolean isSplit = !stmt.joins().isEmpty() && QueryExecutor.isIndexUsable(stmt);
+        Expr[] whereByStep = isSplit ? QueryExecutor.splitWhereByJoin(stmt.where(), joined, ends, evaluator) : null;
+        Expr where = isSplit ? whereByStep[0] : stmt.where();
+        ImpliedConditions implied = isSplit ? new ImpliedConditions(stmt, whereByStep, joined, ends, evaluator) : null;
+        IndexPlanner.Conditions conditions = new IndexPlanner.Conditions(baseMeta, layout, where,
+                implied == null ? null : () -> implied.on(0), evaluator);
 
         // 2. Check ORDER BY + LIMIT Index-Ordered Early-Stop
         IndexPlanner.SortedScan sortedScan = null;
@@ -153,10 +182,10 @@ public final class QueryExplainer {
                     "방향: " + dir + " · LIMIT 건수 충족 시 즉시 조기 중단(Early-Stop), 별도 메모리 정렬 생략"));
         } else {
             // 3. Regular WHERE Index Scan
-            IndexPlanner.IndexScan indexScan = stmt.where() != null ? planner.plan(conditions, false) : null;
+            IndexPlanner.IndexScan indexScan = where != null || conditions.implied() != null ? planner.plan(conditions, false) : null;
             if (indexScan != null) {
                 IndexDefinition matchedDef = findIndexByTree(db, baseMeta, indexScan.tree());
-                String idxName = matchedDef != null ? matchedDef.getName() : "index";
+                String idxName = indexScan.rows() != null ? "_rowid_" : matchedDef != null ? matchedDef.getName() : "index";
                 String idxCols = matchedDef != null ? String.join(", ", matchedDef.getColumns()) : "";
                 int est = indexScan.countUpTo(4096);
                 String estStr = est > 4096 ? "4,096+ entries" : (est + " entries");
@@ -221,9 +250,16 @@ public final class QueryExplainer {
             }
         }
 
-        // 7. Aggregation
         if (hasAggregate) {
             out.put("streamingAggregation", stmt.joins().isEmpty());
+        }
+        explainResult(stmt, hasAggregate, sortedScan != null, steps);
+    }
+
+    /** Adds the steps behind WHERE: aggregation, sort and limit. */
+    private static void explainResult(Statement.SelectStmt stmt, boolean hasAggregate, boolean isIndexSorted, List<Map<String, Object>> steps) {
+        // 7. Aggregation
+        if (hasAggregate) {
             steps.add(step("AGGREGATE", stmt.groupBy().isEmpty() ? "Streaming Accumulator" : "Streaming GROUP BY Aggregation",
                     stmt.joins().isEmpty() ? "FAST" : "INFO",
                     stmt.joins().isEmpty()
@@ -232,25 +268,86 @@ public final class QueryExplainer {
         }
 
         // 8. Sort / Limit
-        if (hasOrderBy && sortedScan == null) {
+        if (!stmt.orderBy().isEmpty() && !isIndexSorted) {
             steps.add(step("SORT", "In-Memory Sort (" + stmt.orderBy().size() + " key)", "WARN",
                     "인덱스 정렬 순서를 재사용하지 못해 결과 행을 메모리에서 정렬"));
         }
-        if (hasLimit) {
+        if (stmt.limit() != null) {
             steps.add(step("LIMIT", "Limit / Offset Slice", "OK",
-                    sortedScan != null ? "인덱스 스캔 단계에서 조기 종료됨" : "필요 건수만큼 결과 슬라이스"));
+                    isIndexSorted ? "인덱스 스캔 단계에서 조기 종료됨" : "필요 건수만큼 결과 슬라이스"));
+        }
+    }
+
+    private static void explainDerivedSelect(
+            SeonDatabase db,
+            Statement.SelectStmt stmt,
+            Map<String, Object> out,
+            List<Map<String, Object>> steps,
+            List<String> hints
+    ) {
+        QueryExecutor executor = new QueryExecutor(db);
+        ExprEvaluator evaluator = new ExprEvaluator(executor, null, List.of(), null, new ExprEvaluator.StatementCache());
+        DerivedSelect plan = new DerivedSelect(stmt, executor, null, evaluator);
+        List<List<DerivedTable.Condition>> conditions = plan.conditions();
+        Expr[] whereByStep = plan.whereByStep();
+        out.put("accessType", "DERIVED_TABLE");
+        out.put("targetTable", stmt.from().tableName().isEmpty() ? "(derived)" : stmt.from().tableName());
+        for (int i = 0; i <= stmt.joins().size(); i++) {
+            Statement.TableRef ref = DerivedTable.FromItems.refOf(stmt, i);
+            DerivedTable derived = plan.from().derived()[i];
+            if (i > 0) {
+                steps.add(step("JOIN", stmt.joins().get(i - 1).joinType() + " JOIN " + (derived == null ? ref.tableName() : "(derived)"),
+                        "INFO", derived == null ? "ON 조건 인덱스 일치 시 Index Nested Loop 적용" : "왼쪽 행이 적으면 조인 키를 파생 테이블 안쪽 조건으로 전달"));
+            }
+            if (derived != null) {
+                explainSource(db, derived, conditions.get(i), evaluator, steps, hints);
+            } else if (i == 0) {
+                explainSelect(db, new Statement.SelectStmt(false, List.of(new Statement.SelectItem(null, null, true, null)), ref, List.of(),
+                        whereByStep == null ? null : whereByStep[0], List.of(), null, List.of(), null, null, false,
+                        Statement.LockWait.DEFAULT), new LinkedHashMap<>(), steps, hints);
+            }
+        }
+        explainResult(stmt, QueryExecutor.hasAggregate(stmt), false, steps);
+    }
+
+    private static void explainSource(
+            SeonDatabase db,
+            DerivedTable table,
+            List<DerivedTable.Condition> conditions,
+            ExprEvaluator evaluator,
+            List<Map<String, Object>> steps,
+            List<String> hints
+    ) {
+        switch (table.source()) {
+            case null -> steps.add(step("TEMPORARY", "Global Temporary Table", "OK", "트랜잭션이 메모리에 가진 행만 읽음"));
+            case Statement.SetOperation operation -> {
+                steps.add(step("SET_OPERATION", operation.operator().name().replace('_', ' ') + " of " + table.inputs().size() + " queries",
+                        "INFO", "안쪽으로 전달한 조건: " + conditions.size() + "개"));
+                table.inputs().forEach(input -> explainSource(db, input, table.conditionsFor(input, conditions), evaluator, steps, hints));
+            }
+            case Statement.RowValues values ->
+                    steps.add(step("VALUES", "VALUES of " + values.rows().size() + " rows", "OK", "테이블 스캔 없음"));
+            case Statement.SelectStmt select -> {
+                Statement.SelectStmt narrowed = table.narrowed(conditions, evaluator);
+                if (narrowed == null) {
+                    steps.add(step("SKIPPED", "Query without matching rows", "FAST", "전달한 조건이 항상 거짓이라 읽지 않음"));
+                } else {
+                    explainSelect(db, narrowed, new LinkedHashMap<>(), steps, hints);
+                }
+            }
         }
     }
 
     private static void explainMutation(
             SeonDatabase db,
-            String tableName,
+            Statement.TableRef target,
             Expr where,
             String kind,
             Map<String, Object> out,
             List<Map<String, Object>> steps,
             List<String> hints
     ) {
+        String tableName = target.tableName();
         out.put("targetTable", tableName);
         TableMetadata meta = db.getCatalog().getTable(tableName);
         out.put("tablePages", meta.pageCount());
@@ -263,13 +360,13 @@ public final class QueryExplainer {
             return;
         }
         RowContext.SchemaLayout layout = new RowContext.SchemaLayout();
-        layout.addTable(meta.getTableName(), null, meta.getColumns());
+        layout.addTable(meta, target.alias(), target.hasRowId());
         ExprEvaluator evaluator = new ExprEvaluator(new QueryExecutor(db), null, List.of(), null, new ExprEvaluator.StatementCache());
         IndexPlanner.Conditions conds = new IndexPlanner.Conditions(meta, layout, where, evaluator);
         IndexPlanner.IndexScan scan = new IndexPlanner(db).plan(conds, false);
         if (scan != null) {
             IndexDefinition def = findIndexByTree(db, meta, scan.tree());
-            String idxName = def != null ? def.getName() : "index";
+            String idxName = scan.rows() != null ? "_rowid_" : def != null ? def.getName() : "index";
             out.put("accessType", "INDEX_SCAN");
             out.put("indexName", idxName);
             steps.add(step("INDEX_SCAN", "B+Tree Index Lookup: " + idxName, "FAST",

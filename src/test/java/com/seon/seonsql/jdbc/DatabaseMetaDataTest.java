@@ -234,6 +234,36 @@ class DatabaseMetaDataTest {
     }
 
     @Test
+    @DisplayName("table and column names come in the lower case the driver promises, key names and queries as declared")
+    void nameCase() throws SQLException {
+        // given
+        st.execute("CREATE TABLE \"OrderGroup\" (\"groupNo\" INT PRIMARY KEY, Code INT)");
+        st.execute("CREATE TABLE OrderItem (itemNo INT PRIMARY KEY, groupNo INT, CONSTRAINT FK_Group FOREIGN KEY (groupNo) REFERENCES OrderGroup)");
+        st.execute("CREATE INDEX IX_Code ON OrderGroup (Code)");
+
+        // when / then
+        assertTrue(md.storesLowerCaseIdentifiers() && md.storesLowerCaseQuotedIdentifiers());
+        assertFalse(md.supportsMixedCaseIdentifiers() || md.supportsMixedCaseQuotedIdentifiers() || md.storesMixedCaseQuotedIdentifiers());
+        for (String table : List.of("ordergroup", "OrderGroup", "ORDERGROUP")) {
+            assertEquals(List.of("ordergroup"), rows(md.getTables(null, null, table, null), "TABLE_NAME"));
+            assertEquals(List.of("ordergroup|groupno", "ordergroup|code"), rows(md.getColumns(null, null, table, "%"), "TABLE_NAME", "COLUMN_NAME"));
+            assertEquals(List.of("ordergroup|groupno|PK_OrderGroup"), rows(md.getPrimaryKeys(null, null, table), "TABLE_NAME", "COLUMN_NAME", "PK_NAME"));
+            assertEquals(List.of("ordergroup|groupno|__pk", "ordergroup|code|IX_Code"),
+                    rows(md.getIndexInfo(null, null, table, false, true), "TABLE_NAME", "COLUMN_NAME", "INDEX_NAME"));
+            assertEquals(List.of("groupno"), rows(md.getBestRowIdentifier(null, null, table, DatabaseMetaData.bestRowSession, true), "COLUMN_NAME"));
+        }
+        String[] labels = {"PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_NAME", "FKCOLUMN_NAME", "FK_NAME"};
+        List<String> keys = List.of("ordergroup|groupno|orderitem|groupno|FK_Group");
+        assertEquals(keys, rows(md.getImportedKeys(null, null, "OrderItem"), labels));
+        assertEquals(keys, rows(md.getExportedKeys(null, null, "OrderGroup"), labels));
+        assertEquals(keys, rows(md.getCrossReference(null, null, "OrderGroup", null, null, "OrderItem"), labels));
+        try (ResultSet rs = st.executeQuery("SELECT * FROM OrderGroup")) {
+            assertEquals("groupNo", rs.getMetaData().getColumnName(1));
+            assertEquals("OrderGroup", rs.getMetaData().getTableName(1));
+        }
+    }
+
+    @Test
     @DisplayName("imported keys are separate one-column keys and PK_NAME is the index name of a referenced UNIQUE key")
     void importedKeys() throws SQLException {
         // given
@@ -248,6 +278,28 @@ class DatabaseMetaDataTest {
         assertEquals(List.of("FK_c_a|id|1|PK_p", "FK_c_b|code|1|__uq_code", "fk_ext|ext|1|uq_ext"), keys);
         assertEquals(List.of("PK_p"), rows(md.getPrimaryKeys(null, null, "p"), "PK_NAME"));
         assertTrue(rows(md.getIndexInfo(null, null, "p", true, false), "INDEX_NAME").containsAll(List.of("__uq_code", "uq_ext")));
+    }
+
+    @Test
+    @DisplayName("a composite foreign key has a row per column with its KEY_SEQ, paired as declared")
+    void compositeForeignKey() throws SQLException {
+        // given
+        st.execute("CREATE TABLE child (x INT, y INT, CONSTRAINT fk_late FOREIGN KEY (x, y) REFERENCES p)");
+        List<String> beforeParent = rows(md.getImportedKeys(null, null, "child"), "PKCOLUMN_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "PK_NAME");
+        st.execute("CREATE TABLE p (a INT, b INT, c INT, PRIMARY KEY (a, b), CONSTRAINT uq_bc UNIQUE (b, c))");
+        st.execute("CREATE TABLE c (id INT PRIMARY KEY, x INT, y INT, FOREIGN KEY (X, Y) REFERENCES p (C, B) ON DELETE CASCADE)");
+        String[] labels = {"PKTABLE_NAME", "PKCOLUMN_NAME", "FKTABLE_NAME", "FKCOLUMN_NAME", "KEY_SEQ", "FK_NAME", "PK_NAME"};
+
+        // when
+        List<String> imported = rows(md.getImportedKeys(null, null, "c"), labels);
+
+        // then
+        assertEquals(List.of("|x|1|PK_p", "|y|2|PK_p"), beforeParent);
+        assertEquals(List.of("p|c|c|x|1|FK_c_x_y|uq_bc", "p|b|c|y|2|FK_c_x_y|uq_bc"), imported);
+        assertEquals(imported, rows(md.getCrossReference(null, null, "p", null, null, "c"), labels));
+        List<String> exported = new ArrayList<>(imported);
+        exported.addAll(List.of("p|a|child|x|1|fk_late|PK_p", "p|b|child|y|2|fk_late|PK_p"));
+        assertEquals(exported, rows(md.getExportedKeys(null, null, "p"), labels));
     }
 
     @Test
@@ -321,8 +373,8 @@ class DatabaseMetaDataTest {
 
         // then
         assertEquals(18, columnCount);
-        assertEquals(List.of(Types.BIGINT, Types.DECIMAL, Types.INTEGER, Types.DOUBLE, Types.VARCHAR, Types.BOOLEAN, Types.DATE,
-                Types.TIMESTAMP), jdbcTypes);
+        assertEquals(List.of(Types.BIGINT, Types.VARBINARY, Types.DECIMAL, Types.INTEGER, Types.DOUBLE, Types.VARCHAR, Types.BOOLEAN,
+                Types.DATE, Types.TIME, Types.TIMESTAMP), jdbcTypes);
         assertTrue(rows(md.getTypeInfo(), "TYPE_NAME", "LITERAL_PREFIX", "CREATE_PARAMS", "NUM_PREC_RADIX")
                 .containsAll(List.of("DECIMAL|null|precision,scale|10", "VARCHAR|'|length|null", "DATE|'|null|null")));
     }

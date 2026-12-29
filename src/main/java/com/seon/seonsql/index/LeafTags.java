@@ -195,8 +195,8 @@ final class LeafTags {
             if (v.isNull()) {
                 continue;
             }
-            if (v.getType() == DataType.VARCHAR) {
-                prefix = type == null ? v.asString() : commonPrefix(prefix, v.asString());
+            if (isText(v.getType())) {
+                prefix = type == null ? v.toOrderedText() : commonPrefix(prefix, v.toOrderedText());
             } else if (v.getType() == DataType.DECIMAL) {
                 scale = Math.max(scale, Math.min(18, v.asBigDecimal().scale()));
             }
@@ -207,6 +207,8 @@ final class LeafTags {
             for (Alphabet alphabet : Alphabet.values()) {
                 best = better(best, new LeafTags(column, lead, type, 0, prefix, alphabet, null).fit(keys));
             }
+        } else if (type == DataType.BINARY) {
+            best = better(best, new LeafTags(column, lead, type, 0, prefix, Alphabet.LATIN, null).fit(keys));
         } else if (type != null) {
             best = better(best, new LeafTags(column, lead, type, scale, "", null, null).fit(keys));
         }
@@ -333,7 +335,7 @@ final class LeafTags {
 
     /** Keeps the order of the keys whose rank is ORDERED; different keys may have the same one. */
     long orderOf(IndexKey key) {
-        return next == null && type != DataType.VARCHAR ? key.getValues()[column].toOrderedLong(scale) : orderOf(key, false);
+        return next == null && !isText(type) ? key.getValues()[column].toOrderedLong(scale) : orderOf(key, false);
     }
 
     /** @param isHigh for a key that ends before the next column: the highest order of all that start with it, not the lowest */
@@ -348,10 +350,10 @@ final class LeafTags {
             }
             return number << next.bits | (isShared ? BELOW : next.tagOf(key, isHigh));
         }
-        if (type != DataType.VARCHAR) {
+        if (!isText(type)) {
             return v.toOrderedLong(scale);
         }
-        String s = v.asString();
+        String s = v.toOrderedText();
         if (!s.startsWith(prefix)) {
             return s.compareTo(prefix) < 0 ? Long.MIN_VALUE : Long.MAX_VALUE;
         }
@@ -380,7 +382,7 @@ final class LeafTags {
 
     /** @return these tags, or others that keep more keys apart from this one; its rank is ORDERED and no value is known */
     LeafTags reaching(IndexKey key) {
-        if (next == null && type != DataType.VARCHAR) {
+        if (next == null && !isText(type)) {
             return this;
         }
         Value v = key.getValues()[column];
@@ -390,16 +392,17 @@ final class LeafTags {
                 return new LeafTags(column, lead, type, scale, prefix, alphabet, null);
             }
             LeafTags rest = next.tags;
-            if (rest.type == DataType.VARCHAR || rest.next != null || rest.rankOf(key) != ORDERED) {
+            if (isText(rest.type) || rest.next != null || rest.rankOf(key) != ORDERED) {
                 return this;
             }
             Next wider = next.reaching(rest.orderOf(key));
             return wider == next ? this : new LeafTags(column, lead, type, scale, prefix, alphabet, wider);
         }
-        if (v.asString().startsWith(prefix)) {
+        String text = v.toOrderedText();
+        if (text.startsWith(prefix)) {
             return this;
         }
-        return new LeafTags(column, lead, type, scale, commonPrefix(prefix, v.asString()), alphabet, null);
+        return new LeafTags(column, lead, type, scale, commonPrefix(prefix, text), alphabet, null);
     }
 
     /** @return the order here of a key whose order was this in narrower, the tags that reaching made these from */
@@ -517,7 +520,13 @@ final class LeafTags {
 
     /** @return true when orderOf loses nothing */
     static boolean isExact(DataType type) {
-        return type == DataType.INT || type == DataType.BIGINT || type == DataType.DATE || type == DataType.BOOLEAN;
+        return type == DataType.INT || type == DataType.BIGINT || type == DataType.DATE || type == DataType.BOOLEAN
+                || type == DataType.TIME;
+    }
+
+    /** @return true when the order is packed from the characters of toOrderedText */
+    private static boolean isText(DataType type) {
+        return type == DataType.VARCHAR || type == DataType.BINARY;
     }
 
     /** @return tags of the same kind for a new last leaf that starts with key */
@@ -533,7 +542,7 @@ final class LeafTags {
         if (type == null || v.isNull() || !areOfType(values)) {
             return isLed ? this : new LeafTags(column, Arrays.copyOf(values, column), null, 0, "", null, null);
         }
-        String text = type == DataType.VARCHAR ? v.asString() : "";
+        String text = isText(type) ? v.toOrderedText() : "";
         if (isLed && rank == ORDERED && text.startsWith(prefix)) {
             return this;
         }

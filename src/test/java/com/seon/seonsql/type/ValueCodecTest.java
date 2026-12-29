@@ -2,6 +2,7 @@ package com.seon.seonsql.type;
 
 import com.seon.seonsql.exception.SeonSqlException;
 import com.seon.seonsql.exception.SqlState;
+import com.seon.seonsql.support.RandomRows;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -16,6 +17,7 @@ import java.nio.file.Path;
 import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -79,7 +81,9 @@ class ValueCodecTest {
                 Value.ofDecimal(new BigDecimal("1E+999")), Value.ofDecimal(new BigDecimal("-" + "9".repeat(1000) + "." + "9".repeat(1000))),
                 Value.ofDate(Date.valueOf("1969-12-31")), Value.ofDate(Date.valueOf("9999-12-31")),
                 Value.ofTimestamp(Timestamp.valueOf("1969-12-31 23:59:59.999999999")),
-                Value.ofTimestamp(Timestamp.valueOf("2026-03-01 00:30:15.123456789")));
+                Value.ofTimestamp(Timestamp.valueOf("2026-03-01 00:30:15.123456789")),
+                Value.ofTime(LocalTime.MIDNIGHT), Value.ofTime(LocalTime.of(9, 30)), Value.ofTime(LocalTime.MAX),
+                Value.ofBinary(new byte[0]), Value.ofBinary(new byte[] {0, -1}), Value.ofBinary(new byte[16]), Value.ofBinary(new byte[70_000]));
 
         for (Value v : values) {
             for (boolean isDecimalChecked : new boolean[]{true, false}) {
@@ -89,7 +93,7 @@ class ValueCodecTest {
 
                 // then
                 assertEquals(v.getType(), read.getType());
-                assertEquals(v.getRaw(), read.getRaw());
+                assertEquals(RandomRows.exact(v), RandomRows.exact(read));
                 assertFalse(in.hasRemaining());
             }
         }
@@ -150,7 +154,8 @@ class ValueCodecTest {
     void truncated() throws IOException {
         for (Value v : List.of(Value.ofInt(1), Value.ofBigInt(1), Value.ofDouble(1), Value.ofBoolean(true), Value.ofVarchar("abc"),
                 Value.ofDecimal(new BigDecimal("1.5")), Value.ofDate(Date.valueOf("2026-03-01")),
-                Value.ofTimestamp(Timestamp.valueOf("2026-03-01 00:00:00")))) {
+                Value.ofTimestamp(Timestamp.valueOf("2026-03-01 00:00:00")), Value.ofTime(LocalTime.of(9, 30)),
+                Value.ofBinary(new byte[] {1, 2}))) {
             byte[] encoded = encode(v);
             for (int length = 0; length < encoded.length; length++) {
                 assertState(SqlState.PROTOCOL_VIOLATION, Arrays.copyOf(encoded, length), true);
@@ -164,8 +169,10 @@ class ValueCodecTest {
         int varchar = DataType.VARCHAR.getCode();
         int decimal = DataType.DECIMAL.getCode();
         int timestamp = DataType.TIMESTAMP.getCode();
+        int time = DataType.TIME.getCode();
+        int binary = DataType.BINARY.getCode();
         for (byte[] encoded : List.of(
-                bytes(9), bytes(0x7F), bytes(0x80), bytes(0x89), bytes(0xFF), bytes(0x40), numbers(0x41, 1, 1), numbers(0xC7, 1, 1),
+                bytes(11), bytes(0x7F), bytes(0x80), bytes(0x8B), bytes(0xFF), bytes(0x40), numbers(0x41, 1, 1), numbers(0xC7, 1, 1),
                 numbers(varchar, -1), numbers(varchar, Integer.MIN_VALUE), numbers(varchar, Integer.MAX_VALUE),
                 numbers(varchar, Long.MAX_VALUE), numbers(varchar, 2, 3),
                 numbers(decimal, 0, 0), numbers(decimal, 0, -1), numbers(decimal, 0, Integer.MAX_VALUE, 1), numbers(decimal, 1L << 31, 1, 1),
@@ -173,7 +180,10 @@ class ValueCodecTest {
                 numbers(DataType.INT.getCode(), 1L << 31), numbers(DataType.INT.getCode(), Integer.MIN_VALUE - 1L),
                 numbers(DataType.DATE.getCode(), Long.MAX_VALUE), numbers(DataType.DATE.getCode(), 106_751_992),
                 numbers(timestamp, Long.MIN_VALUE), numbers(timestamp | 0x40, 0, 0), numbers(timestamp | 0x40, 0, -1),
-                numbers(timestamp | 0x40, 0, 1000))) {
+                numbers(timestamp | 0x40, 0, 1000),
+                // 60 seconds instead of a minute, 24 hours, more than 64 bits hold
+                bytes(time, 0xF1, 1), bytes(time, 0x80, 0x2D), bytes(time, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1),
+                bytes(binary, 2, 0), bytes(binary, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1))) {
             assertState(SqlState.PROTOCOL_VIOLATION, encoded, true);
             assertState(SqlState.PROTOCOL_VIOLATION, encoded, false);
         }

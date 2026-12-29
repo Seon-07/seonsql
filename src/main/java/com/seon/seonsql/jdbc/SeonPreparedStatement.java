@@ -1,13 +1,16 @@
 package com.seon.seonsql.jdbc;
 
 import com.seon.seonsql.exception.SeonSqlException;
-import com.seon.seonsql.sql.SqlParser;
+import com.seon.seonsql.exception.SqlState;
+import com.seon.seonsql.type.DataType;
 import com.seon.seonsql.type.Value;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.math.BigDecimal;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.Clob;
@@ -24,10 +27,12 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLXML;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.sql.Types;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.List;
@@ -41,7 +46,7 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
         super(connection);
         this.sql = sql;
         try {
-            this.paramCount = SqlParser.countParameters(sql);
+            this.paramCount = connection.countParameters(sql);
         } catch (RuntimeException e) {
             throw SeonSqlException.toSQLException(e);
         }
@@ -60,6 +65,36 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
     private static LocalDateTime wallClock(java.util.Date x, Calendar cal) {
         ZoneId zone = cal == null ? ZoneId.systemDefault() : cal.getTimeZone().toZoneId();
         return Instant.ofEpochMilli(x.getTime()).atZone(zone).toLocalDateTime();
+    }
+
+    private static void requireLength(long length) throws SQLException {
+        if (length < 0) {
+            throw SeonSqlException.toSQLException("Stream length must not be negative: " + length, SqlState.INVALID_ARGUMENT);
+        }
+    }
+
+    /** @return the next length bytes, or as many as there are; null for a null stream */
+    private static byte[] readBytes(InputStream in, long length) throws SQLException {
+        requireLength(length);
+        if (in == null) {
+            return null;
+        }
+        try {
+            if (length > in.available()) {
+                return length >= Integer.MAX_VALUE ? in.readAllBytes() : in.readNBytes((int) length);
+            }
+            // readNBytes(int) would collect chunks and copy them once more
+            byte[] bytes = new byte[(int) length];
+            int count = in.readNBytes(bytes, 0, bytes.length);
+            return count == bytes.length ? bytes : Arrays.copyOf(bytes, count);
+        } catch (IOException e) {
+            throw unreadable(e);
+        }
+    }
+
+    private static SQLException unreadable(IOException e) {
+        return SeonSqlException.toSQLException("The stream of a parameter could not be read: " + e,
+                SqlState.INTERNAL_ERROR.getCode(), e);
     }
 
     private void setParam(int parameterIndex, Value value) throws SQLException {
@@ -169,12 +204,12 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setTime(int parameterIndex, Time x) throws SQLException {
-        setParam(parameterIndex, x == null ? Value.NULL : Value.ofVarchar(x.toString()));
+        setParam(parameterIndex, bind(x));
     }
 
     @Override
     public void setTime(int parameterIndex, Time x, Calendar cal) throws SQLException {
-        setTime(parameterIndex, x == null || cal == null ? x : Time.valueOf(wallClock(x, cal).toLocalTime()));
+        setParam(parameterIndex, x == null || cal == null ? bind(x) : Value.ofTime(wallClock(x, cal).toLocalTime()));
     }
 
     @Override
@@ -198,12 +233,30 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType) throws SQLException {
-        setParam(parameterIndex, bind(x));
+        switch (targetSqlType) {
+            case Types.TIME -> {
+                try {
+                    setParam(parameterIndex, Value.coerce(Value.fromJavaObject(x), DataType.TIME));
+                } catch (RuntimeException e) {
+                    throw SeonSqlException.toSQLException(e);
+                }
+            }
+            case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB -> {
+                if (x instanceof InputStream in) {
+                    setBinaryStream(parameterIndex, in);
+                } else if (x instanceof Blob blob) {
+                    setBlob(parameterIndex, blob);
+                } else {
+                    setObject(parameterIndex, x);
+                }
+            }
+            default -> setObject(parameterIndex, x);
+        }
     }
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType, int scaleOrLength) throws SQLException {
-        setParam(parameterIndex, bind(x));
+        setObject(parameterIndex, x, targetSqlType);
     }
 
     @Override
@@ -234,7 +287,7 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setAsciiStream(int parameterIndex, InputStream x, int length) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setAsciiStream(parameterIndex, x, (long) length);
     }
 
     @Override
@@ -245,12 +298,12 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setBinaryStream(int parameterIndex, InputStream x, int length) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setBinaryStream(parameterIndex, x, (long) length);
     }
 
     @Override
     public void setCharacterStream(int parameterIndex, Reader reader, int length) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setCharacterStream(parameterIndex, reader, (long) length);
     }
 
     @Override
@@ -260,12 +313,20 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setBlob(int parameterIndex, Blob x) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        if (x instanceof SeonBlob blob) {
+            setParam(parameterIndex, Value.ofOwnBytes(blob.value()));
+        } else {
+            setBinaryStream(parameterIndex, x == null ? null : x.getBinaryStream());
+        }
     }
 
     @Override
     public void setClob(int parameterIndex, Clob x) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        if (x instanceof SeonClob clob) {
+            setString(parameterIndex, clob.getSubString(1, (int) clob.length()));
+        } else {
+            setCharacterStream(parameterIndex, x == null ? null : x.getCharacterStream());
+        }
     }
 
     @Override
@@ -285,27 +346,27 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setNCharacterStream(int parameterIndex, Reader value, long length) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setCharacterStream(parameterIndex, value, length);
     }
 
     @Override
     public void setNClob(int parameterIndex, NClob value) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setClob(parameterIndex, value);
     }
 
     @Override
     public void setClob(int parameterIndex, Reader reader, long length) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setCharacterStream(parameterIndex, reader, length);
     }
 
     @Override
     public void setBlob(int parameterIndex, InputStream inputStream, long length) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setBinaryStream(parameterIndex, inputStream, length);
     }
 
     @Override
     public void setNClob(int parameterIndex, Reader reader, long length) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setCharacterStream(parameterIndex, reader, length);
     }
 
     @Override
@@ -315,51 +376,73 @@ public final class SeonPreparedStatement extends SeonStatement implements Prepar
 
     @Override
     public void setAsciiStream(int parameterIndex, InputStream x, long length) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        byte[] bytes = readBytes(x, length);
+        setString(parameterIndex, bytes == null ? null : new String(bytes, StandardCharsets.UTF_8));
     }
 
     @Override
     public void setBinaryStream(int parameterIndex, InputStream x, long length) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        byte[] bytes = readBytes(x, length);
+        setParam(parameterIndex, bytes == null ? Value.NULL : Value.ofOwnBytes(bytes));
     }
 
     @Override
     public void setCharacterStream(int parameterIndex, Reader reader, long length) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        requireLength(length);
+        if (reader == null) {
+            setString(parameterIndex, null);
+            return;
+        }
+        StringBuilder text = new StringBuilder();
+        char[] chunk = new char[(int) Math.min(length, 8192)];
+        try {
+            long left = length;
+            while (left > 0) {
+                int count = reader.read(chunk, 0, (int) Math.min(left, chunk.length));
+                if (count < 0) {
+                    break;
+                }
+                text.append(chunk, 0, count);
+                left -= count;
+            }
+        } catch (IOException e) {
+            throw unreadable(e);
+        }
+        setString(parameterIndex, text.toString());
     }
 
     @Override
     public void setAsciiStream(int parameterIndex, InputStream x) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setAsciiStream(parameterIndex, x, Long.MAX_VALUE);
     }
 
     @Override
     public void setBinaryStream(int parameterIndex, InputStream x) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setBinaryStream(parameterIndex, x, Long.MAX_VALUE);
     }
 
     @Override
     public void setCharacterStream(int parameterIndex, Reader reader) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setCharacterStream(parameterIndex, reader, Long.MAX_VALUE);
     }
 
     @Override
     public void setNCharacterStream(int parameterIndex, Reader value) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setCharacterStream(parameterIndex, value);
     }
 
     @Override
     public void setClob(int parameterIndex, Reader reader) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setCharacterStream(parameterIndex, reader);
     }
 
     @Override
     public void setBlob(int parameterIndex, InputStream inputStream) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setBinaryStream(parameterIndex, inputStream);
     }
 
     @Override
     public void setNClob(int parameterIndex, Reader reader) throws SQLException {
-        throw new SQLFeatureNotSupportedException();
+        setCharacterStream(parameterIndex, reader);
     }
 }

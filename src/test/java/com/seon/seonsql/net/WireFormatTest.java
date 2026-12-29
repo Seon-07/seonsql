@@ -24,7 +24,8 @@ class WireFormatTest {
         assertEquals(List.of("ANY", "QUERY", "UPDATE"), expects);
         assertEquals(List.of("TABLES", "COLUMNS", "PRIMARY_KEYS", "INDEX_INFO", "IMPORTED_KEYS", "EXPORTED_KEYS",
                 "CROSS_REFERENCE", "BEST_ROW_IDENTIFIER"), kinds);
-        assertEquals(List.of("1 INT", "2 BIGINT", "3 DOUBLE", "4 DECIMAL", "5 BOOLEAN", "6 VARCHAR", "7 TIMESTAMP", "8 DATE"),
+        assertEquals(List.of("1 INT", "2 BIGINT", "3 DOUBLE", "4 DECIMAL", "5 BOOLEAN", "6 VARCHAR", "7 TIMESTAMP", "8 DATE",
+                        "9 TIME", "10 BINARY"),
                 types);
     }
 }

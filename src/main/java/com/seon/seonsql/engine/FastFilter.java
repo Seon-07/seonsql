@@ -29,7 +29,8 @@ final class FastFilter {
         NUMBER,
         DECIMAL,
         DOUBLE,
-        BOOLEAN
+        BOOLEAN,
+        TIME
     }
 
     private enum Result {
@@ -44,7 +45,7 @@ final class FastFilter {
         private static final Range NONE = new Range(0, -1);
     }
 
-    /** @param text RowCodec.textKey for TEXT, else null */
+    /** @param text RowCodec.textKey or binaryKey for TEXT, else null */
     private record Test(Expr condition, int column, Kind kind, boolean isNegated, long low, long high, byte[] text) {
     }
 
@@ -56,6 +57,9 @@ final class FastFilter {
     private final boolean isRestFallible;
     private final BitSet restColumns = new BitSet();
     private final int[] restSlots;
+    private final boolean isRowIdRead;
+    /** Where the rows come from, null when rest does not read their _rowid_. */
+    private VisibleRows located;
     /** Holds the columns of rest for the row that was checked last. */
     private final Value[] values;
     private final RowContext candidate;
@@ -69,12 +73,12 @@ final class FastFilter {
 
     /**
      * @param where bound to layout by ColumnBinder, null for no condition
-     * @param columns of the only table of layout
+     * @param columns of the only table of layout, behind which it may have a slot for _rowid_
      */
     FastFilter(Expr where, List<ColumnDefinition> columns, RowContext.SchemaLayout layout, ExprEvaluator evaluator) {
         this.columns = columns;
         this.evaluator = evaluator;
-        this.values = new Value[columns.size()];
+        this.values = new Value[columns.size() + (layout.endsWithRowId() ? 1 : 0)];
         this.candidate = new RowContext(layout, values, evaluator.scope());
         List<Expr> conditions = new ArrayList<>();
         if (where != null) {
@@ -99,11 +103,17 @@ final class FastFilter {
         ExprEvaluator.forEachNode(rest, e -> {
             if (e instanceof Expr.BoundColumn c && c.slot() >= 0) {
                 restColumns.set(c.slot());
-            } else if (e instanceof Expr.InSubquery || e instanceof Expr.ExistsSubquery || e instanceof Expr.ScalarSubquery) {
+            } else if (ExprEvaluator.subqueryOf(e) != null) {
                 restColumns.set(0, values.length);
             }
         });
+        this.isRowIdRead = restColumns.get(columns.size());
+        restColumns.clear(columns.size());
         this.restSlots = slots(restColumns);
+    }
+
+    void readRowIdsFrom(VisibleRows rows) {
+        located = isRowIdRead ? rows : null;
     }
 
     /** @return number of predicates compiled to zero-allocation page/row-reader fast tests */
@@ -117,11 +127,15 @@ final class FastFilter {
             return false;
         }
         for (Test t : tests) {
-            if (t.kind == Kind.NUMBER || t.kind == Kind.DECIMAL) {
+            if (hasBounds(t.kind)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean hasBounds(Kind kind) {
+        return kind == Kind.NUMBER || kind == Kind.DECIMAL || kind == Kind.TIME;
     }
 
     /** @return null when no condition is left for the generic ExprEvaluator */
@@ -151,6 +165,9 @@ final class FastFilter {
             return !isUnknown;
         }
         row.values(restSlots, values, 0);
+        if (located != null) {
+            values[columns.size()] = Value.ofBigInt(located.rid().asLong());
+        }
         return evaluator.evalBoolean(rest, candidate) && !isUnknown;
     }
 
@@ -160,8 +177,7 @@ final class FastFilter {
             return;
         }
         for (int i = 0; i < tests.length; i++) {
-            PageBounds.Column box = tests[i].kind == Kind.NUMBER || tests[i].kind == Kind.DECIMAL
-                    ? bounds.of(tests[i].column, pageCount) : null;
+            PageBounds.Column box = hasBounds(tests[i].kind) ? bounds.of(tests[i].column, pageCount) : null;
             if (box != null) {
                 boxes = boxes == null ? new PageBounds.Column[tests.length] : boxes;
                 boxes[i] = box;
@@ -250,6 +266,7 @@ final class FastFilter {
             long n = switch (test.kind) {
                 case DOUBLE -> ordered(row.doubleValue(column));
                 case BOOLEAN -> row.booleanValue(column) ? 1 : 0;
+                case TIME -> row.timeValue(column);
                 default -> row.longValue(column);
             };
             holds = n >= test.low && n <= test.high;
@@ -289,8 +306,8 @@ final class FastFilter {
         }
     }
 
-    private static boolean isColumn(Expr expr) {
-        return expr instanceof Expr.BoundColumn c && c.slot() >= 0;
+    private boolean isColumn(Expr expr) {
+        return expr instanceof Expr.BoundColumn c && c.slot() >= 0 && c.slot() < columns.size();
     }
 
     private Test compare(Expr condition, Expr columnRef, String op, Expr constant) {
@@ -309,6 +326,10 @@ final class FastFilter {
         DataType type = column.getType();
         boolean isNegated = op.equals("<>") || op.equals("!=");
         boolean isEquality = isNegated || op.equals("=");
+        if (type == DataType.BINARY) {
+            boolean isKept = isEquality && v.getType() == type;
+            return isKept ? new Test(condition, slot, Kind.TEXT, isNegated, 0, 0, RowCodec.binaryKey(v)) : null;
+        }
         if (type == DataType.VARCHAR) {
             // a lone surrogate would become the bytes of another text
             boolean isKept = isEquality && v.getType() == type
@@ -331,6 +352,7 @@ final class FastFilter {
             case DECIMAL -> Kind.DECIMAL;
             case DOUBLE -> Kind.DOUBLE;
             case BOOLEAN -> Kind.BOOLEAN;
+            case TIME -> Kind.TIME;
             default -> Kind.NUMBER;
         };
         return new Test(condition, slot, kind, isNegated, range.low, range.high, null);
@@ -342,6 +364,7 @@ final class FastFilter {
         boolean isExact = true;
         switch (column.getType()) {
             case BOOLEAN -> floor = constant.asBoolean() ? 1 : 0;
+            case TIME -> floor = constant.toOrderedLong(0);
             case DOUBLE -> {
                 double d = constant.asDouble();
                 if (constant.getType() != DataType.DOUBLE) {

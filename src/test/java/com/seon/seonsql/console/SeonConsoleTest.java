@@ -6,11 +6,14 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
@@ -332,6 +335,156 @@ class SeonConsoleTest {
         verifySnapshotLifecycle(TestDb.fileUrl(dir, "snapdb"), "snapdb", "file");
         String memUrl = TestDb.uniqueMemUrl();
         verifySnapshotLifecycle(memUrl, "memsnap", "memory");
+    }
+
+    @Test
+    @DisplayName("DELETE of the snapshot name '..' is rejected and no file of the database directory is deleted")
+    void snapshotNameOfDotsCannotDeleteDatabaseFiles(@TempDir Path dir) throws Exception {
+        String baseUrl = TestDb.fileUrl(dir, "dots");
+        Path bystander = Files.writeString(dir.resolve("notes.txt"), "keep me");
+
+        try (Connection conn = TestDb.connect(baseUrl + ";console=true;consolePort=0"); Statement st = conn.createStatement()) {
+            // given
+            st.execute("CREATE TABLE items (id BIGINT PRIMARY KEY)");
+            st.execute("INSERT INTO items VALUES (1)");
+            String snapshots = SeonConsole.url() + "/api/db/dots/snapshots";
+            assertEquals(200, post(snapshots, Map.of("name", "keep")).statusCode());
+
+            // when
+            HttpResponse<String> response = HTTP.send(
+                    HttpRequest.newBuilder(URI.create(snapshots + "/%2E%2E"))
+                            .header("X-SeonSQL-Console", "1")
+                            .DELETE().build(),
+                    HttpResponse.BodyHandlers.ofString());
+
+            // then
+            assertTrue(Files.exists(bystander), "notes.txt was deleted");
+            assertTrue(Files.exists(dir.resolve("dots.db")) && Files.exists(dir.resolve("dots.cat")),
+                    "the database files were deleted");
+            assertEquals(400, response.statusCode());
+            assertTrue(response.body().contains("Snapshot name must match"), response.body());
+        } finally {
+            TestDb.closeDatabase(baseUrl);
+        }
+        try (Connection conn = TestDb.connect(baseUrl); Statement st = conn.createStatement();
+             var rs = st.executeQuery("SELECT COUNT(*) FROM items")) {
+            assertTrue(rs.next());
+            assertEquals(1, rs.getInt(1));
+        } finally {
+            TestDb.closeDatabase(baseUrl);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"BEGIN", "BEGIN; UPDATE accounts SET balance = 0 WHERE id = 1",
+            "BEGIN; UPDATE accounts SET balance = 0 WHERE id = 1; SELECT nothing FROM accounts"})
+    @DisplayName("A transaction left open by a console request is rolled back with a notice and blocks nobody")
+    void openTransactionEndsWithRequest(String sql, @TempDir Path dir) throws Exception {
+        String baseUrl = TestDb.fileUrl(dir, "open");
+        System.setProperty("seonsql.lockTimeoutMs", "500");
+
+        try (Connection conn = TestDb.connect(baseUrl + ";console=true;consolePort=0"); Statement st = conn.createStatement()) {
+            // given
+            st.execute("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance INT NOT NULL)");
+            st.execute("INSERT INTO accounts VALUES (1, 1000)");
+
+            // when
+            HttpResponse<String> response = post(SeonConsole.url() + "/api/db/open/query", Map.of("sql", sql));
+
+            // then
+            assertEquals(200, response.statusCode());
+            HttpResponse<String> monitor = HTTP.send(
+                    HttpRequest.newBuilder(URI.create(SeonConsole.url() + "/api/db/open/monitor")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> transactions = (Map<String, Object>) ConsoleJson.parseObject(monitor.body()).get("transactions");
+            assertEquals(0L, transactions.get("activeCount"), "active transactions after the request");
+            assertEquals(1, st.executeUpdate("UPDATE accounts SET balance = balance + 1 WHERE id = 1"));
+            st.execute("CREATE TABLE created_later (id BIGINT PRIMARY KEY)");
+            try (var rs = st.executeQuery("SELECT balance FROM accounts WHERE id = 1")) {
+                assertTrue(rs.next());
+                assertEquals(1001, rs.getInt(1));
+            }
+            Map<String, Object> last = results(response).getLast();
+            assertEquals(Boolean.FALSE, last.get("ok"));
+            assertTrue(String.valueOf(last.get("error")).contains("was rolled back"), response.body());
+        } finally {
+            System.clearProperty("seonsql.lockTimeoutMs");
+            TestDb.closeDatabase(baseUrl);
+        }
+    }
+
+    @Test
+    @DisplayName("TIME and BINARY show their type, digits and values, a big BINARY is cut, and a shown value works as a filter")
+    void timeAndBinary(@TempDir Path dir) throws Exception {
+        // given
+        String url = TestDb.fileUrl(dir, "bytes");
+        try (Connection conn = TestDb.connect(url + ";console=true;consolePort=0"); Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE b (id BINARY(16) PRIMARY KEY, at TIME(3) DEFAULT '09:30', small VARBINARY(9), big BLOB)");
+            String origin = SeonConsole.url() + "/api/db/bytes/";
+            String sql = "INSERT INTO b VALUES (X'000102030405060708090A0B0C0D0E0F', TIME '09:30:15.25', X'0A0B', X'" + "00".repeat(5000) + "')";
+            assertTrue(post(origin + "query", Map.of("sql", sql)).body().contains("\"ok\":true"));
+
+            // when
+            String rows = HTTP.send(HttpRequest.newBuilder(URI.create(origin + "table/b/rows?filterCol=small&filterVal=Cgs%3D")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()).body();
+            String byId = HTTP.send(HttpRequest.newBuilder(URI.create(origin
+                    + "table/b/rows?filterCol=id&filterVal=00010203-0405-0607-0809-0a0b0c0d0e0f")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()).body();
+            String ddl = (String) ConsoleJson.parseObject(HTTP.send(HttpRequest.newBuilder(URI.create(origin + "table/b/ddl")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()).body()).get("ddl");
+
+            // then
+            assertEquals(1L, ConsoleJson.parseObject(byId).get("totalCount"));
+            assertEquals(1L, ConsoleJson.parseObject(rows).get("totalCount"));
+            for (String shown : List.of("00010203-0405-0607-0809-0a0b0c0d0e0f", "09:30:15.25", "Cgs=", "A".repeat(1024) + "... (5000 bytes)")) {
+                assertTrue(rows.contains('"' + shown + '"'), shown);
+            }
+            for (String line : List.of("id BINARY(16) NOT NULL", "at TIME(3) DEFAULT '09:30'", "small VARBINARY(9)", "big BLOB")) {
+                assertTrue(ddl.contains(line), ddl);
+            }
+        }
+        TestDb.closeDatabase(url);
+    }
+
+    @Test
+    @DisplayName("BEGIN, UPDATE and COMMIT in one console request still commit together")
+    void transactionWithinOneRequestCommits(@TempDir Path dir) throws Exception {
+        String baseUrl = TestDb.fileUrl(dir, "whole");
+
+        try (Connection conn = TestDb.connect(baseUrl + ";console=true;consolePort=0"); Statement st = conn.createStatement()) {
+            // given
+            st.execute("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance INT NOT NULL)");
+            st.execute("INSERT INTO accounts VALUES (1, 1000)");
+
+            // when
+            HttpResponse<String> response = post(SeonConsole.url() + "/api/db/whole/query",
+                    Map.of("sql", "BEGIN; UPDATE accounts SET balance = 5 WHERE id = 1; COMMIT"));
+
+            // then
+            assertEquals(List.of(true, true, true), results(response).stream().map(item -> item.get("ok")).toList());
+            try (var rs = st.executeQuery("SELECT balance FROM accounts WHERE id = 1")) {
+                assertTrue(rs.next());
+                assertEquals(5, rs.getInt(1));
+            }
+        } finally {
+            TestDb.closeDatabase(baseUrl);
+        }
+    }
+
+    private static HttpResponse<String> post(String url, Map<String, Object> body) throws Exception {
+        return HTTP.send(
+                HttpRequest.newBuilder(URI.create(url))
+                        .header("Content-Type", "application/json")
+                        .header("X-SeonSQL-Console", "1")
+                        .POST(HttpRequest.BodyPublishers.ofString(ConsoleJson.stringify(body)))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> results(HttpResponse<String> response) {
+        return (List<Map<String, Object>>) ConsoleJson.parseObject(response.body()).get("results");
     }
 
     private void verifySnapshotLifecycle(String baseUrl, String consoleName, String expectedMode) throws Exception {
