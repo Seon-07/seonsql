@@ -328,7 +328,7 @@ public final class SeonConsole {
         boolean authRequired = passwordUtf8 != null;
         boolean authenticated = isAuthenticated(ex);
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("version", "3.1.0");
+        out.put("version", "3.2.0");
         out.put("authRequired", authRequired);
         out.put("authenticated", authenticated);
         out.put("url", buildUrl());
