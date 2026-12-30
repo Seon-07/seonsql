@@ -77,9 +77,15 @@ class AlterTableDefectTest {
         insert(db, null, 4, 700);
         insert(db, null, 5, 100);
         RecordId freed = pkRid(db, "t", 4);
-        Transaction reader = db.beginTransaction();
+        Transaction before = db.beginTransaction(Connection.TRANSACTION_REPEATABLE_READ);
+        exec(db, before, "SELECT 1");
         autocommit(db, "DELETE FROM t WHERE id = 4");
+        Transaction reader = db.beginTransaction(Connection.TRANSACTION_REPEATABLE_READ);
+        exec(db, reader, "SELECT 1");
+        db.commit(before);
+        db.runMvccGc();
         db.commit(reader);
+        assertNull(db.getTableHeap("t").read(freed), "precondition: the slot is free");
         assertNotNull(db.getVersionStore().getHead("t", freed));
 
         // when
@@ -366,6 +372,7 @@ class AlterTableDefectTest {
             RecordId last = pkRid(db, "t", 2);
             RecordId next = new RecordId(last.pageId(), last.slotId() + 1);
             Transaction holder = db.beginTransaction();
+            db.ensureDmlWriter(holder);
             long held = db.getLockManager().acquireRowLock(holder.getTxId(), "t", next, RowLockMode.EXCLUSIVE);
             Transaction tx = db.beginTransaction();
             AtomicReference<Thread> thread = new AtomicReference<>();

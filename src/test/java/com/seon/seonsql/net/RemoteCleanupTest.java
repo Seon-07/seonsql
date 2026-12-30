@@ -1,6 +1,9 @@
 package com.seon.seonsql.net;
 
+import com.seon.seonsql.engine.SeonDatabase;
 import com.seon.seonsql.engine.SqlSession.Expect;
+import com.seon.seonsql.exception.SeonSqlException;
+import com.seon.seonsql.jdbc.SeonConnection;
 import com.seon.seonsql.support.TestDb;
 import com.seon.seonsql.tx.StatementLimit;
 import org.junit.jupiter.api.AfterEach;
@@ -79,6 +82,33 @@ class RemoteCleanupTest {
             // then
             assertTrue(elapsedMs(start) < 3_000, "waited " + elapsedMs(start) + " ms");
             assertEquals("2", ids(embedded));
+        }
+    }
+
+    @Test
+    @DisplayName("A killed client that has only read so far soon no longer keeps a snapshot from being restored")
+    void killedReader() throws Exception {
+        // given
+        url = TestDb.uniqueMemUrl();
+        try (Connection embedded = TestDb.connect(url + SERVER); Statement st = embedded.createStatement()) {
+            st.execute("CREATE TABLE t (id INT)");
+            SeonDatabase db = embedded.unwrap(SeonConnection.class).getDatabase();
+            db.createSnapshot("snap");
+            RemoteSession client = RemoteSession.connect(target(), "secret-for-tests", 0);
+            client.setAutoCommit(false);
+            client.execute("SELECT * FROM t", List.of(), Expect.ANY, 0, StatementLimit.NONE);
+            assertThrows(SeonSqlException.class, () -> db.restoreSnapshot("snap"));
+
+            // when
+            client.abort();
+            long start = System.nanoTime();
+            while (db.getTransactionManager().openTransactionCount() > 0 && elapsedMs(start) < 3_000) {
+                Thread.sleep(5);
+            }
+
+            // then
+            db.restoreSnapshot("snap");
+            assertEquals("", ids(embedded));
         }
     }
 

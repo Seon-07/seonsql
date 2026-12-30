@@ -9,7 +9,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class BufferPoolManagerTest {
@@ -37,6 +39,13 @@ class BufferPoolManagerTest {
         assertNull(beforeUse);
         assertEquals(DiskManager.PAGE_SIZE, whileUsed.length);
         assertNull(used.getData());
+    }
+
+    @Test
+    @DisplayName("The spare readers belong to one pool, so that they go with its database")
+    void spareReadersPerPool() {
+        assertSame(pool.spareReaders(), pool.spareReaders());
+        assertNotSame(pool.spareReaders(), new BufferPoolManager(disk, 4).spareReaders());
     }
 
     @Test

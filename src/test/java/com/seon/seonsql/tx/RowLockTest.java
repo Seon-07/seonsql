@@ -7,6 +7,8 @@ import com.seon.seonsql.tx.LockManager.RowLockMode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -21,6 +23,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Timeout(120)
@@ -48,6 +51,18 @@ class RowLockTest {
         assertEquals(0, refused);
         assertEquals(1, tracked);
         assertEquals(shared, free);
+    }
+
+    @ParameterizedTest
+    @EnumSource(RowLockMode.class)
+    @DisplayName("A row lock without a transaction id is refused, because all without one would share it")
+    void refusedWithoutId(RowLockMode mode) {
+        // when
+        assertThrows(IllegalArgumentException.class, () -> locks.acquireRowLock(0, "t", ROW, mode));
+        assertThrows(IllegalArgumentException.class, () -> locks.tryAcquireRowLockNow(0, "t", ROW, mode));
+
+        // then
+        assertEquals(0, locks.trackedRowLockCount());
     }
 
     @Test

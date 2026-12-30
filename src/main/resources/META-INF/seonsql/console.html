@@ -1838,7 +1838,7 @@
         <span style="font-size:11.5px;font-family:var(--mono);color:var(--muted);">기준 시각 ${esc(at)} · Lock Timeout ${fmtNum(lk.lockTimeoutMs)}ms</span>
       </div>
       <div class="mini-kpi-grid">
-        <div class="mini-kpi"><div class="mini-kpi-k">활성 트랜잭션</div><div class="mini-kpi-v ${activeIds.length > 0 ? 'warn' : 'ok'}">${fmtNum(tx.activeCount ?? activeIds.length)}</div></div>
+        <div class="mini-kpi"><div class="mini-kpi-k">활성 트랜잭션</div><div class="mini-kpi-v ${tx.activeCount > 0 ? 'warn' : 'ok'}">${fmtNum(tx.activeCount)}</div></div>
         <div class="mini-kpi"><div class="mini-kpi-k">열린 MVCC 스냅샷</div><div class="mini-kpi-v">${fmtNum(tx.openSnapshotCount)}</div></div>
         <div class="mini-kpi"><div class="mini-kpi-k">보유 행 락</div><div class="mini-kpi-v">${fmtNum(lk.trackedRowLockCount)}</div></div>
         <div class="mini-kpi"><div class="mini-kpi-k">경합 행 락</div><div class="mini-kpi-v ${(lk.contendedRowLockCount || 0) > 0 ? 'err' : 'ok'}">${fmtNum(lk.contendedRowLockCount)}</div></div>
@@ -1853,10 +1853,10 @@
       </div>
       <div class="mon-cols">
         <div class="mon-box">
-          <div class="mon-box-title"><span>활성 트랜잭션 ID</span><span class="pill pill-muted">${activeIds.length}</span></div>
+          <div class="mon-box-title"><span>쓰기 트랜잭션 ID</span><span class="pill pill-muted">${activeIds.length}</span></div>
           ${activeIds.length
             ? `<div class="mon-list">${activeIds.map(id => `<span class="pill pill-warn">TX #${id}</span>`).join('')}</div>`
-            : `<div class="mon-empty">활성 트랜잭션 없음 (유휴 상태)</div>`}
+            : `<div class="mon-empty">쓰기 트랜잭션 없음</div>`}
         </div>
         <div class="mon-box">
           <div class="mon-box-title"><span>Wait-For 락 대기 그래프</span><span class="pill ${waitEdges.length ? 'pill-err' : 'pill-ok'}">${waitEdges.length}</span></div>

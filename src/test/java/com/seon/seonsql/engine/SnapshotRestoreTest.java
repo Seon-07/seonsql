@@ -19,6 +19,7 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -29,6 +30,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import static com.seon.seonsql.engine.EngineTestSupport.autocommit;
+import static com.seon.seonsql.engine.EngineTestSupport.exec;
 import static com.seon.seonsql.engine.EngineTestSupport.insertRange;
 import static com.seon.seonsql.engine.EngineTestSupport.payload;
 import static com.seon.seonsql.engine.EngineTestSupport.rows;
@@ -372,6 +374,26 @@ class SnapshotRestoreTest {
         assertFalse(Files.exists(dir.resolve("db.restore")));
         assertEquals(List.of(String.valueOf(LIVE_ROWS)), rows(db, "SELECT COUNT(*) FROM t"));
         db.restoreSnapshot("snap");
+        assertUsableSnapshot(db);
+    }
+
+    @Test
+    @DisplayName("A transaction that has only read so far stops a restore until it ends")
+    void openReadTransactionStopsRestore() {
+        // given
+        SeonDatabase db = openWithSnapshot();
+        Transaction reader = db.beginTransaction(Connection.TRANSACTION_REPEATABLE_READ);
+        exec(db, reader, "SELECT COUNT(*) FROM t");
+
+        // when
+        SeonSqlException refused = assertThrows(SeonSqlException.class, () -> db.restoreSnapshot("snap"));
+        QueryResult seen = exec(db, reader, "SELECT COUNT(*) FROM t");
+        db.commit(reader);
+        db.restoreSnapshot("snap");
+
+        // then
+        assertEquals(SqlState.OBJECT_NOT_IN_PREREQUISITE_STATE, refused.getSqlState());
+        assertEquals(String.valueOf(LIVE_ROWS), seen.getRows().getFirst()[0].asString());
         assertUsableSnapshot(db);
     }
 

@@ -20,7 +20,8 @@ public final class TableMetadata {
     private final List<String> primaryKeyColumns;
     /** The first pageCount elements are the pages in scan order. */
     private int[] pageIds;
-    private int pageCount;
+    /** Written under the monitor. */
+    private volatile int pageCount;
     /** Same pages in ascending order for lookups, or null while pageIds is ascending itself. */
     private int[] sortedPageIds;
     /** True once getPageIds() has handed out pageIds: from then on it may only be appended to. */
@@ -105,7 +106,8 @@ public final class TableMetadata {
         return new PageIdList(pageIds, pageCount);
     }
 
-    public synchronized int pageCount() {
+    /** Every query asks for it, so it does not wait; pageIdAt may find fewer pages a moment later. */
+    public int pageCount() {
         return pageCount;
     }
 

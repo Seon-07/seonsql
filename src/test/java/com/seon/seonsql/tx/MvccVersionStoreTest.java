@@ -182,6 +182,48 @@ class MvccVersionStoreTest {
     }
 
     @Test
+    @DisplayName("A reader without an id never sees a slot it knows from before the delete, neither freed nor used again")
+    void freedSlotStaysHiddenFromOlderReader() throws Exception {
+        // given
+        TableMetadata meta = new TableMetadata("t", List.of(RandomRows.column(DataType.INT, 0)), List.of(), List.of(), List.of(), List.of(), 1);
+        TableHeap heap = new TableHeap(new BufferPoolManager(new MemoryDiskManager(), 4), meta);
+        RecordId rid = heap.insert(RowCodec.encode(new Value[] {Value.ofInt(1)}, meta.getColumns()));
+        HeapCursor known = heap.newCursor(new RowReader());
+        known.loadRows(List.of(rid), 0);
+        long deleter = transactions.begin();
+        store.recordDelete("t", rid, deleter, null);
+        transactions.markCommitted(deleter);
+        RowChanges deleted = new RowChanges();
+        deleted.add("T", rid, true);
+        store.addCommitted(deleter, deleted, Set.of());
+        List<RecordId> freed = new ArrayList<>();
+
+        // when
+        Snapshot reader = transactions.takeSnapshot(0L);
+        assertTrue(store.collectGarbage(transactions::isVisibleToAllSnapshots, (table, dead) -> freed.add(dead), transactions));
+        store.dropFreedSlots(transactions.safeGcHorizon());
+        boolean isHiddenOnceFreed = store.findHidden("t", known, reader)[0];
+        long inserter = transactions.begin();
+        store.recordInsert("t", rid, inserter);
+        boolean isHiddenWhileInserted = store.findHidden("t", known, reader)[0];
+        transactions.markCommitted(inserter);
+        store.addCommitted(inserter, changes(rid, null), Set.of());
+        store.collectGarbage(transactions::isVisibleToAllSnapshots, (table, dead) -> freed.add(dead), transactions);
+        store.dropFreedSlots(transactions.safeGcHorizon());
+        boolean isHiddenOnceCommitted = store.findHidden("t", known, reader)[0];
+        transactions.releaseSnapshot(reader);
+        store.collectGarbage(transactions::isVisibleToAllSnapshots, (table, dead) -> freed.add(dead), transactions);
+        store.dropFreedSlots(transactions.safeGcHorizon());
+
+        // then
+        assertEquals(List.of(rid), freed);
+        assertTrue(isHiddenOnceFreed);
+        assertTrue(isHiddenWhileInserted);
+        assertTrue(isHiddenOnceCommitted);
+        assertTrue(store.hasNoVersions("t"), "nothing may stay once the reader is gone");
+    }
+
+    @Test
     @DisplayName("A deleted row that is locked keeps the WAL, does not hold up others and is freed at the next try")
     void lockedRowIsTriedAgain() {
         // given
@@ -304,10 +346,10 @@ class MvccVersionStoreTest {
                 long running = transactions.begin();
                 rids.forEach(rid -> store.recordInsert("t", rid, running));
                 RecordId added = new RecordId(pageId, 99);
-                Snapshot snapshot = new Snapshot(0L, running, running + 1, whenAsked(writer, () -> {
+                Snapshot snapshot = new Snapshot(0L, new TransactionManager.View(running, running + 1, whenAsked(writer, () -> {
                     rids.forEach(rid -> store.undoLatest("t", rid, running));
                     store.recordInsert("t", added, running);
-                }), transactions);
+                })), transactions);
 
                 // when
                 boolean[] isHidden = store.findHidden("t", rows, snapshot);

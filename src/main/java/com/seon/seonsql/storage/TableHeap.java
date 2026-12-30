@@ -25,6 +25,8 @@ public final class TableHeap {
     private volatile KnownTemplate lastTemplate;
     /** For readColumns, null while a thread uses it; all indexes of the table share it, for it takes about 1 KB. */
     private final AtomicReference<RowReader> spareReader = new AtomicReference<>();
+    /** Those of the pool, set for good once two threads used readColumns at a time; from then on used instead. */
+    private volatile SpareReaders sharedReaders;
 
     public TableHeap(BufferPoolManager bufferPool, TableMetadata metadata) {
         this(bufferPool, metadata, new FreeSpaceHints(), new PageBounds());
@@ -103,7 +105,8 @@ public final class TableHeap {
      * @return what read returns, or null when no row is there
      */
     public <T> T readColumns(RecordId rid, int[] columns, Function<RowReader, T> read) {
-        RowReader reader = spareReader.getAndSet(null);
+        SpareReaders shared = sharedReaders;
+        RowReader reader = shared != null ? shared.take(this) : spareReader.getAndSet(null);
         if (reader == null || !reader.isFor(metadata.getColumns())) {
             reader = new RowReader(metadata.getColumns());
         }
@@ -127,7 +130,12 @@ public final class TableHeap {
         } finally {
             bufferPool.unpinPage(rid.pageId(), false);
             reader.clear();
-            spareReader.set(reader);
+            if (shared != null) {
+                shared.put(this, reader);
+            } else if (!spareReader.compareAndSet(null, reader)) {
+                sharedReaders = bufferPool.spareReaders();
+                spareReader.set(null);
+            }
         }
     }
 

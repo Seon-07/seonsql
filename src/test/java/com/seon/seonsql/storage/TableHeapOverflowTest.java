@@ -11,17 +11,21 @@ import com.seon.seonsql.type.RowReader;
 import com.seon.seonsql.type.Value;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -136,6 +140,52 @@ class TableHeapOverflowTest {
                     () -> wide.readColumns(rid, behind, reader -> reader.value(0))).getSqlState());
         }
         assertNull(wide.readColumns(new RecordId(rid.pageId(), rid.slotId() + 1), new int[] {0}, reader -> reader.value(0)));
+    }
+
+    @Test
+    @Timeout(60)
+    @DisplayName("Threads that share a place for spare readers get the columns of the rows they ask for")
+    void threadsOfOneGroupReadTogether() throws Exception {
+        // given: rows on pages of their own, and thread ids that are 64 apart belong to one group
+        List<RecordId> rids = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            rids.add(heap.insert(RandomRows.textRow(i, 3_000)));
+        }
+        List<Value> expected = rids.stream().map(this::readText).toList();
+        List<Object> wrong = Collections.synchronizedList(new ArrayList<>());
+        List<Thread> readers = new ArrayList<>();
+        while (readers.size() < 2) {
+            int own = readers.size();
+            Thread reader = new Thread(() -> {
+                try {
+                    for (int i = 0; i < 200_000; i++) {
+                        if (!expected.get(own).equals(readText(rids.get(own)))) {
+                            wrong.add("value of another row");
+                        }
+                    }
+                } catch (RuntimeException e) {
+                    wrong.add(e);
+                }
+            });
+            if (readers.isEmpty() || (reader.threadId() - readers.getFirst().threadId()) % 64 == 0) {
+                readers.add(reader);
+            }
+        }
+
+        // when
+        readers.forEach(Thread::start);
+        for (Thread reader : readers) {
+            reader.join();
+        }
+
+        // then
+        assertNotEquals(rids.get(0).pageId(), rids.get(1).pageId());
+        assertNotEquals(expected.get(0), expected.get(1));
+        assertEquals(List.of(), wrong.stream().limit(3).toList());
+    }
+
+    private Value readText(RecordId rid) {
+        return heap.readColumns(rid, new int[] {0}, reader -> reader.value(0));
     }
 
     private int firstOverflowPage(RecordId rid) {

@@ -13,6 +13,7 @@ import java.util.Set;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TransactionTest {
@@ -75,7 +76,8 @@ class TransactionTest {
         assertFalse(tx.captureBeforeImage(3, new byte[1]));
         assertEquals(Set.of(3), tx.getDirtyPages());
         assertNull(tx.removeStatementReadLock("t"));
-        assertEquals(Set.of(), tx.releaseAllLocks());
+        assertEquals(Set.of(), tx.releaseStatementLocks());
+        assertEquals(Set.of(), tx.releaseWriteLocks());
     }
 
     @Test
@@ -92,14 +94,46 @@ class TransactionTest {
         tx.registerStatementReadLock("b", () -> released.add("read b again"));
         tx.registerWriteLock("C", () -> released.add("write c"));
         boolean hasLocks = tx.hasStatementReadLock("B") && tx.hasWriteLock("c") && !tx.hasStatementReadLock("a");
-        Set<String> second = tx.releaseAllLocks();
+        Set<String> second = tx.releaseStatementLocks();
+        Set<String> written = tx.releaseWriteLocks();
+        Set<String> again = tx.releaseWriteLocks();
 
         // then
         assertEquals(Set.of("a", "b"), first);
         assertTrue(hasLocks);
-        assertEquals(Set.of("b", "c"), second);
+        assertEquals(Set.of("b"), second);
+        assertEquals(Set.of("c"), written);
+        assertEquals(Set.of(), again);
         assertEquals(List.of("read a", "read b", "read b again", "write c"), released);
         assertFalse(tx.hasStatementReadLock("b") || tx.hasWriteLock("c"));
+    }
+
+    @Test
+    @DisplayName("A statement whose locks could not be released stays open, and releasing them again ends it")
+    void failedReleaseIsRepeated() {
+        // given
+        Transaction tx = new Transaction(1);
+        List<String> released = new ArrayList<>();
+        boolean[] isOutOfStack = {true};
+        tx.openStatement();
+        tx.registerStatementReadLock("a", () -> {
+            if (isOutOfStack[0]) {
+                throw new StackOverflowError();
+            }
+            released.add("read a");
+        });
+
+        // when
+        assertThrows(StackOverflowError.class, tx::releaseStatementLocks);
+        boolean isOpenAfterFailure = tx.isStatementOpenHere();
+        isOutOfStack[0] = false;
+        Set<String> names = tx.releaseStatementLocks();
+
+        // then
+        assertTrue(isOpenAfterFailure);
+        assertFalse(tx.isStatementOpenHere());
+        assertEquals(Set.of("a"), names);
+        assertEquals(List.of("read a"), released);
     }
 
     private static List<Long> keys(long[] keys) {

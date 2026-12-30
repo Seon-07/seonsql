@@ -14,7 +14,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -24,12 +23,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * @implNote handles and row locks are owned by transaction id (not thread), so another thread may release them on commit/rollback.
  */
 public final class LockManager {
-    public static final int MAX_READERS = 65536;
     public static final long DEFAULT_LOCK_TIMEOUT_MS = 10_000L;
     private static final long IN_ENTRY = -1L;
 
     private final WriterBarrier writerBarrier = new WriterBarrier();
-    private final Map<String, Semaphore> tableLocks = new ConcurrentHashMap<>();
+    private final Map<String, TableLock> tableLocks = new ConcurrentHashMap<>();
     private final long lockTimeoutMs;
 
     private final ReentrantLock rowGraphLock = new ReentrantLock();
@@ -70,7 +68,7 @@ public final class LockManager {
     }
 
     public LockHandle acquireDmlWriterPermit(StatementLimit limit) {
-        acquire(nanos -> writerBarrier.acquire(false, nanos, limit), deadline(), "database writer barrier", limit, Long.MAX_VALUE);
+        acquire(nanos -> writerBarrier.acquire(false, nanos, limit), deadline(), "database writer barrier", limit);
         return writerBarrier::releaseShared;
     }
 
@@ -89,7 +87,7 @@ public final class LockManager {
      */
     public LockHandle acquireWriterPermit(boolean isSharedHeld, StatementLimit limit) {
         acquire(nanos -> isSharedHeld ? writerBarrier.upgrade(nanos, limit) : writerBarrier.acquire(true, nanos, limit), deadline(),
-                "database exclusive barrier", limit, Long.MAX_VALUE);
+                "database exclusive barrier", limit);
         return writerBarrier::releaseExclusive;
     }
 
@@ -123,7 +121,33 @@ public final class LockManager {
     }
 
     public LockHandle acquireRead(String tableName, StatementLimit limit) {
-        return acquireTable(tableName, 1, limit);
+        TableLock.Reader reader = new TableLock.Reader();
+        acquireRead(tableName, limit, reader);
+        return reader;
+    }
+
+    /** Same as acquireRead, and registers the lock with the running statement of tx. */
+    public void acquireStatementRead(Transaction tx, String tableName) {
+        TableLock.Reader reader = new TableLock.Reader();
+        // first: a thread that runs out of stack once it has the lock would lose it
+        tx.registerStatementReadLock(tableName, reader);
+        acquireRead(tableName, tx.getLimit(), reader);
+    }
+
+    /** Waits while the table is locked exclusively, and at most a quarter of the timeout while a request for that waits. */
+    private void acquireRead(String tableName, StatementLimit limit, TableLock.Reader reader) {
+        String key = tableName.toLowerCase();
+        long deadline = deadline();
+        while (true) {
+            TableLock tableLock = tableLockOf(key);
+            if (!tableLock.tryLockRead(reader)) {
+                acquire(nanos -> tableLock.lockRead(reader, nanos, limit), deadline, "table " + tableName, limit);
+            }
+            if (tableLocks.get(key) == tableLock) {
+                return;
+            }
+            reader.release();
+        }
     }
 
     public LockHandle acquireWrite(String tableName) {
@@ -131,22 +155,37 @@ public final class LockManager {
     }
 
     public LockHandle acquireWrite(String tableName, StatementLimit limit) {
-        return acquireTable(tableName, MAX_READERS, limit);
+        String key = tableName.toLowerCase();
+        long deadline = deadline();
+        while (true) {
+            TableLock tableLock = tableLockOf(key);
+            acquire(nanos -> tableLock.lockWrite(nanos, limit), deadline, "table " + tableName, limit);
+            if (tableLocks.get(key) == tableLock) {
+                return tableLock::unlockWrite;
+            }
+            tableLock.unlockWrite();
+        }
     }
 
-    /** Drops the semaphore of a table name nobody holds, so names of missing tables do not pile up. */
+    private TableLock tableLockOf(String key) {
+        TableLock known = tableLocks.get(key);
+        // computeIfAbsent may lock out those who look up another table
+        return known != null ? known : tableLocks.computeIfAbsent(key, k -> new TableLock());
+    }
+
+    /** Drops the lock of a table name nobody holds, so names of missing tables do not pile up. */
     public void discardIfUnused(String tableName) {
-        Semaphore[] retired = new Semaphore[1];
-        tableLocks.computeIfPresent(tableName.toLowerCase(), (k, semaphore) -> {
-            if (!semaphore.tryAcquire(MAX_READERS)) {
-                return semaphore;
+        TableLock[] retired = new TableLock[1];
+        tableLocks.computeIfPresent(tableName.toLowerCase(), (k, tableLock) -> {
+            if (!tableLock.tryLockWrite()) {
+                return tableLock;
             }
-            retired[0] = semaphore;
+            retired[0] = tableLock;
             return null;
         });
         if (retired[0] != null) {
-            // released only after the mapping is gone: waiters wake up, see a stale semaphore and retry
-            retired[0].release(MAX_READERS);
+            // released only after the mapping is gone: whoever gets the lock then sees that it is stale and retries
+            retired[0].unlockWrite();
         }
     }
 
@@ -308,12 +347,10 @@ public final class LockManager {
         edges.sort(Comparator.comparingLong(WaitEdge::waiterTxId));
 
         List<TableLockStatus> activeTables = new ArrayList<>();
-        for (Map.Entry<String, Semaphore> entry : tableLocks.entrySet()) {
-            int available = entry.getValue().availablePermits();
-            if (available < MAX_READERS) {
-                boolean writeLocked = available <= 0;
-                int readers = writeLocked ? 0 : (MAX_READERS - available);
-                activeTables.add(new TableLockStatus(entry.getKey(), readers, writeLocked));
+        for (Map.Entry<String, TableLock> entry : tableLocks.entrySet()) {
+            TableLockStatus status = entry.getValue().inspect(entry.getKey());
+            if (status != null) {
+                activeTables.add(status);
             }
         }
         activeTables.sort(Comparator.comparing(TableLockStatus::tableName));
@@ -355,6 +392,10 @@ public final class LockManager {
 
     /** @return the key when the lock is new to the transaction, the negative key when it held one, 0 when it must wait */
     private long tryGrantImmediate(long key, long txId, RowLockMode mode) {
+        if (txId == 0L) {
+            // 0 stands for a free row, so the lock would hold nobody back
+            throw new IllegalArgumentException("A row lock needs a transaction id");
+        }
         long holder = mode == RowLockMode.EXCLUSIVE ? rowLocks.putIfAbsent(key, txId) : rowLocks.get(key);
         if (holder == txId) {
             return -key;
@@ -578,35 +619,17 @@ public final class LockManager {
         }
     }
 
-    private LockHandle acquireTable(String tableName, int permits, StatementLimit limit) {
-        String key = tableName.toLowerCase();
-        long deadline = deadline();
-        while (true) {
-            Semaphore semaphore = tableLocks.computeIfAbsent(key, k -> new Semaphore(MAX_READERS, true));
-            acquire(nanos -> semaphore.tryAcquire(permits) || semaphore.tryAcquire(permits, nanos, TimeUnit.NANOSECONDS),
-                    deadline, "table " + tableName, limit, limit.pollNanos());
-            if (tableLocks.get(key) == semaphore) {
-                return () -> semaphore.release(permits);
-            }
-            semaphore.release(permits);
-        }
-    }
-
     private long deadline() {
         return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(lockTimeoutMs);
     }
 
-    /** @param pollNanos a longer wait is made of several requests, with a look at limit after each */
-    private void acquire(TimedRequest request, long deadline, String target, StatementLimit limit, long pollNanos) {
+    /** @param request looks at limit itself while it waits */
+    private void acquire(TimedRequest request, long deadline, String target, StatementLimit limit) {
         try {
-            long remaining;
-            do {
-                remaining = Math.max(0L, Math.min(deadline - System.nanoTime(), limit.remainingNanos()));
-                if (request.isGrantedWithin(Math.min(remaining, pollNanos))) {
-                    return;
-                }
-                limit.check();
-            } while (remaining > pollNanos);
+            if (request.isGrantedWithin(Math.max(0L, Math.min(deadline - System.nanoTime(), limit.remainingNanos())))) {
+                return;
+            }
+            limit.check();
             throw new SeonSqlException(SqlState.LOCK_TIMEOUT,
                     "Lock wait timeout on " + target + " after " + lockTimeoutMs + " ms");
         } catch (InterruptedException e) {
@@ -644,5 +667,10 @@ public final class LockManager {
 
     public interface LockHandle {
         void release();
+
+        /** @return false when it was never granted or is released */
+        default boolean isHeld() {
+            return true;
+        }
     }
 }

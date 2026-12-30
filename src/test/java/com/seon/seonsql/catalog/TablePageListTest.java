@@ -10,6 +10,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -127,6 +129,23 @@ class TablePageListTest {
         // then
         assertNull(failure.get());
         assertEquals(1501, table.pageCount());
+    }
+
+    @Test
+    @DisplayName("The number of pages can be asked for while another thread holds the page list")
+    void pageCountDoesNotWait() throws Exception {
+        // given
+        TableMetadata table = table(List.of(4, 5, 9));
+        table.addPageId(12);
+
+        // when
+        int count;
+        synchronized (table) {
+            count = CompletableFuture.supplyAsync(table::pageCount).get(20, TimeUnit.SECONDS);
+        }
+
+        // then
+        assertEquals(4, count);
     }
 
     private static TableMetadata table(List<Integer> pageIds) {

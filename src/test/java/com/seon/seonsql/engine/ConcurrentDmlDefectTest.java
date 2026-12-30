@@ -119,6 +119,8 @@ class ConcurrentDmlDefectTest {
         Transaction deleter = db.beginTransaction();
         exec(db, deleter, "DELETE FROM t WHERE id = 1");
         Transaction inserter = db.beginTransaction();
+        // gets its id now, not behind the lock that is held below
+        db.ensureDmlWriter(inserter);
         Field lockField = TransactionManager.class.getDeclaredField("lock");
         lockField.setAccessible(true);
         AtomicReference<Thread> thread = new AtomicReference<>();

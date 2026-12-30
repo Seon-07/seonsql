@@ -16,7 +16,7 @@ public final class PageVersions {
 
     /**
      * For each row, ordered by slot: who inserted it (0: all see it), who deleted it (0: nobody), and the slot
-     * followed by the row that replaced it. A negative deleter -n: the slot was freed when n was the next id.
+     * followed by the row that replaced it. A negative deleter -n: the slot was freed before epoch n.
      */
     private long[] cells = new long[WIDTH];
     private int size;

@@ -1,6 +1,7 @@
 package com.seon.seonsql.index;
 
 import com.seon.seonsql.storage.RecordId;
+import com.seon.seonsql.tx.ReadBiasedLock;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -25,6 +26,8 @@ public final class BPlusTree {
     private final int leafSize;
     private final boolean unique;
     private final KeyReader reader;
+    /** Of all below, not reentrant: neither the reader nor a conflict check may call the tree. */
+    private final ReadBiasedLock lock = new ReadBiasedLock();
     private Node root;
     private int entryCount;
     /** Number of entries with a NULL, for each key position. */
@@ -49,62 +52,72 @@ public final class BPlusTree {
     }
 
     /** @return true when an entry, visible to the caller or not, has a NULL at this key position */
-    public synchronized boolean hasNull(int position) {
-        return position < nullCounts.length && nullCounts[position] > 0;
+    public boolean hasNull(int position) {
+        return lock.read(() -> position < nullCounts.length && nullCounts[position] > 0);
     }
 
-    public synchronized int size() {
-        return entryCount;
+    public int size() {
+        return lock.read(() -> entryCount);
     }
 
-    public synchronized void clear() {
-        this.root = new Leaf();
-        this.entryCount = 0;
-        this.nullCounts = new int[0];
+    public void clear() {
+        lock.write(() -> {
+            this.root = new Leaf();
+            this.entryCount = 0;
+            this.nullCounts = new int[0];
+        });
     }
 
-    public synchronized boolean containsKey(IndexKey key) {
-        RangeReader range = new RangeReader(new KeyRange(key, true, key, true), null, false, 1);
-        range.visit(root, null, null);
-        return !range.rids.isEmpty();
+    public boolean containsKey(IndexKey key) {
+        return lock.read(() -> {
+            RangeReader range = new RangeReader(new KeyRange(key, true, key, true), null, false, 1);
+            range.visit(root, null, null);
+            return !range.rids.isEmpty();
+        });
     }
 
-    public synchronized List<RecordId> get(IndexKey key) {
-        return read(new KeyRange(key, true, key, true), null, false, Integer.MAX_VALUE).rids();
+    public List<RecordId> get(IndexKey key) {
+        return lock.read(() -> find(key));
     }
 
     /** Inserts (key, rid) without uniqueness rejection (used for MVCC non-unique indexes or after MVCC uniqueness checks). */
-    public synchronized void insertUnchecked(IndexKey key, RecordId rid) {
-        if (!isUniqueKey(key) || !get(key).contains(rid)) {
-            insertAt(key, rid);
-        }
+    public void insertUnchecked(IndexKey key, RecordId rid) {
+        lock.write(() -> {
+            if (!isUniqueKey(key) || !find(key).contains(rid)) {
+                insertAt(key, rid);
+            }
+        });
     }
 
     /**
      * Atomically checks every other RID of a unique key and inserts (key, rid) only when none is in conflict.
      * @return null if inserted, or the first conflicting RecordId found (leaving the tree unchanged)
      */
-    public synchronized RecordId insertUniqueChecking(IndexKey key, RecordId rid, Predicate<RecordId> isConflict) {
-        List<RecordId> sameKey = isUniqueKey(key) ? get(key) : List.of();
-        for (RecordId existing : sameKey) {
-            if (!existing.equals(rid) && isConflict.test(existing)) {
-                return existing;
+    public RecordId insertUniqueChecking(IndexKey key, RecordId rid, Predicate<RecordId> isConflict) {
+        return lock.write(() -> {
+            List<RecordId> sameKey = isUniqueKey(key) ? find(key) : List.of();
+            for (RecordId existing : sameKey) {
+                if (!existing.equals(rid) && isConflict.test(existing)) {
+                    return existing;
+                }
             }
-        }
-        if (!sameKey.contains(rid)) {
-            insertAt(key, rid);
-        }
-        return null;
+            if (!sameKey.contains(rid)) {
+                insertAt(key, rid);
+            }
+            return null;
+        });
     }
 
-    public synchronized boolean delete(IndexKey key, RecordId rid) {
-        if (!deleteFrom(root, key, rid)) {
-            return false;
-        }
-        while (root instanceof InternalNode internal && internal.children.size() < 2) {
-            root = internal.children.isEmpty() ? new Leaf() : internal.children.get(0);
-        }
-        return true;
+    public boolean delete(IndexKey key, RecordId rid) {
+        return lock.write(() -> {
+            if (!deleteFrom(root, key, rid)) {
+                return false;
+            }
+            while (root instanceof InternalNode internal && internal.children.size() < 2) {
+                root = internal.children.isEmpty() ? new Leaf() : internal.children.get(0);
+            }
+            return true;
+        });
     }
 
     public List<RecordId> rangeScan(IndexKey low, boolean lowInclusive, IndexKey high, boolean highInclusive) {
@@ -115,20 +128,24 @@ public final class BPlusTree {
      * Reads range in entry order and stops once the batch has enough entries.
      * @param after last of the previous batch, null for the first; changes in between neither repeat nor skip an entry
      */
-    public synchronized Batch read(KeyRange range, Entry after, boolean isDescending, int enough) {
-        RangeReader reader = new RangeReader(range, after, isDescending, enough);
-        reader.visit(root, null, null);
-        return new Batch(reader.rids, reader.last(), !reader.isFull);
+    public Batch read(KeyRange range, Entry after, boolean isDescending, int enough) {
+        return lock.read(() -> {
+            RangeReader reader = new RangeReader(range, after, isDescending, enough);
+            reader.visit(root, null, null);
+            return new Batch(reader.rids, reader.last(), !reader.isFull);
+        });
     }
 
     /** @return number of entries in range, or limit + 1 when there are more */
-    public synchronized int countUpTo(KeyRange range, int limit) {
-        RangeCounter counter = new RangeCounter(range, limit);
-        counter.visit(root, null, null);
-        return counter.count > limit ? limit + 1 : counter.count;
+    public int countUpTo(KeyRange range, int limit) {
+        return lock.read(() -> {
+            RangeCounter counter = new RangeCounter(range, limit);
+            counter.visit(root, null, null);
+            return counter.count > limit ? limit + 1 : counter.count;
+        });
     }
 
-    public synchronized List<RecordId> scanAll() {
+    public List<RecordId> scanAll() {
         return rangeScan(null, true, null, true);
     }
 
@@ -146,37 +163,39 @@ public final class BPlusTree {
     }
 
     /** Fills an empty tree with leaves whose nulls are counted; firstKeys has the key of the first entry of each. */
-    synchronized void install(List<Leaf> leaves, List<IndexKey> firstKeys, int entries) {
-        List<Node> nodes = new ArrayList<>(leaves);
-        List<IndexKey> keys = firstKeys;
-        List<RecordId> rids = new ArrayList<>();
-        for (int i = 0; i < leaves.size(); i++) {
-            // the first key separates nothing and may be missing
-            rids.add(i == 0 ? ANYWHERE : separatorRid(firstKeys.get(i), Leaf.unpack(leaves.get(i).ridAt(0))));
-        }
-        List<RecordId> firstRids = rids;
-        while (nodes.size() > 1) {
-            int groups = nodes.size() / (maxKeys + 1) + (nodes.size() % (maxKeys + 1) == 0 ? 0 : 1);
-            List<Node> parents = new ArrayList<>(groups);
-            List<IndexKey> parentKeys = new ArrayList<>(groups);
-            List<RecordId> parentRids = new ArrayList<>(groups);
-            for (int i = 0; i < groups; i++) {
-                int from = (int) ((long) nodes.size() * i / groups);
-                int to = (int) ((long) nodes.size() * (i + 1) / groups);
-                InternalNode parent = new InternalNode();
-                parent.children.addAll(nodes.subList(from, to));
-                parent.keys.addAll(keys.subList(from + 1, to));
-                parent.rids.addAll(firstRids.subList(from + 1, to));
-                parents.add(parent);
-                parentKeys.add(keys.get(from));
-                parentRids.add(firstRids.get(from));
+    void install(List<Leaf> leaves, List<IndexKey> firstKeys, int entries) {
+        lock.write(() -> {
+            List<Node> nodes = new ArrayList<>(leaves);
+            List<IndexKey> keys = firstKeys;
+            List<RecordId> rids = new ArrayList<>();
+            for (int i = 0; i < leaves.size(); i++) {
+                // the first key separates nothing and may be missing
+                rids.add(i == 0 ? ANYWHERE : separatorRid(firstKeys.get(i), Leaf.unpack(leaves.get(i).ridAt(0))));
             }
-            nodes = parents;
-            keys = parentKeys;
-            firstRids = parentRids;
-        }
-        root = nodes.get(0);
-        entryCount = entries;
+            List<RecordId> firstRids = rids;
+            while (nodes.size() > 1) {
+                int groups = nodes.size() / (maxKeys + 1) + (nodes.size() % (maxKeys + 1) == 0 ? 0 : 1);
+                List<Node> parents = new ArrayList<>(groups);
+                List<IndexKey> parentKeys = new ArrayList<>(groups);
+                List<RecordId> parentRids = new ArrayList<>(groups);
+                for (int i = 0; i < groups; i++) {
+                    int from = (int) ((long) nodes.size() * i / groups);
+                    int to = (int) ((long) nodes.size() * (i + 1) / groups);
+                    InternalNode parent = new InternalNode();
+                    parent.children.addAll(nodes.subList(from, to));
+                    parent.keys.addAll(keys.subList(from + 1, to));
+                    parent.rids.addAll(firstRids.subList(from + 1, to));
+                    parents.add(parent);
+                    parentKeys.add(keys.get(from));
+                    parentRids.add(firstRids.get(from));
+                }
+                nodes = parents;
+                keys = parentKeys;
+                firstRids = parentRids;
+            }
+            root = nodes.get(0);
+            entryCount = entries;
+        });
     }
 
     private RecordId separatorRid(IndexKey key, RecordId rid) {
@@ -192,6 +211,12 @@ public final class BPlusTree {
             newRoot.children.add(split.rightNode);
             root = newRoot;
         }
+    }
+
+    private List<RecordId> find(IndexKey key) {
+        RangeReader range = new RangeReader(new KeyRange(key, true, key, true), null, false, Integer.MAX_VALUE);
+        range.visit(root, null, null);
+        return range.rids;
     }
 
     private SplitResult insertInternal(Node node, IndexKey key, RecordId rid, RecordId place) {
@@ -486,9 +511,10 @@ public final class BPlusTree {
             if (bound == null) {
                 return isDescending ? node.keys.size() : 0;
             }
-            int tag = node.tagOf(bound);
-            int lo = node.countBelow(tag);
-            int hi = node.countUpToTag(bound, tag, lo);
+            LeafTags.Fit tags = node.tags();
+            int tag = node.tagOf(tags, bound);
+            int lo = node.countBelow(tags, tag);
+            int hi = node.countUpToTag(tags, bound, tag, lo);
             while (lo < hi) {
                 int mid = (lo + hi) >>> 1;
                 IndexKey key = node.keys.get(mid);
@@ -527,19 +553,27 @@ public final class BPlusTree {
         final List<IndexKey> keys = new ArrayList<>();
         final List<RecordId> rids = new ArrayList<>();
         final List<Node> children = new ArrayList<>();
-        /** Tags of the keys, null until enough searches since the last change have paid for them. */
+        /** Readers race to set it, so a search must take it once, from tags(), and use that until its end. */
         private LeafTags.Fit tags;
+        /** Since the last change; readers may lose some of them. */
         private int searches;
 
-        /** @return tag of key among those of the keys here, or a negative number when it says nothing */
-        int tagOf(IndexKey key) {
-            if (tags == null && ++searches > 4 * keys.size() && !keys.isEmpty()) {
-                tags = LeafTags.choose(keys.toArray(new IndexKey[0]), null);
+        /** @return tags of the keys, or null until enough searches since the last change have paid for them */
+        LeafTags.Fit tags() {
+            LeafTags.Fit known = tags;
+            if (known == null && ++searches > 4 * keys.size() && !keys.isEmpty()) {
+                known = LeafTags.choose(keys.toArray(new IndexKey[0]), null);
+                tags = known;
             }
+            return known;
+        }
+
+        /** @return tag of key among those of the keys here, or a negative number when it says nothing */
+        int tagOf(LeafTags.Fit tags, IndexKey key) {
             return tags == null ? LeafTags.UNKNOWN : tags.tags().tagOf(key, tags.base(), tags.shift());
         }
 
-        int countBelow(int tag) {
+        int countBelow(LeafTags.Fit tags, int tag) {
             return tag < 0 ? 0 : LeafTags.countBelow(tags.values(), keys.size(), tag);
         }
 
@@ -548,7 +582,7 @@ public final class BPlusTree {
          * @param below number of keys with a lower one
          * @return number of keys whose tags are not above those of key
          */
-        int countUpToTag(IndexKey key, int tag, int below) {
+        int countUpToTag(LeafTags.Fit tags, IndexKey key, int tag, int below) {
             if (tag < 0) {
                 return keys.size();
             }
@@ -564,9 +598,10 @@ public final class BPlusTree {
 
         /** @return number of entries before (key, rid), which counts itself only when isInclusive */
         int countUpTo(IndexKey key, RecordId rid, boolean isInclusive) {
-            int tag = tagOf(key);
-            int lo = countBelow(tag);
-            int hi = countUpToTag(key, tag, lo);
+            LeafTags.Fit known = tags();
+            int tag = tagOf(known, key);
+            int lo = countBelow(known, tag);
+            int hi = countUpToTag(known, key, tag, lo);
             while (lo < hi) {
                 int mid = (lo + hi) >>> 1;
                 int cmp = keys.get(mid).compareTo(key);

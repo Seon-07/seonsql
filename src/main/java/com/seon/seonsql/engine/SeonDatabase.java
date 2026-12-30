@@ -734,8 +734,10 @@ public final class SeonDatabase implements AutoCloseable {
 
     private long acquireRowLock(Transaction tx, String tableName, RecordId rid, RowLockMode mode, long maxWaitNanos) {
         checkNotPoisoned();
+        ensureTxId(tx);
         long lockKey = lockManager.acquireRowLock(tx.getTxId(), tableName, rid, mode, maxWaitNanos, tx.getLimit());
         tx.registerRowLock(lockKey);
+        checkUsable(tx);
         checkNotPoisoned();
         return lockKey;
     }
@@ -766,6 +768,7 @@ public final class SeonDatabase implements AutoCloseable {
                     return null;
                 }
                 tx.registerRowLock(lockKey);
+                checkUsable(tx);
             }
             boolean alreadyHeld = lockKey < 0;
 
@@ -956,7 +959,21 @@ public final class SeonDatabase implements AutoCloseable {
     }
 
     public Transaction beginTransaction(int isolationLevel) {
-        return new Transaction(txManager.begin(), isolationLevel);
+        txManager.open();
+        return new Transaction(0L, isolationLevel);
+    }
+
+    private void ensureTxId(Transaction tx) {
+        checkUsable(tx);
+        if (tx.getTxId() == 0L) {
+            long txId = txManager.begin();
+            tx.setTxId(txId);
+            if (!tx.isActive()) {
+                // another thread ended it just now, maybe too early to see the id
+                txManager.markAborted(txId);
+                checkUsable(tx);
+            }
+        }
     }
 
     /**
@@ -975,11 +992,13 @@ public final class SeonDatabase implements AutoCloseable {
             checkOpen();
             checkNotPoisoned();
             fireCrashHook("writer.begin");
+            ensureTxId(tx);
         } catch (RuntimeException | Error e) {
             permit.release();
             throw e;
         }
         tx.becomeDmlWriter(permit);
+        checkUsable(tx);
     }
 
     /**
@@ -992,13 +1011,17 @@ public final class SeonDatabase implements AutoCloseable {
         if (tx.isExclusiveWriter()) {
             return;
         }
-        LockHandle permit = lockManager.acquireWriterPermit(tx.isWriter(), tx.getLimit());
+        // another thread that ends the transaction must not release what the barrier counts on during the wait
+        LockHandle shared = tx.takeWriterPermit();
+        LockHandle permit = null;
         Savepoint txScope;
         Savepoint statementScope;
         try {
+            permit = lockManager.acquireWriterPermit(shared != null, tx.getLimit());
             checkOpen();
             checkNotPoisoned();
             fireCrashHook("writer.begin");
+            ensureTxId(tx);
             // Under exclusive barrier, flush any already-committed dead MVCC versions before DDL snapshots the heap
             synchronized (gcLock) {
                 runMvccGcInternal(false);
@@ -1011,21 +1034,26 @@ public final class SeonDatabase implements AutoCloseable {
                 tx.markLoggedWal();
             }
         } catch (RuntimeException | Error e) {
-            if (tx.isWriter()) {
+            if (shared != null) {
+                if (permit != null) {
+                    lockManager.downgradeWriterPermit();
+                }
                 // its uncommitted rows must stay out of checkpoints until it is rolled back
-                lockManager.downgradeWriterPermit();
-            } else {
+                tx.becomeDmlWriter(shared);
+                releaseIfEnded(tx);
+            } else if (permit != null) {
                 permit.release();
             }
             throw e;
+        }
+        synchronized (gcLock) {
+            currentExclusiveWriter = tx;
         }
         tx.becomeWriter(permit, txScope);
         if (statementScope != null) {
             tx.setStatementScope(statementScope);
         }
-        synchronized (gcLock) {
-            currentExclusiveWriter = tx;
-        }
+        checkUsable(tx);
     }
 
     /**
@@ -1085,9 +1113,12 @@ public final class SeonDatabase implements AutoCloseable {
         return marks;
     }
 
-    private static void checkUsable(Transaction tx) {
+    /** Has to follow whatever gives the transaction something to hold: another thread may have ended it meanwhile. */
+    private void checkUsable(Transaction tx) {
         if (!tx.isActive()) {
-            throw new SeonSqlException(SqlState.INVALID_TRANSACTION_STATE, "Transaction " + tx.getTxId() + " is no longer active");
+            releaseIfEnded(tx);
+            throw new SeonSqlException(SqlState.INVALID_TRANSACTION_STATE,
+                    (tx.getTxId() == 0L ? "The transaction" : "Transaction " + tx.getTxId()) + " is no longer active");
         }
         if (tx.isFailed()) {
             throw new SeonSqlException(SqlState.INVALID_TRANSACTION_STATE,
@@ -1139,17 +1170,22 @@ public final class SeonDatabase implements AutoCloseable {
             ownRead.release();
         }
         tx.registerWriteLock(tableName, lockManager.acquireWrite(tableName, tx.getLimit()));
+        checkUsable(tx);
         // DDL may move rows into freed slots without giving them a version
         versionStore.dropFreedSlots(tableName);
         checkNotPoisoned();
     }
 
-    /** Acquires a shared table lock (keeps DDL out while a statement executes; MVCC readers do not conflict with DML writers). */
+    /**
+     * Acquires a shared table lock (keeps DDL out while a statement executes; MVCC readers do not conflict with DML writers).
+     * Only for a running statement: nothing but its end, or that of the transaction on the same thread, releases the lock.
+     */
     public void acquireStatementReadLock(Transaction tx, String tableName) {
         if (tx.hasWriteLock(tableName) || tx.hasStatementReadLock(tableName)) {
             return;
         }
-        tx.registerStatementReadLock(tableName, lockManager.acquireRead(tableName, tx.getLimit()));
+        lockManager.acquireStatementRead(tx, tableName);
+        checkUsable(tx);
         checkNotPoisoned();
     }
 
@@ -1166,17 +1202,18 @@ public final class SeonDatabase implements AutoCloseable {
         checkOpen();
         checkUsable(tx);
         boolean outer = !tx.isInStatement();
+        tx.openStatement();
         if (outer) {
-            if (tx.isRepeatableRead()) {
-                if (tx.getTxSnapshot() == null) {
-                    tx.setTxSnapshot(txManager.takeSnapshot(tx.getTxId()));
-                }
-            } else {
-                tx.setStatementSnapshot(txManager.takeSnapshot(tx.getTxId()));
-            }
             tx.markStatementUndo();
             if (tx.isExclusiveWriter()) {
                 tx.setStatementScope(new Savepoint(tableMarks()));
+            }
+            // last: only endStatement releases the snapshot of a statement
+            if (!tx.isRepeatableRead()) {
+                tx.setStatementSnapshot(txManager.takeSnapshot(tx.getTxId()));
+            } else if (tx.getTxSnapshot() == null) {
+                tx.setTxSnapshot(txManager.takeSnapshot(tx.getTxId()));
+                checkUsable(tx);
             }
         }
         tx.enterStatement();
@@ -1187,12 +1224,12 @@ public final class SeonDatabase implements AutoCloseable {
         if (tx.exitStatement() > 0) {
             return;
         }
-        if (tx.getTempRows() != null) {
-            tx.getTempRows().endStatement(success, tx.hasUserSavepoint());
-        }
         Savepoint scope = tx.takeStatementScope();
         boolean interrupted = Thread.interrupted();
         try {
+            if (tx.getTempRows() != null) {
+                tx.getTempRows().endStatement(success, tx.hasUserSavepoint());
+            }
             if (!success && tx.isActive() && !isPoisoned()) {
                 boolean hasWork = scope != null || tx.getRowUndoLog().size() > tx.getStatementRowUndoMark();
                 if (hasWork) {
@@ -1210,14 +1247,20 @@ public final class SeonDatabase implements AutoCloseable {
             }
         } finally {
             try {
-                txManager.releaseSnapshot(tx.takeStatementSnapshot());
-                discardMissingTables(tx.releaseStatementLocks());
+                releaseStatement(tx);
             } finally {
                 if (interrupted) {
                     Thread.currentThread().interrupt();
                 }
             }
         }
+    }
+
+    /** Only on the thread of the statement. Each step can be repeated, for this may run out of stack halfway. */
+    private void releaseStatement(Transaction tx) {
+        txManager.releaseSnapshot(tx.getStatementSnapshot());
+        tx.setStatementSnapshot(null);
+        discardMissingTables(tx.releaseStatementLocks());
     }
 
     /**
@@ -1315,11 +1358,12 @@ public final class SeonDatabase implements AutoCloseable {
     }
 
     /**
-     * Makes the transaction durable (using WAL Group Commit) and releases its locks.
+     * Makes the transaction durable (using WAL Group Commit) and releases its locks. Does nothing when another thread is
+     * ending it or has done so.
      * @throws SeonSqlException DATABASE_POISONED when the COMMIT record may or may not be durable (outcome unknown)
      */
     public void commit(Transaction tx) {
-        if (tx == null || !tx.isActive()) {
+        if (tx == null || !tx.tryEnd()) {
             return;
         }
         boolean interrupted = Thread.interrupted();
@@ -1330,7 +1374,7 @@ public final class SeonDatabase implements AutoCloseable {
                         : new SeonSqlException(SqlState.INVALID_TRANSACTION_STATE,
                                 "Transaction " + tx.getTxId() + " was rolled back because a statement rollback had failed");
                 try {
-                    rollback(tx);
+                    undoAndFinish(tx);
                 } catch (RuntimeException rollbackFailure) {
                     rejected.addSuppressed(rollbackFailure);
                 }
@@ -1396,7 +1440,7 @@ public final class SeonDatabase implements AutoCloseable {
                     }
                 } catch (RuntimeException | Error e) {
                     try {
-                        rollback(tx);
+                        undoAndFinish(tx);
                     } catch (RuntimeException rollbackFailure) {
                         e.addSuppressed(rollbackFailure);
                     }
@@ -1442,11 +1486,17 @@ public final class SeonDatabase implements AutoCloseable {
         }
     }
 
-    /** Undoes the transaction in memory; on a poisoned database only releases its locks (reopen recovers). */
+    /**
+     * Undoes the transaction in memory; on a poisoned database only releases its locks (reopen recovers). Does nothing
+     * when another thread is ending it or has done so.
+     */
     public void rollback(Transaction tx) {
-        if (tx == null || !tx.isActive()) {
-            return;
+        if (tx != null && tx.tryEnd()) {
+            undoAndFinish(tx);
         }
+    }
+
+    private void undoAndFinish(Transaction tx) {
         boolean interrupted = Thread.interrupted();
         try {
             if (tx.isWriter() && !isPoisoned()) {
@@ -1548,47 +1598,79 @@ public final class SeonDatabase implements AutoCloseable {
         }
     }
 
+    /** Only for the one whose tryEnd succeeded: what is given back twice may be in use by another transaction already. */
     private void finishTransaction(Transaction tx, boolean committed) {
-        tx.markInactive();
-        txAllocatedPages.remove(tx.getTxId());
-        // Update commit/abort visibility BEFORE releasing row locks so waking waiters immediately see the outcome
-        if (committed && tx.isWriter()) {
-            txManager.markCommitted(tx.getTxId());
-        } else {
-            txManager.markAborted(tx.getTxId());
+        if (tx.getTxId() != 0L) {
+            txAllocatedPages.remove(tx.getTxId());
+            // Update commit/abort visibility BEFORE releasing row locks so waking waiters immediately see the outcome
+            if (committed && tx.isWriter()) {
+                txManager.markCommitted(tx.getTxId());
+            } else {
+                txManager.markAborted(tx.getTxId());
+            }
         }
+        txManager.close();
         try {
+            if (tx.isStatementOpenHere()) {
+                // it ran out of stack before its end; one that another thread runs still needs what it holds
+                releaseStatement(tx);
+            }
             if (currentExclusiveWriter == tx && tx.getTxScope() != null && tx.getTxScope().getCatalogImage() != null && !isPoisoned()) {
                 committedTables = catalog.copyTables();
             }
         } finally {
             try {
-                txManager.releaseSnapshot(tx.takeStatementSnapshot());
-                txManager.releaseSnapshot(tx.takeTxSnapshot());
+                releaseLocks(tx);
             } finally {
                 try {
-                    lockManager.releaseRowLocks(tx.getTxId(), tx.takeAllRowLocks());
-                    discardMissingTables(tx.releaseAllLocks());
-                } finally {
-                    if (tx.isWriter()) {
-                        try {
-                            if (committed) {
-                                // after the row locks: they would keep the collection from freeing the deleted rows
-                                versionStore.addCommitted(tx.getTxId(), tx.getRowUndoLog(),
-                                        tx.getTxScope() == null ? Set.of() : tx.getTxScope().getVersionImages().keySet());
-                            }
-                        } finally {
-                            if (currentExclusiveWriter == tx) {
-                                currentExclusiveWriter = null;
-                            }
-                            LockHandle permit = tx.takeWriterPermit();
-                            if (permit != null) {
-                                permit.release();
-                            }
-                        }
+                    if (committed && tx.isWriter()) {
+                        // after the row locks: they would keep the collection from freeing the deleted rows
+                        versionStore.addCommitted(tx.getTxId(), tx.getRowUndoLog(),
+                                tx.getTxScope() == null ? Set.of() : tx.getTxScope().getVersionImages().keySet());
                     }
+                } finally {
+                    // only now: up to here the permit has to keep DDL and checkpoints out
+                    tx.markEnded();
+                    releaseIfEnded(tx);
                 }
             }
+        }
+    }
+
+    /** Harmless when repeated, also by two threads at once: whatever is held is taken out by one of them only. */
+    private void releaseIfEnded(Transaction tx) {
+        if (tx.isEnded()) {
+            try {
+                releaseLocks(tx);
+            } finally {
+                if (tx.isWriter()) {
+                    giveUpWriting(tx);
+                }
+            }
+        }
+    }
+
+    /** Not those of a statement that another thread may still run: its end releases them. */
+    private void releaseLocks(Transaction tx) {
+        txManager.releaseSnapshot(tx.takeTxSnapshot());
+        if (tx.getTxId() != 0L) {
+            lockManager.releaseRowLocks(tx.getTxId(), tx.takeAllRowLocks());
+            discardMissingTables(tx.releaseWriteLocks());
+        }
+    }
+
+    private void giveUpWriting(Transaction tx) {
+        // DML writers must not wait for a collection here
+        if (currentExclusiveWriter == tx) {
+            synchronized (gcLock) {
+                if (currentExclusiveWriter == tx) {
+                    currentExclusiveWriter = null;
+                }
+            }
+        }
+        LockHandle permit = tx.takeWriterPermit();
+        if (permit != null) {
+            permit.release();
         }
     }
 
@@ -1620,9 +1702,11 @@ public final class SeonDatabase implements AutoCloseable {
         if (isPoisoned() || (!closing && closed.get())) {
             return false;
         }
+        // whoever is below has ended and left versions only if it committed, and every snapshot sees them
+        long settled = closing ? Long.MAX_VALUE : txManager.safeGcHorizon();
         // a transaction that is open without a snapshot must not keep deleted rows, and with them the WAL
         boolean allFreed = versionStore.collectGarbage(
-                txId -> closing || txManager.isCommitted(txId) && txManager.isVisibleToAllSnapshots(txId),
+                txId -> txId < settled || txManager.isCommitted(txId) && txManager.isVisibleToAllSnapshots(txId),
                 this::freeDeadRow, txManager);
         long horizon = closing ? Long.MAX_VALUE : txManager.safeGcHorizon();
         versionStore.dropFreedSlots(horizon);
@@ -1880,7 +1964,7 @@ public final class SeonDatabase implements AutoCloseable {
     }
 
     private void requireNoActiveTransaction() {
-        if (!txManager.inspect().activeTxIds().isEmpty()) {
+        if (txManager.openTransactionCount() > 0) {
             throw new SeonSqlException(SqlState.OBJECT_NOT_IN_PREREQUISITE_STATE,
                     "Cannot restore snapshot while active transactions are open");
         }

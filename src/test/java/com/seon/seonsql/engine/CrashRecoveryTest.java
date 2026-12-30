@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -88,6 +89,49 @@ class CrashRecoveryTest {
         assertEquals(List.of(), rows(reopened, "SELECT v FROM t WHERE id = 500"));
         assertEquals(1, autocommit(reopened, "INSERT INTO t (id, v) VALUES (500, 'fresh')").getUpdateCount());
         assertThrows(SeonSqlException.class, () -> autocommit(reopened, "INSERT INTO t (id, v) VALUES (7, 'dup')"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {Connection.TRANSACTION_READ_COMMITTED, Connection.TRANSACTION_REPEATABLE_READ})
+    @DisplayName("After a crash, transactions that read before they wrote are kept or undone as a whole, in whatever order they got their ids")
+    void crashAfterReadsBeforeWrites(int isolation) {
+        // given
+        SeonDatabase db = open();
+        seed(db);
+        Transaction reader = db.beginTransaction(isolation);
+        Transaction early = db.beginTransaction(isolation);
+        Transaction late = db.beginTransaction(isolation);
+        Transaction lost = db.beginTransaction(isolation);
+        for (Transaction tx : List.of(reader, early, late, lost)) {
+            exec(db, tx, "SELECT COUNT(*) FROM t");
+        }
+
+        // when
+        exec(db, lost, "UPDATE t SET v = 'lost' WHERE id = 4");
+        exec(db, late, "UPDATE t SET v = 'late' WHERE id = 2");
+        exec(db, early, "UPDATE t SET v = 'early' WHERE id = 1");
+        exec(db, early, "DELETE FROM t WHERE id = 3");
+        db.commit(early);
+        exec(db, late, "INSERT INTO t (id, v) VALUES (51, 'late')");
+        db.commit(late);
+        exec(db, lost, "INSERT INTO t (id, v) VALUES (52, 'lost')");
+        // makes the log durable up to here
+        autocommit(db, "INSERT INTO t (id, v) VALUES (53, 'last')");
+        db.simulateCrashForTest();
+        SeonDatabase reopened = open();
+
+        // then
+        assertTrue(lost.getTxId() < late.getTxId() && late.getTxId() < early.getTxId());
+        assertEquals(0L, reader.getTxId());
+        List<String> expected = seedRows();
+        expected.set(0, "1:early");
+        expected.set(1, "2:late");
+        expected.remove(2);
+        expected.add("51:late");
+        expected.add("53:last");
+        assertEquals(expected, rows(reopened, "SELECT id, v FROM t ORDER BY id"));
+        assertEquals(List.of(payload("base", 4)), rows(reopened, "SELECT v FROM t WHERE id = 4"));
+        assertEquals(List.of(), rows(reopened, "SELECT v FROM t WHERE id IN (3, 52)"));
     }
 
     @Test

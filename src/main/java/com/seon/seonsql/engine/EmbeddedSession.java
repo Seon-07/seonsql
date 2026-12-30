@@ -74,26 +74,8 @@ public final class EmbeddedSession implements SqlSession {
                         }
                         explicitBegin = true;
                     }
-                    case COMMIT -> {
-                        try {
-                            if (activeTx != null && activeTx.isActive()) {
-                                database.commit(activeTx);
-                            }
-                        } finally {
-                            activeTx = null;
-                            explicitBegin = false;
-                        }
-                    }
-                    case ROLLBACK -> {
-                        try {
-                            if (activeTx != null && activeTx.isActive()) {
-                                database.rollback(activeTx);
-                            }
-                        } finally {
-                            activeTx = null;
-                            explicitBegin = false;
-                        }
-                    }
+                    case COMMIT -> endTransaction(true);
+                    case ROLLBACK -> endTransaction(false);
                     case SAVEPOINT -> {
                         if (autoCommit && !explicitBegin) {
                             throw new SeonSqlException(SqlState.INVALID_TRANSACTION_STATE,
@@ -169,18 +151,28 @@ public final class EmbeddedSession implements SqlSession {
         }
     }
 
+    /** @implNote a connection does one thing at a time: a statement that is still open broke off, maybe on another thread */
+    private void endTransaction(boolean isCommit) {
+        try {
+            if (hasOpenTransaction()) {
+                activeTx.adoptStatement();
+                if (isCommit) {
+                    database.commit(activeTx);
+                } else {
+                    database.rollback(activeTx);
+                }
+            }
+        } finally {
+            activeTx = null;
+            explicitBegin = false;
+        }
+    }
+
     @Override
     public void setAutoCommit(boolean autoCommit) throws SQLException {
         if (this.autoCommit != autoCommit) {
-            if (autoCommit && activeTx != null && activeTx.isActive()) {
-                try {
-                    database.commit(activeTx);
-                } catch (RuntimeException e) {
-                    throw SeonSqlException.toSQLException(e);
-                } finally {
-                    activeTx = null;
-                    explicitBegin = false;
-                }
+            if (autoCommit) {
+                commit();
             }
             this.autoCommit = autoCommit;
         }
@@ -194,14 +186,11 @@ public final class EmbeddedSession implements SqlSession {
     @Override
     public void commit() throws SQLException {
         // autocommit: no-op instead of SQLException, matching H2 and earlier SeonSQL releases
-        if (activeTx != null && activeTx.isActive()) {
+        if (hasOpenTransaction()) {
             try {
-                database.commit(activeTx);
+                endTransaction(true);
             } catch (RuntimeException e) {
                 throw SeonSqlException.toSQLException(e);
-            } finally {
-                activeTx = null;
-                explicitBegin = false;
             }
         }
     }
@@ -209,14 +198,11 @@ public final class EmbeddedSession implements SqlSession {
     @Override
     public void rollback() throws SQLException {
         // autocommit: no-op instead of SQLException, matching H2 and earlier SeonSQL releases
-        if (activeTx != null && activeTx.isActive()) {
+        if (hasOpenTransaction()) {
             try {
-                database.rollback(activeTx);
+                endTransaction(false);
             } catch (RuntimeException e) {
                 throw SeonSqlException.toSQLException(e);
-            } finally {
-                activeTx = null;
-                explicitBegin = false;
             }
         }
     }
@@ -272,8 +258,8 @@ public final class EmbeddedSession implements SqlSession {
     @Override
     public void close() throws SQLException {
         try {
-            if (activeTx != null && activeTx.isActive() && !database.isClosed()) {
-                database.rollback(activeTx);
+            if (!database.isClosed()) {
+                endTransaction(false);
             }
         } catch (RuntimeException e) {
             throw SeonSqlException.toSQLException(e);

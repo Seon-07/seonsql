@@ -437,7 +437,7 @@ final class ConsoleApi {
 
         Map<String, Object> txMap = new LinkedHashMap<>();
         txMap.put("activeTxIds", tx.activeTxIds());
-        txMap.put("activeCount", tx.activeTxIds().size());
+        txMap.put("activeCount", tx.openTransactionCount());
         txMap.put("openSnapshotCount", tx.openSnapshotCount());
         txMap.put("trackedCommitCount", tx.trackedCommitCount());
         txMap.put("nextTxId", tx.nextTxId());

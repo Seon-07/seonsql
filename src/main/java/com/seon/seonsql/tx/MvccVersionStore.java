@@ -31,8 +31,8 @@ public final class MvccVersionStore {
     private record CommittedChanges(long txId, RowChanges changes) {
     }
 
-    /** Slots freed when nextTxId was next: transactions before it may have read them without their version yet. */
-    private record FreedSlots(long nextTxId, RowChanges rows) {
+    /** Slots freed before an epoch: snapshots older than it may have read them without their version yet. */
+    private record FreedSlots(long epoch, RowChanges rows) {
     }
 
     private static final class TableVersions {
@@ -188,7 +188,7 @@ public final class MvccVersionStore {
         });
     }
 
-    /** Lets the marks of markInsertUndone go once the transactions of now have ended; the slots must be free. */
+    /** Lets the marks of markInsertUndone go once the snapshots of now are released; the slots must be free. */
     public void retireUndoneInserts(RowChanges undone, long txId, TransactionManager txManager) {
         if (undone.size() > undone.deleteCount()) {
             retire(undone, PageVersions.FREEING + txId, txManager);
@@ -196,26 +196,26 @@ public final class MvccVersionStore {
     }
 
     private void retire(RowChanges rows, long mark, TransactionManager txManager) {
-        long nextTxId = txManager.currentNextTxId();
+        long epoch = txManager.nextEpoch();
         for (int i = 0; i < rows.size(); i++) {
             RecordId rid = rows.rid(i);
             changeExisting(rows.tableKey(i), rid.pageId(), page -> {
                 int index = page.find(rid.slotId());
                 // another transaction may have put a row into the slot already
                 if (index >= 0 && page.deletedBy(index) == mark) {
-                    page.setDeletedBy(index, -nextTxId);
+                    page.setDeletedBy(index, -epoch);
                 }
             });
         }
         synchronized (freed) {
-            freed.addLast(new FreedSlots(nextTxId, rows));
+            freed.addLast(new FreedSlots(epoch, rows));
         }
     }
 
-    /** Forgets the slots that were freed before every transaction from horizon on began. */
+    /** Forgets the slots that were freed before every snapshot from horizon on was taken. */
     public void dropFreedSlots(long horizon) {
         synchronized (freed) {
-            while (!freed.isEmpty() && freed.getFirst().nextTxId() <= horizon) {
+            while (!freed.isEmpty() && freed.getFirst().epoch() <= horizon) {
                 RowChanges rows = freed.getFirst().rows();
                 for (int i = 0; i < rows.size(); i++) {
                     if (i == 0 || rows.pageKey(i) != rows.pageKey(i - 1)) {

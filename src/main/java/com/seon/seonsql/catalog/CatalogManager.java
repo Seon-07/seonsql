@@ -25,7 +25,8 @@ public final class CatalogManager {
     public static final int VERSION = 5;
 
     private final Path catalogPath;
-    private final Map<String, TableMetadata> tables;
+    /** Never changed once it is here: every change puts another map in its place, so lookups need no lock. */
+    private volatile Map<String, TableMetadata> tables;
     private final Map<String, SequenceMetadata> sequences;
 
     public CatalogManager(Path catalogPath) {
@@ -47,27 +48,32 @@ public final class CatalogManager {
         if (tables.containsKey(key)) {
             throw new SeonSqlException(SqlState.DUPLICATE_TABLE, "Table already exists: " + meta.getTableName());
         }
-        tables.put(key, meta);
+        putTableForce(meta);
     }
 
     public synchronized void putTableForce(TableMetadata meta) {
-        tables.put(meta.getTableName().toLowerCase(), meta);
+        Map<String, TableMetadata> changed = new LinkedHashMap<>(tables);
+        changed.put(meta.getTableName().toLowerCase(), meta);
+        tables = changed;
     }
 
     public synchronized TableMetadata dropTable(String tableName) {
-        return tables.remove(tableName.toLowerCase());
+        Map<String, TableMetadata> changed = new LinkedHashMap<>(tables);
+        TableMetadata dropped = changed.remove(tableName.toLowerCase());
+        tables = changed;
+        return dropped;
     }
 
-    public synchronized boolean hasTable(String tableName) {
+    public boolean hasTable(String tableName) {
         return tables.containsKey(tableName.toLowerCase());
     }
 
     /** @return null when there is no such table */
-    public synchronized TableMetadata findTable(String tableName) {
+    public TableMetadata findTable(String tableName) {
         return tables.get(tableName.toLowerCase());
     }
 
-    public synchronized TableMetadata getTable(String tableName) {
+    public TableMetadata getTable(String tableName) {
         TableMetadata meta = tables.get(tableName.toLowerCase());
         if (meta == null) {
             throw new SeonSqlException(SqlState.TABLE_NOT_FOUND, "Table not found: " + tableName);
@@ -210,8 +216,7 @@ public final class CatalogManager {
     public synchronized void restore(Snapshot snapshot) {
         Map<String, TableMetadata> restoredTables = new LinkedHashMap<>();
         read(snapshot.image(), restoredTables, new LinkedHashMap<>());
-        tables.clear();
-        tables.putAll(restoredTables);
+        tables = restoredTables;
         sequences.clear();
         sequences.putAll(snapshot.sequences());
     }
@@ -221,8 +226,7 @@ public final class CatalogManager {
         Map<String, TableMetadata> restoredTables = new LinkedHashMap<>();
         Map<String, SequenceMetadata> restoredSeqs = new LinkedHashMap<>();
         read(image, restoredTables, restoredSeqs);
-        tables.clear();
-        tables.putAll(restoredTables);
+        tables = restoredTables;
         sequences.clear();
         sequences.putAll(restoredSeqs);
     }
@@ -271,7 +275,9 @@ public final class CatalogManager {
                 throw new SeonSqlException(SqlState.INTERNAL_ERROR, "Failed to load catalog", e);
             }
         }
-        read(content, tables, sequences);
+        Map<String, TableMetadata> loaded = new LinkedHashMap<>();
+        read(content, loaded, sequences);
+        tables = loaded;
     }
 
     private static void read(byte[] image, Map<String, TableMetadata> tables, Map<String, SequenceMetadata> sequences) {
