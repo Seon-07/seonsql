@@ -431,7 +431,7 @@
       <div class="brand">
         <div class="brand-icon">S</div>
         <span>SeonSQL Console</span>
-        <span class="ver-pill" id="versionPill">3.2.0</span>
+        <span class="ver-pill" id="versionPill">3.3.0</span>
       </div>
       <select class="db-select" id="dbSelect" title="연결된 데이터베이스 선택"></select>
     </div>
@@ -730,7 +730,7 @@
   async function loadInfo() {
     const info = await api('/api/info');
     state.info = info;
-    $('versionPill').textContent = 'v' + (info.version || '3.2.0');
+    $('versionPill').textContent = 'v' + (info.version || '3.3.0');
     if (info.authRequired && !info.authenticated) {
       $('loginModal').classList.add('open');
       return;
